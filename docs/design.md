@@ -72,11 +72,14 @@ Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones
   - The CLI now does a 1024-token warm-up prefill before the timed one (`--warmup N`, 0 to skip; the row records
     it). A cold first prefill on a fresh process is 10-20% slower (first GPU touch of weights and buffers); a
     running server is always warm.
-- **Where the time goes** (2k chunk, 2.8 s GPU): expert gate/up 22% (4.5 TFLOPS), shared 8192x2048 matmuls 17%
-  (6 TFLOPS), expert down 11%, other dense matmuls 21%, attention 7%, delta recurrence 6% (sequential per token).
-  At 64k depth sparse attention and the indexer grow to 21% of a chunk.
-- **Tried, no gain:** 64-row expert tiles (`QW_BMG64`, 15% slower at 2k), 32-row dense tiles, K steps of 64
-  (`QW_QBK=64`).
+- **Where the time goes** (M4 Pro, one 2k chunk, 2.8 s GPU; a one-off per-kernel timing during development, not a
+  row in `results.jsonl`, not repeated on the other machines): expert gate/up 22% (4.5 TFLOPS), shared 8192x2048
+  matmuls 17% (6 TFLOPS), expert down 11%, other dense matmuls 21%, attention 7%, delta recurrence 6% (sequential
+  per token). At 64k depth sparse attention and the indexer grow to 21% of a chunk.
+- **Expert grid.** `moe_group_p` writes the tile count, but the host launches the expert matmuls with a worst-case
+  grid (every expert one partial tile plus full tiles) and idle tiles return at once; indirect dispatch is not used.
+- **Tried, no gain** (one-off M4 Pro measurements, not in `results.jsonl`): 64-row expert tiles (`QW_BMG64`, 15%
+  slower at 2k), 32-row dense tiles, K steps of 64 (`QW_QBK=64`).
 
 ## 8-bit KV cache (`--kv 8`)
 
@@ -99,10 +102,11 @@ rows carry `kv_bits`/`bk_bits`.
   rows per step (each half-simdgroup one row, 16 bytes per lane) and merges the two softmax states at the end.
 
 **Measured on the M4 Pro, 2026-12-16** (4-bit, rows in `results.jsonl` with machine state). Prompts: 2k and 16k as
-above; 64k, 256K and 512K are realistic long contexts made by `tools/mkids.py` from 4 MB of this repo's own tracked
-sources and docs (664 unique files, no repeated text), so sparse QSA attention selects among genuinely different
-blocks. Each kv16/kv8 pair ran back to back; absolute decode speed on the M4 Pro moved between 79 and 86 tok/s across
-the afternoon for both settings, so compare within a pair.
+above; 64k, 256K and 512K are long contexts made by `tools/mkids.py` from about 4 MB of the internal development
+repository's sources, notes and scripts (664 unique files, no repeated text; not public and not the 55 files of this
+repository, see `docs/benchmarks.md` section 1), so sparse QSA attention selects among genuinely different blocks.
+Each kv16/kv8 pair ran back to back, one run each; absolute decode speed on the M4 Pro moved between 79 and 86 tok/s
+across the afternoon for both settings, so compare within a pair.
 
 Speed (CLI rows, final kernels, 128 tokens; 256K/512K through `tools/kv_compare.py`, 64 tokens):
 
@@ -114,13 +118,17 @@ Speed (CLI rows, final kernels, 128 tokens; 256K/512K through `tools/kv_compare.
 | 262,142 | 578 tok/s (454 s) | 576 tok/s (455 s) | 74.4 tok/s | 76.7 tok/s |
 | 524,286 | does not fit (ctx auto 285,696) | 519 tok/s (1,010 s) | needs 128 GB | 69.7 tok/s |
 
-- Decode with kv8 is equal or faster at every depth (attention reads 272 instead of 512 bytes per row; at 16k the
-  attention kernel takes 415 us per token vs 448 for bf16).
+- Decode with kv8 was equal or faster in the 2k to 64k pairs (by 0.1 to 0.6 tok/s, single runs; attention reads 272
+  instead of 512 bytes per row; at 16k the attention kernel takes 415 us per token vs 448 for bf16). At 256K the
+  table's kv8 value is from the first kv8 kernel; the final-kernel kv8 run gave 71.9 tok/s against kv16's 74.4
+  (rows 17:08:29 and 16:13:12, both contended), so kv8 is not shown to be faster at every depth. On the M5 Max (8-bit
+  weights) kv8 decoded faster at every length measured, 2K to 1M (single runs, several
+  contended; `docs/benchmarks.md`).
 - Prefill with kv8 is 2-3% slower up to 64k (the quantizing write and int8 dequantization in the prefill
   attention, which is compute-bound there) and equal at 256K.
 - 512K needs `--ctx 528384`, just above the kv8 auto cap of 490,496 (it eats into the 4 GB reserve; minimum free
   memory 7%, swap +0.6 GB over the run). The 256K/512K rows ran with the first kv8 attention kernel and, for 256K kv8 and 512K,
-  while another job copied 21 GB off the M4 Pro to a network share (marked in the rows); the final-kernel 256K kv8 rerun
+  while another job copied 21 GB from the M4 Pro to a network share (marked in the rows); the final-kernel 256K kv8 rerun
   decoded at 71.9 tok/s with other foreign work on the machine.
 
 Quality, kv8 vs kv16. Teacher-forced: kv16's own greedy tokens are fed to both and the next-token distributions are
@@ -136,9 +144,10 @@ with attention split into 32-key instead of 64-key blocks (`QW_KS=32`), which ch
 | noise floor, 2,045 | 60/64 | 0.019 / 0.47 | 0.91 | 0 |
 | noise floor, 16,381 | 63/64 | 0.011 / 0.12 | 1.05 | 37 |
 
-- kv8 sits at the model's own noise floor: reordering fp32 sums in bf16 attention moves the distribution about as
-  much (same KL at 2k, half at 16k). The large top-20 logprob differences come from this model's chaos (bf16 expert
-  near-ties, see "Prefill exactness"), not from the cache.
+- At 2k kv8 moves the distribution as much as reordering fp32 sums in bf16 attention does (same KL); at 16k about
+  twice as much (0.020 vs 0.011). The control measures sensitivity to summation order only and was run at 2k and 16k
+  only, so the 64k and 256K values (including 64k's 0.043) have no control. The large top-20 logprob differences
+  are consistent with this model's sensitivity to bf16 expert near-ties (see "Prefill exactness").
 - Free-running greedy text diverges early whenever the first token is a near-tie (2k: 9764 vs 1596), but stays on
   topic: at 256K both kv16 and kv8 begin "We need to read the source and explain step by step what it does. The
   "source" here is a large corpus of files...", and at 512K kv8 writes "The user has given me a large corpus of

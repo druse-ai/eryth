@@ -2,15 +2,22 @@
 
 ## Correctness (M4 Pro, 4-bit, vs mlx-vlm main 0.8.5 / mlx 0.32.5)
 
-- **Per layer.** On the engine's own layer input, the per-token relative L2 error is:
+Everything in this section was measured with the build of 13:06 to 13:16 on 2026-12-16, one prompt per length.
+Attention's key block size and the `hc_pre` split changed later that day (fp32 summation order only, see
+`docs/design.md`); none of these comparisons was rerun on the released build.
+
+- **Per layer.** Layers 0, 2 and 3 of 40 were checked. On the engine's own layer input, their per-token relative L2
+  error is:
   - attention or delta half: 1.6-1.8e-3 (mean);
   - MoE half: 2.8-3.8e-3 (mean).
-  - This holds at 498 tokens and at 16,380 tokens, where sparse QSA is active (layers 0, 2 and 3 checked).
+  - This holds for those layers at 498 tokens and at 16,380 tokens, where sparse QSA is active. The other 37 layers,
+    including layer 1 with the PLE projections, were not compared one by one.
 - **Over 40 layers the error drifts with the reference's own noise.** mlx-vlm's prefill path and its
   token-by-token path differ from each other by 39% relative L2 at layer 39 on the same prompt. The engine is
   34% from the token-by-token path.
-  - The cause: about 40% of tokens have an exact bf16 tie between the 8th and 9th expert (183 of 498 in layer 2),
-    so any rounding difference upstream swaps experts.
+  - The likely cause: in layer 2 on the 498-token prompt, 183 of 498 tokens (37%) have an exact bf16 tie between
+    the 8th and 9th expert, so any rounding difference upstream swaps experts there. Other layers and prompts were
+    not counted.
 - **Greedy tokens.** Exact identity over 128 tokens is not reachable against mlx-vlm itself; see the table below
   for the prefix lengths.
   - Where the engine and mlx-vlm part ways, the measured cause was always a near-tie.
@@ -18,11 +25,16 @@
     - The engine had a 0.15 logit margin.
   - Teacher-forcing the engine's tokens through mlx-vlm gives the agreement and max logprob gap in the table.
     Every disagreement is within 0.25 nats, and several are exact ties (gap 0.0).
+  - `tools/ref.py logits` prefills the prompt in one mlx-vlm call, not in `generate_step`'s chunks of 2,048 tokens,
+    so at 16,380 tokens its reference can differ from mlx-vlm's own generation in summation order.
 
 Measured on the M4 Pro (M4 Pro, 20 GPU cores, 48 GB, macOS 26.7.3) on 2026-12-16, 4-bit mlx-community weights.
-- Every row is in `results.jsonl` with its machine state; there was no foreign GPU work during these runs.
-- Prompts: 2,044 and 16,380 tokens. Greedy, 128 generated tokens.
-- "after warm-up" excludes the first 8 decoded tokens.
+- Every row is in `results.jsonl` with its machine state. The sampler records CPU contention only (see below and
+  `docs/benchmarks.md`, section 1); it cannot show GPU work by other processes.
+- Prompts: 2,044 and 16,380 tokens. Greedy, 128 generated tokens. Each value is one run.
+- "after warm-up" (`decode_tps_after_warmup`) leaves out the first decode intervals: 9 in the eryth rows (the engine
+  times from the 9th decoded token), 8 in these mlx-vlm rows (`tools/ref.py` then timed from the 8th). `tools/ref.py`
+  now leaves out 9 like the engine and records `warm_skip_intervals`; these rows predate that.
 
 | depth | runtime | decode tok/s | after warm-up | prefill tok/s | tokens = mlx-vlm | teacher-forced agree | max logprob gap |
 |---|---|---|---|---|---|---|---|
@@ -63,8 +75,8 @@ The batched path does not reproduce the 8-token path bit for bit, and no faster 
 of summation order changes the logits by O(1) nats at depth:
 
 - **Layer 0** matches the 8-token path to 6e-4 (attention half) and 3e-3 (MoE half) relative L2, about one bf16 ulp.
-- **Layer 39** is 38% away, because ~40% of tokens have an exact bf16 tie between the 8th and 9th expert, and one
-  ulp upstream swaps experts. The same drift appears for:
+- **Layer 39** is 38% away, most likely because many tokens have an exact bf16 tie between the 8th and 9th expert
+  (37% in layer 2 on the 498-token prompt, see Correctness), and one ulp upstream swaps experts. The same drift appears for:
   - the decode path compiled with fast math (`QW_FASTMATH=1`): 4e-3 at layer 0, 31% at layer 39;
   - mlx-vlm's own prefill vs its own token-by-token path: 39% at layer 39 (see Correctness).
 - **Next token.** Batched vs 8-token path, max |dlogprob| over the vocab 4.8-5.9, top-20 2.1-3.7. Same next token

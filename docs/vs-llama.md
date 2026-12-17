@@ -1,6 +1,10 @@
 # eryth decode vs llama.cpp PR #34663 (distilled Qwen4-35B-A3B Metal plugin)
 
-Date: 2026-12-16. Static analysis only: no GPU was used, nothing was run.
+Date: 2026-12-16. Static analysis only: no GPU was used, nothing was run. Byte counts below are estimates of the
+logical weight bytes a decoded token touches, computed from tensor headers; they are not measured memory traffic, and
+the time attributed to them assumes a fixed bandwidth per byte. `README.md:N` references are to the internal README
+of that date, not the published one; the facts they point to are now in `docs/design.md`, `docs/correctness.md` and
+`docs/benchmarks.md`.
 
 Compared:
 - **PR #34663** ("distilled: Qwen4-35B-A3B Metal Plugin", ggml-org/llama.cpp, max-krasnyansky, open, head
@@ -22,7 +26,7 @@ Speeds being explained:
 
 ## Short answer
 
-The gap is the weight file, not the engine. The "IQ4_NL" GGUF stores only most routed experts in IQ4_NL. Every dense
+By this estimate most of the gap is the weight file, not the engine (no measurement isolates it). The "IQ4_NL" GGUF stores only most routed experts in IQ4_NL. Every dense
 matrix (GDN, attention, hyper-connections, shared expert) and the LM head are Q8_0, the router is F32, and some expert
 tensors are Q6_K or Q8_0. Per decoded token that is 3.17 GB of weights against 1.90 GB for MLX 4-bit, +1.27 GB
 (+67%). 77% of their bytes per token are Q8_0; IQ4_NL is 15%. At the same bandwidth per byte that alone is
@@ -35,11 +39,14 @@ PLE, 0.49 GB MTP layer (`blk.40`, Q4_0), 22.7 GB for the rest. IQ4_NL (18 bytes 
 group 64 with bf16 scale and bias are both exactly 4.5 bits per weight, so where both are 4-bit the bytes are equal.
 The whole difference is which tensors stay at 8 bits or more.
 
-## Bytes read per decoded token
+## Estimated weight bytes per decoded token
 
 From tensor headers only (`tools/active_bytes.py`: GGUF header from the first 16 MB of the HF file; safetensors
 headers of the mlx-community snapshot). Routed experts count 8 of 256, embeddings and PLE one row per lookup, everything else in
-full. MTP and vision are left out (neither runs in plain decode).
+full. MTP and vision are left out (neither runs in plain decode). Limits of the tool: it sorts tensors by name
+patterns written for these two files (a snapshot with other tensor names, e.g. a `language_model.` prefix, can land
+in "norms/other" and be counted in full), it reports each GGUF shard separately, and it counts table rows per
+lookup without checking against the engine's actual reads.
 
 | category | IQ4_NL GGUF MB/token (types) | MLX 4-bit MB/token | extra MB | ms at 175 GB/s |
 |---|---|---|---|---|
@@ -64,9 +71,11 @@ Non-weight traffic per token:
 - Attention KV at 4K: both select 2,048 keys (512 blocks of 4) once the depth passes 2,048
   (`qwen4-metal-config.h:56-58`; README.md:66-68). K+V is 2,048 bytes per token per layer at 16 bits, so 41.9 MB
   per token over 10 layers (22.3 MB with their Q8_0 KV). Block-key scoring at 4K adds 2.6 MB. Equal for both.
-- UD-Q4_K_M (our M4 Pro llama.cpp baseline, 43.6 tok/s at 2K): 3,190 MB of weights per token, because its dense
-  tensors are Q8_0 as well. Every GGUF runtime on this model reads about 3.2 GB per token. That is why mainline
-  ggml-metal (45.5-45.9), the plugin (47-54) and our llama.cpp baseline (43.6) all sit in the same band.
+- UD-Q4_K_M (our M4 Pro llama.cpp baseline, 43.6 tok/s at 2K, contended): an estimated 3,190 MB of weights per
+  token, because its dense tensors are Q8_0 as well. Both GGUFs counted here come to about 3.2 GB per token; other
+  GGUF quantizations were not counted. That is consistent with mainline ggml-metal (45.5-45.9), the plugin (47-54)
+  and our llama.cpp baseline (43.6) sitting in the same band, but those numbers differ in depth, implementation, KV
+  precision and timing method, so they are not a controlled comparison.
 
 Totals and implied bandwidth:
 - PR at 4K: 3.17 + 0.094 + 0.044 = 3.31 GB per token (F16 KV), 3.29 GB (Q8_0 KV).
