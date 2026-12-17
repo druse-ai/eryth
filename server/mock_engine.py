@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""A fake eryth that speaks PROTOCOL.md, for testing the server without a GPU.
+
+    mock_engine.py serve --model <dir with tokenizer.json> --ctx N
+
+It keeps the live state and the snapshots as real token lists and enforces the protocol's rules (truncate only to
+a snapshot position or n_tokens, prefill past ctx fails), so a test can check that the server's prompt cache leaves
+the engine holding exactly the prompt. "Generation" replays scripted completions: MOCK_SCRIPT names a JSON file
+holding a list of strings (raw text after the generation prompt, e.g. "think</think>answer<|im_end|>"), used in
+order; when it runs out a default reply is made up. Timing is simulated (no sleeping): prefill 8.7 ms/token,
+decode 12.6 ms/token, about the M4 Pro's measured speeds.
+
+Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when generation started) to generate replies;
+MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
+eryth, which feeds every generated token); MOCK_LOAD_S=<s> sleeps before the first reply (slow load);
+MOCK_DIE_AFTER=<n> exits after n commands (crash test).
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+from tokenizers import Tokenizer
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["serve"])
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--ctx", default="auto")
+    ap.add_argument("--kv", type=int, default=16)
+    a, _ = ap.parse_known_args()
+    a.ctx = 1048576 if a.ctx == "auto" else int(a.ctx)
+    tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
+    if not hasattr(tok, "encode"):  # tokenizers 1.x
+        tok = tok.compile()
+    script = []
+    if os.environ.get("MOCK_SCRIPT"):
+        with open(os.environ["MOCK_SCRIPT"]) as f:
+            script = json.load(f)
+    debug = os.environ.get("MOCK_DEBUG") == "1"
+    stop_in_state = os.environ.get("MOCK_STOP_IN_STATE", "1") == "1"
+    die_after = int(os.environ.get("MOCK_DIE_AFTER", "0"))
+    time.sleep(float(os.environ.get("MOCK_LOAD_S", "0")))
+    print(f"mock engine: model {a.model}, ctx {a.ctx}", file=sys.stderr, flush=True)
+
+    live, snaps, n_cmds, n_gen = [], {}, 0, 0
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        n_cmds += 1
+        if die_after and n_cmds > die_after:
+            sys.exit(3)
+        try:
+            c = json.loads(line)
+            cmd = c.get("cmd")
+            r = {"ok": True}
+            if cmd == "info":
+                r.update(model="mock-qwen4", bits=4, vocab=tok.get_vocab_size(), ctx=a.ctx, n_tokens=len(live), kv_bits=a.kv,
+                         snapshots=sorted(snaps))
+            elif cmd == "reset":
+                live = []
+                r["n_tokens"] = 0
+            elif cmd == "prefill":
+                ids = c["ids"]  # empty: a no-op, as in eryth
+                if len(live) + len(ids) > a.ctx:
+                    raise ValueError("context full: n_tokens + ids > ctx")
+                live = live + list(ids)
+                r.update(n_tokens=len(live), prompt_n=len(ids), prompt_ms=round(8.7 * len(ids), 3), prompt_tps=115.0)
+            elif cmd == "generate":
+                if not live:
+                    raise ValueError("empty state: prefill first")
+                state = list(live)
+                if n_gen < len(script):
+                    text = script[n_gen]
+                else:
+                    text = f"The prompt has {len(live)} tokens.</think>Mock reply {n_gen + 1}.<|im_end|>"
+                n_gen += 1
+                ids = tok.encode(text, add_special_tokens=False).ids
+                stops = set(c.get("stop_ids") or [])
+                cut = next((i + 1 for i, t in enumerate(ids) if t in stops), None)
+                finish = "stop"
+                if cut is not None:
+                    ids = ids[:cut]
+                else:
+                    finish = "length"  # a script entry without a stop token runs until max_tokens
+                mx = int(c.get("max_tokens", 1 << 30))
+                mx = min(mx, a.ctx - len(live))
+                if len(ids) > mx:
+                    ids, finish = ids[:mx], "length"
+                live = live + (ids if stop_in_state or finish != "stop" else ids[:-1])
+                r.update(ids=ids, finish=finish, predicted_n=len(ids), predicted_ms=round(12.6 * len(ids), 3),
+                         predicted_tps=79.4, n_tokens=len(live))
+                if debug:
+                    r["state"] = state
+                    r["sampling"] = {k: c.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "seed")}
+            elif cmd == "snapshot":
+                snaps[c["name"]] = list(live)
+                r.update(n_tokens=len(live), bytes=1000 + 10 * len(live))
+            elif cmd == "restore":
+                if c["name"] not in snaps:
+                    raise ValueError(f"restore: no snapshot {c['name']!r}")
+                live = list(snaps[c["name"]])
+                r["n_tokens"] = len(live)
+            elif cmd == "truncate":
+                n = int(c["n"])
+                if n != len(live) and not any(len(s) == n and s == live[:n] for s in snaps.values()):
+                    raise ValueError(f"truncate {n}: not a snapshot position")
+                live = live[:n]
+                r["n_tokens"] = n
+            elif cmd == "drop":
+                snaps.pop(c["name"], None)
+            else:
+                raise ValueError(f"unknown cmd {cmd!r}")
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        sys.stdout.write(json.dumps(r) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
