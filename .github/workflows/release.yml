@@ -6,23 +6,60 @@ on:
     types: [published]
   workflow_dispatch:  # build only (no publish), to check the wheel
 
+# Everything this workflow runs is pinned: actions by commit, the Rust toolchain by version, crates by Cargo.lock,
+# Python packages by hash. The job that builds the published files runs nothing else; tests are a job of their own.
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.9"
+
 jobs:
   build:
     runs-on: macos-15  # Apple Silicon; Metal 3.2 kernels need macOS 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - uses: dtolnay/rust-toolchain@stable  # the server (server-rs) is Rust, linked into the eryth binary
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1; the server (server-rs) is Rust
+        with:
+          toolchain: "1.100.0"
       - name: versions agree
         run: |
           py=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
           rs=$(sed -n 's/^version = "\(.*\)"/\1/p' server-rs/Cargo.toml)
           [ "$py" = "$rs" ] || { echo "pyproject.toml $py != server-rs/Cargo.toml $rs"; exit 1; }
-      - run: uv build
+      - name: license notices match Cargo.lock
+        run: python3 tools/crate_licenses.py --check
+      - run: uv build --build-constraints .github/build-constraints.txt --require-hashes
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dist
+          path: dist/
+
+  test:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: dist/
       - name: smoke test the wheel
         run: |
           uv venv -q .venv-check
-          uv pip install -q --python .venv-check/bin/python dist/*.whl
+          uv pip install -q --no-index --python .venv-check/bin/python dist/*.whl
           .venv-check/bin/eryth --version | grep -F "$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
           .venv-check/bin/eryth server --help | grep -q -- --model
           .venv-check/bin/python -m eryth --version
@@ -48,21 +85,17 @@ jobs:
           server/setup.sh --no-test
           cd server/tests && ERYTH_BIN="$GITHUB_WORKSPACE/.venv-check/bin/eryth" \
             ../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli test_harden
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist/
 
   publish:
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write  # trusted publishing, no API token
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
