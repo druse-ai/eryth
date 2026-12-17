@@ -42,12 +42,11 @@ CHARTS = {
         },
     },
 }
-# Dark by default; light steps only when the viewer asks for light (GitHub passes prefers-color-scheme to SVG).
+# Dark only. An SVG shown as <img> sees the OS color scheme, not the page's (GitHub in dark theme on a light-mode
+# Mac rendered the light variant: white chart on a dark page), so there is no light variant.
 STYLE = """<style>
 .surf{fill:#191919}.ink{fill:#efefef}.ink2{fill:#9c9c9c}.grid{stroke:#2e2e2e}.s0{fill:#338ced}.s1{fill:#e76624}
 .s2{fill:#00a888}
-@media (prefers-color-scheme: light){.surf{fill:#ffffff}.ink{fill:#191919}.ink2{fill:#666666}.grid{stroke:#e6e6e6}
-.s0{fill:#257de0}.s1{fill:#f47230}.s2{fill:#00b894}}
 </style>"""
 INK, INK2, GRID, SURF = "ink", "ink2", "grid", "surf"
 W, H, PW, PH, PX0, PY0 = 900, 360, 360, 220, 70, 90

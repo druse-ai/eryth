@@ -2,8 +2,6 @@
 <style>
 .surf{fill:#191919}.ink{fill:#efefef}.ink2{fill:#9c9c9c}.grid{stroke:#2e2e2e}.s0{fill:#338ced}.s1{fill:#e76624}
 .s2{fill:#00a888}
-@media (prefers-color-scheme: light){.surf{fill:#ffffff}.ink{fill:#191919}.ink2{fill:#666666}.grid{stroke:#e6e6e6}
-.s0{fill:#257de0}.s1{fill:#f47230}.s2{fill:#00b894}}
 </style>
 <rect width="900" height="360" rx="6" class="surf"/>
 <text x="20" y="24" font-size="13" class="ink">Qwen4-35B-A3B · MacBook Pro, M4 Max (16-core CPU, 40-core GPU), 48 GB, 4-bit weights</text>
