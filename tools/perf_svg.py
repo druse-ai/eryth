@@ -28,8 +28,8 @@ CHARTS = {
         "prompts": ["2K", "16K", "64K", "128K"],
         "note": "greedy, 128 tokens; llama.cpp: UD-Q4_K_M GGUF, llama-bench",
         "data": {
-            "Decode": {"eryth": [125.8, 124.0, 113.6, 109.1], "mlx-vlm": [75.6, 64.9, 45.4, 31.7], "llama.cpp": [70.1, 56.7, 52.3, None]},
-            "Prefill": {"eryth": [1438, 1218, 954, 899], "mlx-vlm": [1288, 1195, 905, 835], "llama.cpp": [1308, 925, 799, None]},
+            "Decode": {"eryth": [125.8, 124.0, 113.6, 109.1], "mlx-vlm": [75.6, 64.9, 45.4, 31.7], "llama.cpp": [70.1, 56.7, 52.3, 47.2]},
+            "Prefill": {"eryth": [1438, 1218, 954, 899], "mlx-vlm": [1288, 1195, 905, 835], "llama.cpp": [1308, 925, 799, 768]},
         },
     },
     "docs/perf-m5max.svg": {

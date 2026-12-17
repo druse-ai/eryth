@@ -38,7 +38,7 @@ two runs of the 16-bit cache.
 ## M4 Max
 
 Measured on a MacBook Pro (Mac16,6) with an M4 Max (16-core CPU, 40-core GPU, 546 GB/s rated memory bandwidth),
-48 GB, macOS 26.6.2, with the same weights, builds and settings as above and the same prompt for all three.
+48 GB, macOS 26.6.2, with the same weights, builds and settings as above. eryth and mlx-vlm read the same prompt ids; the llama.cpp column is llama-bench (synthetic tokens). llama-server fed the same ids decodes at 69.3 / 61.7 / 50.8 / 45.8 tok/s and prefills at 1,219 / 958 / 784 / 738 tok/s.
 
 ![Decode and prefill tok/s on the M4 Max](perf-m4max.svg)
 
@@ -47,7 +47,7 @@ Measured on a MacBook Pro (Mac16,6) with an M4 Max (16-core CPU, 40-core GPU, 54
 | 2,044 | 125.8 tok/s | 75.6 tok/s | 70.1 tok/s | 1,438 tok/s | 1,288 tok/s | 1,308 tok/s |
 | 16,380 | 124.0 tok/s | 64.9 tok/s | 56.7 tok/s | 1,218 tok/s | 1,195 tok/s | 925 tok/s |
 | 65,535 | 113.6 tok/s | 45.4 tok/s | 52.3 tok/s | 954 tok/s | 905 tok/s | 799 tok/s |
-| 131,071 | 109.1 tok/s | 31.7 tok/s | pending | 899 tok/s | 835 tok/s | pending |
+| 131,071 | 109.1 tok/s | 31.7 tok/s | 47.2 tok/s | 899 tok/s | 835 tok/s | 768 tok/s |
 
 ## M5 Max, 8-bit weights
 
