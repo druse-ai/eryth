@@ -40,7 +40,8 @@ static const int NVH = 32, VALD = 4096, CONVD = 8192;
 static const int IH_ = 4;
 static const int NQH = 16, HD = 256, QPD = 8192, IHD = 128, CR = 4, BTOPK = 512;
 static const int NLAYER = 40, VOCAB = 248320, PLE_LAYER = 1;
-static const int NTMAX = 8, NSLOT = 5;
+static const int ROUTE_STRIDE = 1024;  // bytes per layer of the route buffer (struct Route is 808); MTP block last
+static const int NTMAX = 8, NSLOT = NTMAX + 1;  // a smode-0 pass of NTMAX tokens writes NTMAX slots after cur
 
 struct StepP { int pos0, nt, cur, smode, nslot, chain, maxctx, write_logits, commit_m, ntmax; };
 struct MM4P { uint32_t rows[4]; uint32_t K; };
@@ -53,6 +54,26 @@ struct PleTab { uint64_t w, s, b, rows; };
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static void die(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr); exit(1);
+}
+// Waiting for the GPU (QW_SPIN, default 1): poll the command buffer's status, yielding, instead of sleeping in
+// waitUntilCompleted. With a CPU core kept busy the GPU runs the same kernels faster (presumably the SoC keeps its
+// fabric and memory clocks up; the decode kernels are mostly latency bound): on an M4 Max (2026-12-17) the 2K
+// decode pass takes 6.70 ms of GPU time with the CPU asleep and 6.01 ms polling (docs/design.md).
+// mometal (github.com/tinjakr/mometal) waits the same way. Costs one core while the GPU works. QW_SPIN=0: sleep
+// (the old behavior); QW_SPIN=2: spin without the 50 ms cap.
+static void gpu_wait(id<MTLCommandBuffer> cb) {
+  static const int spin = getenv("QW_SPIN") ? atoi(getenv("QW_SPIN")) : 1;
+  if (spin) {
+    const double t0 = now_s();
+    uint32_t n = 0;
+    while (cb.status < MTLCommandBufferStatusCompleted) {
+#if defined(__aarch64__)
+      __builtin_arm_yield();
+#endif
+      if (spin == 1 && (++n & 1023) == 0 && now_s() - t0 > 0.05) break;  // long waits (prefill): sleep
+    }
+  }
+  [cb waitUntilCompleted];
 }
 
 // ------------------------------------------------------------------ minimal JSON (safetensors header / config)
@@ -379,13 +400,14 @@ struct Engine {
   int gusg = getenv("QW_GUSG") ? atoi(getenv("QW_GUSG")) : 4;
   int mdsg = getenv("QW_MDSG") ? atoi(getenv("QW_MDSG")) : 8;
   int hsplit = getenv("QW_HSPLIT") ? atoi(getenv("QW_HSPLIT")) : 4;
-  int dx = getenv("QW_DX") ? (int)strtol(getenv("QW_DX"), nullptr, 0) : 0x1301;  // decode kernel variants (DX in kernels.metal)
+  int gur = getenv("QW_GUR") ? atoi(getenv("QW_GUR")) : 2;  // rows per simdgroup in moe_gate_up (GUR in kernels.metal)
+  int dx = getenv("QW_DX") ? (int)strtol(getenv("QW_DX"), nullptr, 0) : 0x721301;  // decode kernel variants (DX in kernels.metal)
   // prefill matmuls on the GPU's neural accelerators (Metal 4 tensor ops): -1 auto (M5 and later, macOS 26.2+),
   // 0 off (--no-nax or QW_NAX=0: the simdgroup-matrix kernels), 1 forced (QW_NAX=1, for testing other GPUs)
   int nax_req = -1; bool nax = false; std::string gpu_arch;
   int nbk = getenv("QW_NBK") ? atoi(getenv("QW_NBK")) : 32;  // K step of the tensor-op tiles
   int qbk = getenv("QW_QBK") ? atoi(getenv("QW_QBK")) : 32;  // K step of the simdgroup-matrix prefill tiles
-  id<MTLBuffer> small, H, proj, rinv, mixed, conv_out, zb, ba, yb, gx, dconv, dpend, dstate, logits_r, hout, route;
+  id<MTLBuffer> small, H, proj, hcx, rinv, mixed, conv_out, zb, ba, yb, gx, dconv, dpend, dstate, logits_r, hout, route;
   id<MTLBuffer> qraw, kraw, vraw, iraw, Qb, IQ, Ob, ML, attn_x, scores, sel, emb, pk, pv, pconv, ppend, fx, part, amax, logits, tok_in, hist, invf;
   std::vector<id<MTLBuffer>> Kc, Vc, IK, BK;
   std::map<std::string, id<MTLComputePipelineState>> P;
@@ -426,13 +448,38 @@ struct Engine {
     if (zero_centered && (vlm || n.compare(0, 4, "mtp.") == 0)) for (auto& x : w) x = 1.f + x;
     return w;
   }
+  // QW_MAXTG=1 (experiment, off by default): the decode kernels' pipelines are built on first use, each for the
+  // threadgroup size it is always dispatched with (maxTotalThreadsPerThreadgroup), instead of all at init. Same code,
+  // same arithmetic (outputs bit-identical). On an M4 Max (2026-12-17) 2K decode is
+  // ~0.1 ms per token faster this way, but only when built on first use: the same pipelines built at init (in parallel
+  // or serially, in dispatch order, before or after alloc) gain nothing, and the cause is not understood. The first
+  // request pays the pipeline builds. A dispatch with a larger threadgroup than its pipeline allows stops in dispatch().
+  int decode_tg(const std::string& name) const {
+    static const bool on = getenv("QW_MAXTG") && atoi(getenv("QW_MAXTG")) != 0;
+    if (!on) return 0;
+    const std::pair<const char*, int> tab[] = {
+        {"hc_pre", 128 * hsplit}, {"hc_post", 128}, {"mm4", 32 * nsg}, {"out_inject_", 128}, {"delta_in", 32 * nsg},
+        {"delta_step", 256}, {"gnorm", 256}, {"attn_prep", 32}, {"idx_score", 256}, {"attn_decode", 256},
+        {"attn_combine", 256}, {"router_", 32 * nsg}, {"moe_gate_up", 32 * gusg}, {"moe_down", 32 * mdsg},
+        {"lm_head", 32 * nsg}, {"ple_embed", 32}, {"mtp_fuse", 32 * nsg}, {"commit", 256}, {"embed", 256}};
+    for (const auto& t : tab) if (name.compare(0, strlen(t.first), t.first) == 0) return t.second;
+    return 0;
+  }
+  id<MTLComputePipelineState> make_pso(id<MTLFunction> f, const std::string& name, NSError** err) {
+    const int tg = decode_tg(name);
+    if (tg <= 0) return [dev newComputePipelineStateWithFunction:f error:err];
+    MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = f;
+    d.maxTotalThreadsPerThreadgroup = tg;
+    return [dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:err];
+  }
   id<MTLComputePipelineState> pso(const std::string& name) {
     auto it = P.find(name);
     if (it != P.end()) return it->second;
     NSError* err = nil;
     id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     if (!f) die("no kernel %s", name.c_str());
-    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
+    id<MTLComputePipelineState> p = make_pso(f, name, &err);
     if (!p) die("pipeline %s: %s", name.c_str(), err.localizedDescription.UTF8String);
     P[name] = p;
     return p;
@@ -446,7 +493,7 @@ struct Engine {
   // Wait for a command buffer and stop the engine if the GPU did not complete it: state it was mutating (KV, delta
   // states, snapshot copies) is then unknown, so nothing may be published from it. The server restarts the engine.
   static void wait_ok(id<MTLCommandBuffer> cb, const char* what) {
-    [cb waitUntilCompleted];
+    gpu_wait(cb);
     if (cb.status != MTLCommandBufferStatusCompleted || cb.error)
       die("%s: GPU command buffer failed (status %d): %s", what, (int)cb.status,
           cb.error ? cb.error.localizedDescription.UTF8String : "no error object");
@@ -469,6 +516,7 @@ struct Engine {
     if (!pow2(kspl, 16, 1024)) die("QW_KS must be a power of two in [16, 1024]");
     if (hsplit != 1 && hsplit != 2 && hsplit != 4) die("QW_HSPLIT must be 1, 2 or 4");
     if (!pow2(gusg, 1, 8)) die("QW_GUSG must be 1, 2, 4 or 8");
+    if (!pow2(gur, 1, 4)) die("QW_GUR must be 1, 2 or 4");
     if (mdsg < 1 || mdsg > 32) die("QW_MDSG must be in [1, 32]");
     if (CMAX < 1 || CMAX > 4096) die("QW_CMAX must be in [1, 4096] (the batched kernels are compiled for 4096 tokens)");
     if (PMIN < 1) die("QW_PMIN must be >= 1");
@@ -531,6 +579,171 @@ struct Engine {
     else { down = d; inj = d; inj.rows = 0; }
     up = st.q(p + ".input_mix_weight_up");
     norm = put(norm_mult(p + ".hc_norm.weight", true));
+  }
+
+  // ------------------------------------------------------------ DFlash 2 block drafter (optional, --dflash DIR)
+  // RadixArk/Qwen4-35B-A3B-Dflash2: 5 layers that draft a block of up to 7 tokens in one pass from the anchor token and
+  // the features of 5 tapped target layers. Its linears are quantized here to the model's bit width (affine, g64), so
+  // the drafter runs on the decode matvecs; the target's verify pass decides every emitted token.
+  struct DFLayer { QMat q, k, v, o, gate, up, down, akp, mkp; size_t in_norm = 0, post_norm = 0, qn = 0, kn = 0, abase = 0, mbase = 0; };
+  std::string df_path;
+  bool has_df = false;
+  int df_B = 8, df_W = 2048, df_mask = 248077, df_ntap = 5, df_tapmode = 0;
+  std::vector<int> df_taps;
+  int df_slot_of[NLAYER + 1];    // capture slot by target layer index at which the tap is read, -1 if none
+  float df_eps = 1e-6f, df_theta = 1e7f;
+  QMat df_fc, df_selp;           // df_selp: candidate_selector.hidden_projection [256, 2048]
+  size_t df_hnorm = 0, df_fnorm = 0, df_invf = 0;
+  bool df_has_sel = false;
+  int df_bits = 8;               // drafter linears: the model's bits, or 4 (QW_DFBITS=4)
+  id<MTLBuffer> df_selA, df_selB, dfCand, dfUn, dfHp;  // selector codebooks (bf16 [vocab, 256]) and scratch
+  std::vector<DFLayer> DL;
+  std::vector<id<MTLBuffer>> df_wbufs;
+  id<MTLBuffer> dfRK, dfRV, dfCapP, dfH, dfXn, dfXc, dfDyn, dfQ, dfK, dfV, dfQo, dfKb, dfVb, dfOp, dfML, dfAo, dfO, dfGt, dfUp, dfAct, dfT;
+  int df_n = 0;                  // context positions entered into the drafter's KV ring (positions 0..df_n-1)
+  int df_from = INT_MAX;         // capture: target rows at positions >= df_from go to df_dst row (pos - df_from)
+  id<MTLBuffer> df_dst;
+  int df_k = 0;                  // drafts per round in live generation (0: off)
+  struct DFP { uint32_t rows, pos0, nctx, W; float eps; uint32_t side, src_ld, dst_ld, cols; int32_t mask_tok; };
+
+  // quantize a BF16 [rows, K] tensor of the drafter file to the model's affine format (groups of 64)
+  QMat df_quant(const Store& s, const std::string& name) {
+    const Tensor& x = s.get(name);
+    if (x.dtype != "BF16" || x.shape.size() != 2) die("dflash: %s is %s, expected a 2-D BF16 tensor", name.c_str(), x.dtype.c_str());
+    const int rows = (int)x.shape[0], K = (int)x.shape[1], b = df_bits, G = K / 64, wpr = K * b / 32;
+    if (K % 64 || rows % 4) die("dflash: %s shape %dx%d", name.c_str(), rows, K);
+    const size_t wb = (size_t)rows * wpr * 4, sb = ((size_t)rows * G * 2 + 15) / 16 * 16;
+    id<MTLBuffer> buf = [dev newBufferWithLength:wb + 2 * sb options:MTLResourceStorageModeShared];
+    if (!buf) die("dflash: alloc failed for %s", name.c_str());
+    uint32_t* W = (uint32_t*)buf.contents;
+    uint16_t* S = (uint16_t*)((uint8_t*)buf.contents + wb);
+    uint16_t* B = (uint16_t*)((uint8_t*)buf.contents + wb + sb);
+    const uint16_t* src = (const uint16_t*)s.ptr(x);
+    auto bf2f = [](uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; };
+    auto f2bf = [](float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff + ((u >> 16) & 1); return (uint16_t)(u >> 16); };
+    const int qmax = (1 << b) - 1, per = 32 / b;
+    auto work = [&](int r0, int r1) {
+      for (int r = r0; r < r1; ++r)
+        for (int g = 0; g < G; ++g) {
+          float v[64], mn = INFINITY, mx = -INFINITY;
+          for (int j = 0; j < 64; ++j) { v[j] = bf2f(src[(size_t)r * K + g * 64 + j]); mn = std::min(mn, v[j]); mx = std::max(mx, v[j]); }
+          uint16_t sh = f2bf(mx > mn ? (mx - mn) / qmax : 1.f), bh = f2bf(mn);
+          float sc = bf2f(sh), bi = bf2f(bh);
+          S[(size_t)r * G + g] = sh; B[(size_t)r * G + g] = bh;
+          for (int j = 0; j < 64; j += per) {
+            uint32_t w = 0;
+            for (int i = 0; i < per; ++i) {
+              int q = (int)lrintf((v[j + i] - bi) / sc);
+              q = std::max(0, std::min(qmax, q));
+              w |= (uint32_t)q << (i * b);
+            }
+            W[(size_t)r * wpr + (g * 64 + j) / per] = w;
+          }
+        }
+    };
+    std::vector<std::thread> th;
+    const int NTH = 8, chunk = (rows + NTH - 1) / NTH;
+    for (int k = 0; k < NTH; ++k) th.emplace_back(work, k * chunk, std::min(rows, (k + 1) * chunk));
+    for (auto& t : th) t.join();
+    df_wbufs.push_back(buf);
+    QMat m; m.buf = m.sbuf = m.bbuf = buf; m.w = 0; m.s = wb; m.b = wb + sb; m.rows = rows; m.K = K; m.bits = b;
+    return m;
+  }
+  void build_df() {
+    double t0 = now_s();
+    std::string cp = df_path + "/config.json";
+    FILE* f = fopen(cp.c_str(), "rb");
+    if (!f) die("dflash: cannot open %s", cp.c_str());
+    std::string txt; char buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) txt.append(buf, n);
+    fclose(f);
+    JP jp{txt.data(), txt.data() + txt.size()};
+    JV c = jp.doc();
+    if (jp.bad || c.t != JV::OBJ) die("dflash: malformed %s", cp.c_str());
+    auto num = [&](const JV* o, const char* k, double dflt) { const JV* v = o ? o->get(k) : nullptr; return v && v->t == JV::NUM ? v->n : dflt; };
+    const JV* dc = c.get("dflash_config");
+    if (!dc) die("dflash: %s has no dflash_config", cp.c_str());
+    if (num(&c, "hidden_size", 0) != 2048 || num(&c, "num_attention_heads", 0) != 16 || num(&c, "num_key_value_heads", 0) != 2 ||
+        num(&c, "head_dim", 0) != 128 || num(&c, "intermediate_size", 0) != 6144 || num(&c, "num_hidden_layers", 0) != 5)
+      die("dflash: unsupported drafter shape in %s (expected the Qwen4-35B-A3B Dflash2 drafter)", cp.c_str());
+    df_B = (int)num(dc, "block_size", 8); df_mask = (int)num(dc, "mask_token_id", 248077);
+    df_W = (int)num(&c, "sliding_window", 2048); df_eps = (float)num(&c, "rms_norm_eps", 1e-6); df_theta = (float)num(&c, "rope_theta", 1e7);
+    if (num(dc, "conv_kernel_size", 2) != 2 || num(dc, "conv_group_size", 16) != 16) die("dflash: conv kernel 2 / group 16 expected");
+    if (df_B < 2 || df_B > NTMAX) die("dflash: block size %d (2..%d supported)", df_B, NTMAX);
+    const JV* tl = dc->get("target_layer_ids");
+    if (!tl || tl->t != JV::ARR || tl->a.size() != 5) die("dflash: 5 target_layer_ids expected");
+    df_taps.clear();
+    for (auto& v : tl->a) df_taps.push_back((int)v.n);
+    // where the tapped feature of target layer L is read (QW_DFTAP): 0 = the attention-side hyper-connection mix of
+    // layer L+1, i.e. layer L's output as the next layer sees it (mometal, filliptm); 2 = that mix at layer L
+    // (layer L's input); 1 = the mean of the 4 streams entering layer L (the MLX port)
+    df_tapmode = getenv("QW_DFTAP") ? atoi(getenv("QW_DFTAP")) : 0;
+    for (int i = 0; i <= NLAYER; ++i) df_slot_of[i] = -1;
+    for (int s = 0; s < 5; ++s) {
+      int at = df_taps[s] + (df_tapmode == 0 ? 1 : 0);
+      if (at < 0 || at >= NLAYER) die("dflash: target layer %d out of range", df_taps[s]);
+      df_slot_of[at] = s;
+    }
+    df_bits = getenv("QW_DFBITS") ? atoi(getenv("QW_DFBITS")) : bits;
+    if (df_bits != bits && df_bits != 4) die("dflash: QW_DFBITS must be 4 or the model's %d", bits);
+    Store ds;
+    ds.add_file(df_path + "/model.safetensors", dev);
+    df_fc = df_quant(ds, "fc.weight");
+    if (df_fc.K != 5 * HID || df_fc.rows != HID) die("dflash: fc is %dx%d", df_fc.rows, df_fc.K);
+    df_hnorm = put(ds.f32("hidden_norm.weight")); df_fnorm = put(ds.f32("norm.weight"));
+    std::vector<float> inv(64);
+    for (int i = 0; i < 64; ++i) inv[i] = (float)std::pow((double)df_theta, -2.0 * i / 128.0);
+    df_invf = put(inv);
+    DL.resize(5);
+    for (int i = 0; i < 5; ++i) {
+      std::string p = "layers." + std::to_string(i) + ".";
+      DFLayer& l = DL[i];
+      l.q = df_quant(ds, p + "self_attn.q_proj.weight"); l.k = df_quant(ds, p + "self_attn.k_proj.weight");
+      l.v = df_quant(ds, p + "self_attn.v_proj.weight"); l.o = df_quant(ds, p + "self_attn.o_proj.weight");
+      l.gate = df_quant(ds, p + "mlp.gate_proj.weight"); l.up = df_quant(ds, p + "mlp.up_proj.weight");
+      l.down = df_quant(ds, p + "mlp.down_proj.weight");
+      l.akp = df_quant(ds, p + "attention_conv.kernel_projection.weight");
+      l.mkp = df_quant(ds, p + "mlp_conv.kernel_projection.weight");
+      l.in_norm = put(ds.f32(p + "input_layernorm.weight")); l.post_norm = put(ds.f32(p + "post_attention_layernorm.weight"));
+      l.qn = put(ds.f32(p + "self_attn.q_norm.weight")); l.kn = put(ds.f32(p + "self_attn.k_norm.weight"));
+      l.abase = put(ds.f32(p + "attention_conv.base_kernel")); l.mbase = put(ds.f32(p + "mlp_conv.base_kernel"));
+    }
+    // candidate selector (dflash_config.selector_rank 256, selector_top_k 16): the drafts take a greedy walk over
+    // each slot's top-16 candidates instead of the plain argmax (QW_DFSEL=1; default off)
+    if (ds.has("candidate_selector.hidden_projection.weight") && num(dc, "selector_rank", 0) == 256 &&
+        num(dc, "selector_top_k", 0) == 16) {
+      df_selp = df_quant(ds, "candidate_selector.hidden_projection.weight");
+      auto table = [&](const char* name) {
+        const Tensor& x = ds.get(name);
+        if (x.dtype != "BF16" || x.shape.size() != 2 || x.shape[0] != (size_t)VOCAB || x.shape[1] != 256)
+          die("dflash: %s shape", name);
+        id<MTLBuffer> b = [dev newBufferWithBytes:ds.ptr(x) length:(size_t)VOCAB * 256 * 2 options:MTLResourceStorageModeShared];
+        if (!b) die("dflash: alloc failed for %s", name);
+        df_wbufs.push_back(b);
+        return b;
+      };
+      df_selA = table("candidate_selector.predecessor_codebook");
+      df_selB = table("candidate_selector.successor_codebook");
+      df_has_sel = true;
+    }
+    has_df = true;
+    size_t wbytes = 0;
+    for (auto& b : df_wbufs) wbytes += b.length;
+    fprintf(stderr, "[eryth] dflash drafter %s: block %d, taps %d %d %d %d %d (mode %d), window %d, %d-bit linears %.0f MB, %.2fs\n",
+            df_path.c_str(), df_B, df_taps[0], df_taps[1], df_taps[2], df_taps[3], df_taps[4], df_tapmode, df_W, df_bits,
+            wbytes / 1e6, now_s() - t0);
+  }
+  void alloc_df() {
+    const size_t bf = 2, R = NTMAX;
+    dfRK = mk((size_t)5 * df_W * 2 * 128 * bf); dfRV = mk((size_t)5 * df_W * 2 * 128 * bf);
+    dfCapP = mk((size_t)df_W * 5 * HID * bf);  // captured target rows: prefill chunks, and generation rows pending entry
+    dfH = mk(R * HID * 4); dfXn = mk(R * HID * bf); dfXc = mk(R * HID * bf); dfDyn = mk(R * 512 * bf);
+    dfQ = mk(R * HID * bf); dfK = mk(R * 256 * bf); dfV = mk(R * 256 * bf); dfQo = mk(R * HID * 4);
+    dfKb = mk(R * 256 * bf); dfVb = mk(R * 256 * bf);
+    dfOp = mk(R * 16 * 8 * 128 * 4); dfML = mk(R * 16 * 8 * 2 * 4);
+    dfAo = mk(R * HID * bf); dfO = mk(R * HID * bf); dfGt = mk(R * 6144 * bf); dfUp = mk(R * 6144 * bf);
+    dfAct = mk(R * 6144 * bf); dfT = mk(R * HID * bf);
+    dfCand = mk(R * 16 * 4); dfUn = mk(R * 16 * 4); dfHp = mk(R * 256 * bf);
   }
 
   // ------------------------------------------------------------ MTP head (optional, --mtp-weights FILE)
@@ -604,6 +817,7 @@ struct Engine {
     for (int i = 0; i < NLAYER; ++i) load_block(L[i], pre + "layers." + std::to_string(i) + ".");
     if (st.has("mtp.fc_embedding.weight")) build_mtp();
     else if (!mtp_path.empty()) die("%s has no mtp.* tensors", mtp_path.c_str());
+    if (!df_path.empty()) build_df();
     QMat jd;
     hc_mats(pre + "hyper_connection_mixer", mix_down, jd, mix_up, mix_norm);
     lmhead = st.q(vlm ? "language_model.lm_head" : "lm_head");
@@ -686,9 +900,12 @@ struct Engine {
     double t0 = now_s();
     NSString* src = [[NSString alloc] initWithBytes:kernels_metal length:kernels_metal_len encoding:NSUTF8StringEncoding];
     NSMutableDictionary* macros = @{@"MODEL_BITS" : @(bits), @"NSG" : @(nsg), @"EXP" : @(getenv("QW_EXP") ? atoi(getenv("QW_EXP")) : 0),
-                                @"GUSG" : @(gusg), @"MDSG" : @(mdsg), @"HSPLIT" : @(hsplit), @"KV8" : @(kvbits == 8 ? 1 : 0), @"KS" : @(kspl), @"BK8" : @(bk8 ? 1 : 0), @"QBK" : @(qbk)}.mutableCopy;
+                                @"GUSG" : @(gusg), @"GUR" : @(gur), @"MDSG" : @(mdsg), @"HSPLIT" : @(hsplit), @"KV8" : @(kvbits == 8 ? 1 : 0), @"KS" : @(kspl), @"BK8" : @(bk8 ? 1 : 0), @"QBK" : @(qbk)}.mutableCopy;
     // decode kernel variants (bit mask, QW_DX overrides; see DX in kernels.metal)
     macros[@"DX"] = @(dx);
+    if (getenv("QW_MVTG")) macros[@"MVTG"] = @(atoi(getenv("QW_MVTG")));  // tile in place in all mv (DX & 0x800000)
+    if (getenv("QW_MVTK")) macros[@"MVTK"] = @(atoi(getenv("QW_MVTK")));  // mm4 tile: K split (DX & 0x800000)
+    if (getenv("QW_MVTU")) macros[@"MVTU"] = @(atoi(getenv("QW_MVTU")));  // mv_tile unroll (DX & 0x800000)
     std::vector<std::string> nv;
     std::vector<id<MTLLibrary>> nl;
     auto build = [&](NSDictionary* m, MTLLanguageVersion lv) {
@@ -721,8 +938,9 @@ struct Engine {
         for (size_t i = k; i < nv.size(); i += NTH) {
           @autoreleasepool {
             NSError* e2 = nil;
+            if (decode_tg(nv[i]) > 0) continue;  // QW_MAXTG=1: built on first use (see decode_tg)
             id<MTLFunction> f = [nl[i] newFunctionWithName:[NSString stringWithUTF8String:nv[i].c_str()]];
-            ps[i] = f ? [dev newComputePipelineStateWithFunction:f error:&e2] : nil;
+            ps[i] = f ? make_pso(f, nv[i], &e2) : nil;
           }
         }
       });
@@ -734,7 +952,7 @@ struct Engine {
 
   void alloc() {
     const size_t bf = 2;
-    H = mk(NTMAX * HCD * bf); proj = mk(NTMAX * PROJW * 4); rinv = mk(NTMAX * 4 * 4); mixed = mk(NTMAX * HID * bf);
+    H = mk(NTMAX * HCD * bf); proj = mk(NTMAX * PROJW * 4); hcx = mk(NTMAX * PROJW * 4); rinv = mk(NTMAX * 4 * 4); mixed = mk(NTMAX * HID * bf);
     conv_out = mk(NTMAX * CONVD * bf); zb = mk(NTMAX * VALD * bf); ba = mk(NTMAX * 64 * bf); yb = mk(NTMAX * VALD * bf); gx = mk(NTMAX * VALD * bf); ssq = mk(NTMAX * 4 * 512 * 4);
     rdone = mk(16, true); memset(rdone.contents, 0, 16);
     fcnt = mk(1024, true); memset(fcnt.contents, 0, 1024);  // last-threadgroup counters of the fused decode kernels
@@ -742,7 +960,7 @@ struct Engine {
     dpend = mk((size_t)nlin * NTMAX * CONVD * bf);
     size_t SL = (size_t)NVH * 128 * 128 * 4;
     dstate = mk((size_t)nlin * NSLOT * SL, true); memset(dstate.contents, 0, dstate.length);
-    logits_r = mk(NTMAX * (NE + 1) * 4); hout = mk(NTMAX * (TOPK + 1) * FFN * bf); route = mk(4096);
+    logits_r = mk(NTMAX * (NE + 1) * 4); hout = mk(NTMAX * (TOPK + 1) * FFN * bf); route = mk((size_t)(NLAYER + 1) * ROUTE_STRIDE, true);
     qraw = mk(NTMAX * QPD * bf); kraw = mk(NTMAX * 512 * bf); vraw = mk(NTMAX * 512 * bf); iraw = mk(NTMAX * 640 * bf);
     Qb = mk(NTMAX * NQH * HD * bf); IQ = mk(NTMAX * 4 * IHD * bf);
     Ob = mk((size_t)NTMAX * NQH * NSPLIT * HD * 4); ML = mk((size_t)NTMAX * NQH * NSPLIT * 2 * 4);
@@ -754,7 +972,7 @@ struct Engine {
     emb = mk(NTMAX * HID * bf); pk = mk(NTMAX * HCD * bf); pv = mk(NTMAX * HID * bf);
     pconv = mk(9 * HCD * bf, true); memset(pconv.contents, 0, pconv.length); ppend = mk(NTMAX * HCD * bf);
     fx = mk(NTMAX * HID * bf);
-    lm_ntg = (VOCAB / 4 + nsg - 1) / nsg;
+    lm_ntg = (VOCAB / rps() + nsg - 1) / nsg;
     part = mk((size_t)NTMAX * lm_ntg * 8);
     amax = mk(4096 * 4, true);  // ring of argmax outputs
     logits = mk((size_t)NTMAX * VOCAB * 4, true);
@@ -764,6 +982,7 @@ struct Engine {
       mtpE = mk(NTMAX * HID * bf); mtpHn = mk(NTMAX * HCD * bf); hkeep = mk(NTMAX * HCD * bf);
       mtp_tok = mk(64 * 8 * 4, true); mtp_logits = mk((size_t)NTMAX * VOCAB * 4, true);
     }
+    if (has_df) alloc_df();
     dumpbuf = mk((size_t)(NLAYER + 1) * HCD * bf, true);
   }
 
@@ -771,7 +990,7 @@ struct Engine {
     memset(dconv.contents, 0, dconv.length);
     memset(dstate.contents, 0, dstate.length);
     memset(pconv.contents, 0, pconv.length);
-    cur = 0; pending_commit = 0; mtp_pend = 0;
+    cur = 0; pending_commit = 0; mtp_pend = 0; df_n = 0;
     n_tokens = 0; live_toks.clear(); nextlog.clear();
   }
 
@@ -1021,7 +1240,10 @@ struct Engine {
   void dispatch(const std::string& k, MTLSize grid, MTLSize tgsz, bool threads, id<MTLBuffer> ind = nil, size_t ind_off = 0) {
     for (auto& x : skips) if (k.compare(0, x.size(), x) == 0) { pend.clear(); arena.clear(); return; }
     ++ndisp;
-    if (profile) open_enc();
+    if (profile) {
+      if (pstage) pstage_cut(k);
+      else open_enc();
+    }
     id<MTLComputePipelineState> ps = pso(nullk ? std::string("null_k") : k);
     if (tgsz.width * tgsz.height * tgsz.depth > ps.maxTotalThreadsPerThreadgroup)
       die("%s: %zu threads per threadgroup, the pipeline allows %zu", k.c_str(), (size_t)(tgsz.width * tgsz.height * tgsz.depth),
@@ -1031,7 +1253,37 @@ struct Engine {
     if (ind) [enc dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:ind_off threadsPerThreadgroup:tgsz];
     else if (threads) [enc dispatchThreads:grid threadsPerThreadgroup:tgsz];
     else [enc dispatchThreadgroups:grid threadsPerThreadgroup:tgsz];
-    if (profile) { [enc endEncoding]; pnames.push_back(pname_override.empty() ? k : pname_override); pname_override.clear(); }
+    if (profile && !pstage) { [enc endEncoding]; pnames.push_back(pname_override.empty() ? k : pname_override); pname_override.clear(); }
+  }
+  // QW_PSTAGE=1 with --profile: one command buffer per run of dispatches of the same stage, each committed and waited
+  // for, its GPU time summed per stage: mometal's MOMETAL_QWEN4_PROFILE method, so the two engines' stage times compare
+  bool pstage = getenv("QW_PSTAGE") != nullptr, pst_open = false;
+  std::string pst_cur;
+  std::map<std::string, double> pst_us;
+  static std::string stage_of(const std::string& k) {
+    auto has = [&](const char* p) { return k.compare(0, strlen(p), p) == 0; };
+    if (has("hc_")) return "hc mix";
+    if (has("router") || has("moe_")) return "moe";
+    if (has("delta_") || has("gnorm")) return "gdn";
+    if (has("out_inject")) return "out_inject";
+    if (has("attn_") || has("idx_") || has("mm4")) return "attn";
+    if (has("lm_head") || has("argmax")) return "head";
+    return "other";
+  }
+  void pstage_flush() {
+    if (!pst_open) return;
+    [enc endEncoding]; [pcb commit]; wait_ok(pcb, "profile");
+    pst_us[pst_cur] += (pcb.GPUEndTime - pcb.GPUStartTime) * 1e6;
+    pst_open = false;
+  }
+  void pstage_cut(const std::string& k) {
+    std::string sn = stage_of(k);
+    if (pst_open && sn == pst_cur) return;
+    pstage_flush();
+    pcb = [queue commandBuffer];
+    enc = [pcb computeCommandEncoder];
+    [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
+    pst_open = true; pst_cur = sn;
   }
   void go(const std::string& k, int tgs, int threads) {
     dispatch(k, MTLSizeMake(tgs, 1, 1), MTLSizeMake(threads, 1, 1), false);
@@ -1048,11 +1300,23 @@ struct Engine {
     bind(H, hoff, 0); setsm(norm, 1); setq(down, 2);
     if (inj.rows) setq(inj, 5); else setq(down, 5);
     bind(proj, 0, 8); bind(rinv, 0, 9);
-    bytes(&nrows, 4, 10); bind(ssq, 0, 11); uint32_t np = nossq ? 0 : ssq_np; bytes(&np, 4, 12);
+    bytes(&nrows, 4, 10); bind(ssq, 0, 11); uint32_t np = nossq ? 0 : ssq_np; bytes(&np, 4, 12); bind(hcx, 0, 13);
     go("hc_pre" + sfx(), (nrows + 3) / 4, 128 * hsplit);
-    bind(proj, 0, 0); bind(H, hoff, 1); bind(rinv, 0, 2);
+    bind((dx & 0x100000) ? hcx : proj, 0, 0); bind(H, hoff, 1); bind(rinv, 0, 2);
     setsm(norm, 3); setq(up, 4); bind(out, 0, 7);
     go("hc_post" + sfx(), HID / 2 / 4, 128);
+  }
+  // rows per simdgroup of mm4 and lm_head: 8 with the tile matvec (DX & 0x800000), whose row blocks must not straddle
+  // two matrices
+  int rps() const { return (dx & 0x800000) ? 8 : 4; }
+  int mm4_rps() const {  // rows per simdgroup of mm4: the tile spreads 8 rows over MVTK simdgroups
+    if (!(dx & 0x800000)) return 4;
+    const int k = std::min(getenv("QW_MVTK") ? atoi(getenv("QW_MVTK")) : 4, nsg);
+    return std::max(1, 8 / k);
+  }
+  void mm4_check(const MM4P& p) const {
+    for (int i = 0; i < 4; ++i)
+      if (p.rows[i] % rps()) die("mm4: %u rows, not a multiple of %d (DX 0x800000)", p.rows[i], rps());
   }
   void mm4(id<MTLBuffer> x, std::vector<std::pair<QMat, id<MTLBuffer>>> mats) {
     MM4P p{}; p.K = mats[0].first.K;
@@ -1064,11 +1328,12 @@ struct Engine {
       setq(m.first, 2 + 4 * i); bind(m.second, 0, 5 + 4 * i);
     }
     bind(x, 0, 0); bytes(&p, sizeof(p), 1);
-    go("mm4" + sfx(), (total / 4 + nsg - 1) / nsg, 32 * nsg);
+    mm4_check(p);
+    go("mm4" + sfx(), (total / mm4_rps() + nsg - 1) / nsg, 32 * nsg);
   }
   void out_inject(int xm, id<MTLBuffer> x, size_t normw, const QMat& w) {
     bind(x, 0, 0); bind(zb, 0, 1); setsm(xm ? normw : 0, 2);
-    setq(w, 3); bind(H, 0, 6); bind(proj, 0, 7); bind(ssq, 0, 8);
+    setq(w, 3); bind(H, 0, 6); bind((dx & 0x100000) ? hcx : proj, 0, 7); bind(ssq, 0, 8);
     go("out_inject_" + std::to_string(xm) + sfx(), HID / 4, 32 * 4);
     ssq_np = HID / 4;
   }
@@ -1088,7 +1353,11 @@ struct Engine {
       go("ple_mix" + sfx(), 1, 1024);
       ssq_np = 1;
     }
+    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode == 1)
+      df_capture(H, sp.pos0, nt, HCD, df_slot_of[li], true);
     hc(l.hcA_down, l.hcA_inj, l.hcA_up, l.hcA_norm, mixed);
+    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode != 1)
+      df_capture(mixed, sp.pos0, nt, HID, df_slot_of[li], false);
     if (l.linear) {
       size_t bf = 2;
       bind(mixed, 0, 0);
@@ -1140,23 +1409,24 @@ struct Engine {
     if (li == probe_layer) snap(1);
     if (li >= 0) dump_h(H, (size_t)(nt - 1) * HCD * 2, 2 * li);
     hc(l.hcM_down, l.hcM_inj, l.hcM_up, l.hcM_norm, mixed);
-    // router
+    // router (each layer keeps its own routing record, so the host can read u(NT) after a pass)
+    const size_t ro = (size_t)(li >= 0 ? li : NLAYER) * ROUTE_STRIDE;
     bind(mixed, 0, 0);
     if (l.router_dense) { bind(l.rd_buf, l.rd_off, 1); setq(l.sgate, 2); }
     else { bind(small, 0, 1); setq(l.router_q, 2); }
-    setq(l.sgate, 5); bind(logits_r, 0, 8); bind(route, 0, 9); bind(rdone, 0, 10);
+    setq(l.sgate, 5); bind(logits_r, 0, 8); bind(route, ro, 9); bind(rdone, 0, 10);
     // dx & 256: the shared expert's gate/up runs as FFN/4/nsg extra threadgroups of the router dispatch
     setq(l.sg_, 11); setq(l.su, 14); bind(hout, 0, 17);
     go(std::string("router_") + (l.router_dense ? "1" : "0") + sfx(),
        (NE / 4 + 1 + nsg - 1) / nsg + ((dx & 256) ? FFN / 4 / nsg : 0), 32 * nsg);
     // gate/up (routing was computed by the router's last threadgroup)
-    bind(mixed, 0, 0); bind(route, 0, 1);
+    bind(mixed, 0, 0); bind(route, ro, 1);
     setq(l.eg, 2); setq(l.eu, 5); setq(l.sg_, 8); setq(l.su, 11);
     bind(hout, 0, 14);
-    int rbk = FFN / (gusg * 4);
+    int rbk = FFN / (gusg * gur);
     go("moe_gate_up" + sfx(), (TOPK * nt + ((dx & 256) ? 0 : 1)) * rbk, 32 * gusg);
-    bind(hout, 0, 0); bind(route, 0, 1); setq(l.ed, 2); setq(l.sd, 5);
-    bind(H, 0, 8); bind(proj, 0, 9); bind(ssq, 0, 10);
+    bind(hout, 0, 0); bind(route, ro, 1); setq(l.ed, 2); setq(l.sd, 5);
+    bind(H, 0, 8); bind((dx & 0x100000) ? hcx : proj, 0, 9); bind(ssq, 0, 10);
     go("moe_down" + sfx(), HID / 4, 32 * mdsg);
     ssq_np = HID / 4;
     if (li == probe_layer) snap(2);
@@ -1281,6 +1551,128 @@ struct Engine {
     mtp_pend = 0;
   }
 
+  // ------------------------------------------------------------ DFlash 2 passes (into the open encoder)
+  void df_bytes(const DFP& p, int i) { bytes(&p, sizeof(p), i); }
+  DFP dfp(int rows) { DFP p{}; p.rows = rows; p.W = df_W; p.eps = df_eps; p.mask_tok = df_mask; p.src_ld = HID; p.dst_ld = HID; p.cols = HID; return p; }
+  // mm4 with an input offset, over nt rows (nt is set by the caller)
+  void mm4o(id<MTLBuffer> x, size_t xoff, std::vector<std::pair<QMat, id<MTLBuffer>>> mats) {
+    MM4P p{}; p.K = mats[0].first.K;
+    int total = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      const auto& m = mats[std::min(i, mats.size() - 1)];
+      p.rows[i] = i < mats.size() ? m.first.rows : 0;
+      total += p.rows[i];
+      setq(m.first, 2 + 4 * i); bind(m.second, 0, 5 + 4 * i);
+    }
+    bind(x, xoff, 0); bytes(&p, sizeof(p), 1);
+    mm4_check(p);
+    const int mb = mats[0].first.bits;  // a 4-bit drafter next to a wider model has its own 4-bit matvecs
+    go((mb != bits ? "mm4b" + std::to_string(mb) : std::string("mm4")) + sfx(), (total / mm4_rps() + nsg - 1) / nsg, 32 * nsg);
+  }
+  // copy the tapped features of target rows (rows of src at stride src_ld bf16) into capture rows; mean: HC mean
+  void df_capture(id<MTLBuffer> src, int pos0, int rows, size_t src_ld, int slot, bool mean) {
+    int s = std::max(pos0, df_from) - pos0;
+    if (s >= rows) return;
+    DFP p = dfp(rows - s); p.src_ld = (uint32_t)src_ld; p.dst_ld = 5 * HID; p.cols = HID;
+    bind(src, (size_t)s * src_ld * 2, 0); bind(df_dst, ((size_t)(pos0 + s - df_from) * 5 * HID + (size_t)slot * HID) * 2, 1); df_bytes(p, 2);
+    go_threads(mean ? "df_hcmean" : "df_copy2d", (rows - s) * HID, 256);
+  }
+  // enter n captured rows (capture rows r0.., positions pos0..) into the drafter's KV ring: fc, hidden_norm, k/v
+  void encode_df_inject(int n, int pos0, id<MTLBuffer> cap, int r0) {
+    for (int i = 0; i < n;) {
+      int c = std::min(NTMAX, n - i);
+      nt = c;
+      mm4o(cap, (size_t)(r0 + i) * 5 * HID * 2, {{df_fc, dfT}});
+      DFP p = dfp(c);
+      bind(dfT, 0, 0); setsm(df_hnorm, 1); bind(dfXn, 0, 2); df_bytes(p, 3);
+      go("df_norm_b", c, 256);
+      for (int li = 0; li < 5; ++li) {
+        DFLayer& l = DL[li];
+        mm4o(dfXn, 0, {{l.k, dfK}, {l.v, dfV}});
+        DFP q = dfp(c); q.side = 1; q.pos0 = pos0 + i;
+        const size_t ro = (size_t)li * df_W * 2 * 128 * 2;
+        bind(dfQ, 0, 0); bind(dfK, 0, 1); bind(dfV, 0, 2); setsm(l.qn, 3); setsm(l.kn, 4); setsm(df_invf, 5);
+        bind(dfQo, 0, 6); bind(dfRK, ro, 7); bind(dfRV, ro, 8); df_bytes(q, 9);
+        go("df_qkv", c * 4, 32);
+      }
+      i += c;
+    }
+    df_n = pos0 + n;
+  }
+  // draft nd tokens after the anchor tok_in[0] (at position df_n): they land in tok_in[1..nd]
+  void encode_df_draft(int nd) {
+    const int rows = nd + 1;
+    nt = rows;
+    const int P = df_n;
+    DFP p = dfp(rows); p.pos0 = P; p.nctx = P;
+    setq(embed, 0); bind(tok_in, 0, 3); bind(dfH, 0, 4); df_bytes(p, 5);
+    go("df_embed", rows, 256);
+    for (int li = 0; li < 5; ++li) {
+      DFLayer& l = DL[li];
+      const size_t ro = (size_t)li * df_W * 2 * 128 * 2;
+      // attention half
+      bind(dfH, 0, 0); setsm(l.in_norm, 1); bind(dfXn, 0, 2); df_bytes(p, 3);
+      go("df_norm_f", rows, 256);
+      mm4o(dfXn, 0, {{l.akp, dfDyn}});
+      DFP c0 = p; c0.side = 0;
+      bind(dfXn, 0, 0); bind(dfDyn, 0, 1); setsm(l.abase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c0, 5);
+      go_threads("df_conv", rows * HID, 256);
+      mm4o(dfXc, 0, {{l.q, dfQ}, {l.k, dfK}, {l.v, dfV}});
+      bind(dfQ, 0, 0); bind(dfK, 0, 1); bind(dfV, 0, 2); setsm(l.qn, 3); setsm(l.kn, 4); setsm(df_invf, 5);
+      bind(dfQo, 0, 6); bind(dfKb, 0, 7); bind(dfVb, 0, 8); df_bytes(c0, 9);
+      go("df_qkv", rows * 20, 32);
+      bind(dfQo, 0, 0); bind(dfRK, ro, 1); bind(dfRV, ro, 2); bind(dfKb, 0, 3); bind(dfVb, 0, 4);
+      bind(dfOp, 0, 5); bind(dfML, 0, 6); df_bytes(p, 7);
+      go("df_attn", rows * 2 * 8, 256);
+      bind(dfOp, 0, 0); bind(dfML, 0, 1); bind(dfAo, 0, 2); df_bytes(p, 3);
+      go("df_attn_combine", rows * 16, 128);
+      mm4o(dfAo, 0, {{l.o, dfO}});
+      DFP c1 = p; c1.side = 1;
+      bind(dfO, 0, 0); bind(dfDyn, 0, 1); setsm(l.abase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c1, 5);
+      go_threads("df_conv", rows * HID, 256);
+      // MLP half
+      bind(dfH, 0, 0); setsm(l.post_norm, 1); bind(dfXn, 0, 2); df_bytes(p, 3);
+      go("df_norm_f", rows, 256);
+      mm4o(dfXn, 0, {{l.mkp, dfDyn}});
+      bind(dfXn, 0, 0); bind(dfDyn, 0, 1); setsm(l.mbase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c0, 5);
+      go_threads("df_conv", rows * HID, 256);
+      mm4o(dfXc, 0, {{l.gate, dfGt}, {l.up, dfUp}});
+      bind(dfGt, 0, 0); bind(dfUp, 0, 1); bind(dfAct, 0, 2); df_bytes(p, 3);
+      go_threads("df_swiglu", rows * 6144, 256);
+      mm4o(dfAct, 0, {{l.down, dfO}});
+      bind(dfO, 0, 0); bind(dfDyn, 0, 1); setsm(l.mbase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c1, 5);
+      go_threads("df_conv", rows * HID, 256);
+    }
+    bind(dfH, 0, 0); setsm(df_fnorm, 1); bind(dfXn, 0, 2); df_bytes(p, 3);
+    go("df_norm_f", rows, 256);
+    // the target's lm_head on rows 1..nd, argmax into tok_in[1..nd]. Drafts only need to be likely, not exact, so
+    // only the first df_vocab token ids are scored (QW_DFVOCAB, default 65536: BPE ids are roughly in merge order, and
+    // ids below 65536 are 98.8% of the tokens the 8-bit model generated on the canonical, code and prose prompts),
+    // a quarter of the head's bytes. A draft outside them is simply wrong; the verify pass decides every token.
+    nt = nd;
+    sp = StepP{P + 1, nd, cur, 0, NSLOT, 0, maxctx, 0, 0, NTMAX};
+    uint32_t voc = (uint32_t)std::min(std::max(df_vocab, rps() * nsg), VOCAB);
+    const int dntg = ((int)voc / rps() + nsg - 1) / nsg;
+    const bool sel = df_has_sel && df_sel;
+    if (sel) sp.write_logits = 1;  // the selector takes each slot's top 16
+    bind(dfXn, (size_t)HID * 2, 0); setq(lmhead, 1); bind(part, 0, 4);
+    bind(logits, 0, 5); step_bytes(6); bytes(&voc, 4, 7);
+    go("lm_head" + sfx(), dntg, 32 * nsg);
+    if (sel) {
+      bind(logits, 0, 0); bind(dfCand, 0, 1); bind(dfUn, 0, 2); bytes(&voc, 4, 3);
+      go("df_topk", nd, 1024);
+      mm4o(dfXn, (size_t)HID * 2, {{df_selp, dfHp}});
+      uint32_t ndu = nd;
+      bind(df_selA, 0, 0); bind(df_selB, 0, 1); bind(dfHp, 0, 2); bind(dfCand, 0, 3); bind(dfUn, 0, 4);
+      bind(tok_in, 0, 5); bytes(&ndu, 4, 6);
+      go("df_walk", 1, 256);
+      return;
+    }
+    uint32_t ntg = dntg;
+    bind(part, 0, 0); bind(tok_in, 4, 1); bytes(&ntg, 4, 2);
+    go("argmax_final", nd, 1024);
+  }
+
   // ------------------------------------------------------------ batched prefill: chunks of up to CMAX tokens per pass
   // Dense projections, hyper-connections, router and experts run as simdgroup-matrix matmuls over the whole chunk;
   // MoE pairs are grouped by expert so each expert's weights are read once per chunk tile; the gated-delta
@@ -1383,7 +1775,9 @@ struct Engine {
       go_threads("cstate_p", HCD, 256);
       npart = 1;
     }
+    if (has_df && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode == 1) df_capture(pH, pos0, C, HCD, df_slot_of[li], true);
     hc_p(C, npart, l.hcA_down, l.hcA_inj, l.hcA_up, l.hcA_norm, pMixed);
+    if (has_df && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode != 1) df_capture(pMixed, pos0, C, HID, df_slot_of[li], false);
     if (l.linear) {
       qmm("qmm_x", 64, pMixed, 0, l.qkv, nullptr, pQkv, 0, qp(C, CONVD, HID, HID, CONVD));
       qmm("qmm_x", 64, pMixed, 0, l.z, nullptr, pZ, 0, qp(C, VALD, HID, HID, VALD));
@@ -1555,7 +1949,7 @@ struct Engine {
         continue;  // (without timestamp counters the chunk runs normally below)
       id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
       encode_prefill_chunk(cb, C, pos0 + i, i + C == n, i + C < n ? toks[i + C] : -1);
-      [cb commit]; [cb waitUntilCompleted];
+      [cb commit]; gpu_wait(cb);
       if (cb.error) die("prefill failed: %s", cb.error.localizedDescription.UTF8String);
     }
     last_c = 1;
@@ -1563,7 +1957,23 @@ struct Engine {
   }
 
   // ------------------------------------------------------------ prefill: batched, or chunks of 8 (then 4,2,1), one CB
+  // with a DFlash drafter, the last df_W prompt positions' tapped features are captured and entered into its KV ring
   int prefill(const std::vector<int>& toks, int pos0, bool write_logits) {
+    if (!has_df || toks.empty()) return prefill_(toks, pos0, write_logits);
+    const int n = (int)toks.size();
+    df_from = std::max(pos0, pos0 + n - df_W); df_dst = dfCapP;
+    int r = prefill_(toks, pos0, write_logits);
+    df_from = INT_MAX;
+    const int from = std::max(pos0, pos0 + n - df_W);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    begin(cb);
+    encode_df_inject(pos0 + n - from, from, dfCapP, 0);
+    end();
+    [cb commit];
+    wait_ok(cb, "dflash context");
+    return r;
+  }
+  int prefill_(const std::vector<int>& toks, int pos0, bool write_logits) {
     bool batched = prefill_mode == 2 || (prefill_mode == 0 && (int)toks.size() >= PMIN);
     if (getenv("QW_DUMP2") && !dump2) dump2 = mk((size_t)2 * NLAYER * HCD * 2, true);
     struct DumpOut {
@@ -1604,7 +2014,7 @@ struct Engine {
       i += c; ++passes;
       if (passes % 64 == 0 && i < n) { [cb commit]; wait_ok(cb, "prefill"); cb = [queue commandBufferWithUnretainedReferences]; }
     }
-    [cb commit]; [cb waitUntilCompleted];
+    [cb commit]; gpu_wait(cb);
     if (cb.error) die("prefill failed: %s", cb.error.localizedDescription.UTF8String);
     (void)ring;
     int* am = (int*)amax.contents;
@@ -1744,7 +2154,9 @@ struct Engine {
     const int RING = 500;
     const bool greedy = sp_.temperature <= 0.f;
     if (!has_mtp) mtp = 0;
-    if (mtp > 0 || (spec > 0 && greedy)) {
+    if (has_df && df_k > 0 && greedy && mtp == 0) {
+      dflash_loop(out, stop_at, maxn, feed_final, is_stop);
+    } else if (mtp > 0 || (spec > 0 && greedy)) {
       spec_loop(out, stop_at, maxn, sp_, rng, mtp > 0 ? mtp : spec, mtp > 0, feed_final, is_stop);
     } else if (greedy) {
       // pass i feeds out[i]; it may run once out[0..i-1] are known to contain no stop and i < maxn
@@ -1816,6 +2228,299 @@ struct Engine {
     n_tokens += (int)out.size();
     return out;
   }
+  // DFlash 2 speculative decoding (greedy). Each round: enter the rows the last verify kept into the drafter's KV
+  // ring, draft up to df_k tokens after the anchor (the last emitted token) in one drafter pass, then verify anchor +
+  // drafts in one target pass (smode 0, delta state per row) that also captures the rows' tapped features. The
+  // longest agreeing prefix plus the target's next token is kept. The verify pass runs the decode kernels, whose
+  // per-row arithmetic does not depend on the pass width (MTLMathModeSafe), so the output equals plain greedy
+  // decode token for token. Invariant at the top of the loop: every emitted token but the last is fed.
+  template <typename StopF>
+  void dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool feed_final, StopF is_stop) {
+    const int pos = n_tokens;
+    if (df_n != pos) fprintf(stderr, "[eryth] dflash: drafter context ends at %d, generation starts at %d\n", df_n, pos);
+    int fed = 0, inj_n = 0, inj_pos = 0;
+    int* ti = (int*)tok_in.contents;
+    const float* lg = (const float*)logits.contents;
+    const int K = std::min(df_k, df_B - 1);
+    auto wait = [&](id<MTLCommandBuffer> cb, const char* what) {
+      gpu_wait(cb);
+      if (cb.error) die("%s failed: %s", what, cb.error.localizedDescription.UTF8String);
+    };
+    // Auto mode (df_auto, --draft auto, with an MTP head loaded): DFlash or MTP (spec_loop with mtp=1) per run. The
+    // first df_autop rounds probe both, keeping both drafters' contexts complete (the verify pass captures the
+    // drafter's tapped rows; the MTP entries of every kept position are entered as spec_loop does: pending rows in
+    // hkeep, the tokens after them in ptok). Every fourth probe round drafts one token with the MTP head, which
+    // measures an MTP round's wall time cm; the others run adaptive DFlash, with the MTP entries in a command buffer of
+    // their own that also drafts the MTP head's token (not used): its GPU time is taken out of the DFlash rounds' time,
+    // and whether it equals the verify pass's token gives the MTP acceptance qm on every round. Then the run goes on
+    // with MTP if (1 + qm) / cm beats DFlash's tokens per ms over its probe rounds, else with DFlash, and stops updating
+    // the other's context (keeping both cost 5-8% per round, more than per-round switching gained on M5 Max). The
+    // dropped context is stale for a later request: MTP state is marked missing (a later auto run drafts with DFlash
+    // only), the drafter's KV ring has a gap (DFlash drafts after it are worse, still lossless).
+    bool aut = df_auto && has_mtp, mk = aut;  // mk: MTP entries kept up to date
+    if (aut && mtp_pend == 0) {
+      fprintf(stderr, "[eryth] dflash auto: MTP state is stale (an earlier run chose DFlash); DFlash only\n");
+      aut = mk = false;
+    }
+    int pend = mk ? mtp_pend : 0;
+    std::vector<int> ptok;
+    if (pend) ptok = {out[0]};
+    int* pt = mk ? (int*)mtp_tok.contents : nullptr;
+    double pm_ms = 0, pd_ms = 0, pd_x = 0;  // probe: wall ms of MTP rounds, of DFlash rounds (from the 4th), and
+    int pm_n = 0, pd_tok = 0, sh_n = 0, sh_ok = 0;  // the MTP upkeep GPU ms in the latter; MTP drafts tried, accepted
+    const size_t SHADOW = 4 * 504;  // mtp_tok bytes: the MTP draft of a DFlash probe round
+    bool use_m = false, probing = aut;
+    // Adaptive width (df_adapt): each round drafts the nd in [0, K] that maximizes expected tokens per GPU ms of the
+    // round, (1 + P1 + ... + Pnd) / cost(nd), where Pk = q1 * ... * qk and qk is the running rate at which draft k is
+    // accepted given draft k-1 was. cost(nd) is the mean measured wall time of rounds with nd drafts (drafter context
+    // update + drafts + verify + the CPU sync gap; per step for nd = 0, which runs pipelined) once there are 3 of them; before that c0 * (1 + slope * nd) + dr, with c0 the measured
+    // no-draft round, slope the extra verify row cost measured by --verify-bench on M5 Max (8-bit 0.37, 4-bit 0.5) and
+    // dr the drafting cost implied by the rounds that drafted. The first rounds draft K, 0 and 1 to measure them; after
+    // `gap` rounds in a row without drafts one round drafts 2 (gap starts at 16 and doubles, up to 256, each time that
+    // probe does not bring drafting back), and rates of drafts not offered drift back to the prior, so a stretch
+    // where drafting did not pay is retried. Only the draft count changes: every kept token is still the
+    // verify pass's argmax.
+    static const double qprior[7] = {0.75, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4};
+    double q[7], csum[NTMAX + 2] = {0};
+    int ccnt[NTMAX + 2] = {0}, rnd = 0, idle = 0, gap = 16;
+    bool probed = false;
+    for (int i = 0; i < 7; ++i) q[i] = qprior[i];
+    const double slope = bits >= 8 ? 0.37 : 0.5;
+    auto pick = [&]() -> int {
+      if (!df_adapt) return K;
+      use_m = probing && rnd >= 4 && rnd % 4 == 0;  // an MTP probe round
+      if (use_m) return 1;
+      if (rnd < 3) return rnd == 0 ? K : rnd == 1 ? 0 : std::min(1, K);
+      if (idle >= gap) { probed = true; return std::min(2, K); }
+      const double c0 = csum[0] / std::max(ccnt[0], 1);
+      double dn = 0; int dd = 0;
+      for (int nd = 1; nd <= K; ++nd)
+        if (ccnt[nd]) { dn += csum[nd] - ccnt[nd] * c0 * (1 + slope * nd); dd += ccnt[nd]; }
+      const double dr = dd ? std::max(dn / dd, 0.0) : 0.3 * c0;
+      int best = 0, best1 = std::min(1, K); double bv = 0, bv1 = 0, P = 1, e = 1, v0 = 0;
+      for (int nd = 0; nd <= K; ++nd) {
+        if (nd) { P *= q[nd - 1]; e += P; }
+        const double c = ccnt[nd] >= 3 ? csum[nd] / ccnt[nd] : c0 * (1 + slope * nd) + (nd ? dr : 0);
+        if (!nd) v0 = e / c;
+        if (e / c > bv) { bv = e / c; best = nd; }
+        if (nd && e / c > bv1) { bv1 = e / c; best1 = nd; }
+      }
+      if (probing) return best1;  // auto mode's probe measures DFlash drafting, not plain decode
+      // hysteresis: keep drafting while the best width is within df_hyst (0.9) of plain decode (the estimates are noisy and a
+      // switch to plain costs a whole stretch of steps before the next probe)
+      if (idle == 0 && !best) {
+        double P2 = 1, e2 = 1;
+        for (int nd = 1; nd <= K; ++nd) {
+          P2 *= q[nd - 1]; e2 += P2;
+          const double c = ccnt[nd] >= 3 ? csum[nd] / ccnt[nd] : c0 * (1 + slope * nd) + dr;
+          if (e2 / c > df_hyst * v0 && (!best || e2 / c > bv)) { bv = e2 / c; best = nd; }
+        }
+      }
+      if (probed) { gap = best ? 16 : std::min(2 * gap, 256); probed = false; }
+      return best;
+    };
+    for (;;) {
+      for (int r = 0; r < pend; ++r) pt[r] = ptok[r];
+      if (is_stop(out.back()) || (int)out.size() >= maxn) {
+        if (is_stop(out.back())) stop_at = (int)out.size() - 1;
+        if (!feed_final) break;
+        ti[0] = out.back();
+        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        if (inj_n) { begin(cb); encode_df_inject(inj_n, inj_pos, dfCapP, 0); end(); inj_n = 0; }
+        if (pend) { begin(cb); encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0); end(); }
+        df_from = pos + fed; df_dst = dfCapP;
+        encode_pass(cb, 1, pos + fed, 1, false, 0, 1, true, true);
+        df_from = INT_MAX;
+        if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, HCD * 2); end(); pend = 1; }
+        [cb commit];
+        wait(cb, "decode");
+        ++gs.passes;
+        inj_n = 1; inj_pos = pos + fed; ++fed;
+        nextlog.assign(lg, lg + VOCAB);
+        break;
+      }
+      if (probing && rnd >= df_autop && pm_n > 0 && sh_n > 0 && pd_ms > pd_x) {
+        probing = false;
+        df_auto_rate[0] = pd_tok / (pd_ms - pd_x); df_auto_rate[1] = (1.0 + (double)sh_ok / sh_n) / (pm_ms / pm_n);
+        df_auto_pick = df_auto_rate[1] > df_auto_rate[0] ? 2 : 1;
+        if (df_auto_pick == 2) {  // go on as spec_loop with mtp=1 from here (the drafter's context stays as it is)
+          mtp_pend = pend;
+          SampleP g;
+          std::mt19937_64 rng0(0);
+          spec_loop(out, stop_at, maxn, g, rng0, 1, true, feed_final, is_stop, fed);
+          return;
+        }
+        mk = false; pend = 0; mtp_pend = 0;  // DFlash: MTP state is now stale
+      }
+      const double tr0 = now_s();
+      const int nd = std::min(pick(), maxn - (int)out.size());
+      ti[0] = out.back();
+      if (nd == 0 && df_adapt && !df_wrong && !df_split) {
+        // No drafts: run plain decode steps (smode 1, two in flight, each chained on the previous step's GPU argmax,
+        // as live_generate's greedy loop) until the next probe is due, capturing their tapped rows as pending drafter
+        // context. Step i feeds out[base + i]; as in the plain loop, a step may feed a stop token (the final feed).
+        const int base = (int)out.size() - 1;
+        const int B = rnd < 3 ? 4 : std::max(1, std::min({gap - idle, 32, 64 - 1}));
+        id<MTLCommandBuffer> fl[32];
+        double gsum = 0;
+        int issued = 0, done = 0, pushed = 0;
+        while (true) {
+          while (issued - done < 2 && issued < B && base + issued < maxn && stop_at < 0) {
+            @autoreleasepool {
+              id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+              if (issued == 0 && inj_n + B > 64) {
+                begin(cb); encode_df_inject(inj_n, inj_pos, dfCapP, 0); end(); inj_n = 0;
+              }
+              if (issued == 0 && !inj_n) inj_pos = pos + fed;
+              if (mk && (issued > 0 || pend)) {  // the previous position's MTP entry (token: the one fed now)
+                begin(cb);
+                if (issued == 0) encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0);
+                else encode_mtp(1, pos + fed + issued - 1, hkeep, 0, amax, (size_t)issued * 32);
+                end();
+              }
+              df_from = inj_pos; df_dst = dfCapP;
+              if (issued == 0) encode_pass(cb, 1, pos + fed, 1, false, 0, 1, true, true);
+              else encode_pass(cb, 1, pos + fed + issued, 1, true, issued, issued + 1, true, true);
+              df_from = INT_MAX;
+              if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, HCD * 2); end(); }
+              [cb commit];
+              fl[issued] = cb;
+            }
+            ++issued;
+          }
+          if (done >= issued) break;
+          wait(fl[done], "decode");
+          gsum += fl[done].GPUEndTime - fl[done].GPUStartTime;
+          fl[done] = nil;
+          ++done;
+          if (stop_at < 0 && (int)out.size() < maxn) {
+            const int t = ((int*)amax.contents)[done * 8];  // step done-1 wrote slot done
+            out.push_back(t);
+            gs.tok_t.push_back(now_s());
+            ++pushed;
+            if (is_stop(t)) stop_at = (int)out.size() - 1;
+            if (stream_out(out, stop_at)) maxn = (int)out.size();
+          }
+        }
+        fed += issued; inj_n += issued;
+        if (mk) { pend = 1; ptok = {out.back()}; }
+        gs.passes += issued; gs.gpu_verify_s += gsum; gs.gpu_verify_at[1] += gsum; gs.verify_n[1] += issued;
+        csum[0] += (now_s() - tr0) * 1e3; ccnt[0] += issued;  // wall ms per step
+        rnd += issued; idle += issued;
+        for (int k = 0; k < 7; ++k) q[k] += (1.0 - std::pow(0.98, issued)) * (qprior[k] - q[k]);
+        if (issued > pushed) {  // the last step fed the final token (a stop or token maxn): its logits are nextlog
+          nextlog.assign(lg, lg + VOCAB);
+          break;
+        }
+        continue;
+      }
+      // One command buffer per round (context update, drafts, verify: the drafts reach the verify pass's embedding
+      // through tok_in on the GPU), unless the drafts are corrupted on the CPU (df_wrong) or QW_DFSPLIT=1 asks for
+      // separate draft and verify GPU times.
+      const bool split = df_wrong || df_split;
+      id<MTLCommandBuffer> cbd = [queue commandBufferWithUnretainedReferences];
+      // The drafter's context is updated lazily: rounds without drafts leave their captured rows pending in dfCapP
+      // (contiguous from inj_pos) and the next drafting round enters them all, 8 rows per matmul instead of 1.
+      const bool dfd = nd > 0 && !use_m;  // a DFlash draft this round
+      id<MTLCommandBuffer> cbm = nil;     // DFlash probe round: MTP entries and shadow draft
+      if (probing && !use_m && pend) {
+        cbm = [queue commandBufferWithUnretainedReferences];
+        begin(cbm); encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0, true, mtp_tok, SHADOW); end();
+        [cbm commit];
+      }
+      begin(cbd);
+      if (inj_n && (dfd || inj_n + 1 + K > 64)) { encode_df_inject(inj_n, inj_pos, dfCapP, 0); inj_n = 0; }
+      if (pend && !cbm) encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0, use_m, tok_in, 4);  // + the MTP draft
+      if (dfd) encode_df_draft(nd);
+      end();
+      if (split) [cbd commit];
+      if (df_wrong) {  // test: corrupt some drafts (the output must not change)
+        wait(cbd, "draft");
+        for (int j = 0; j < nd; ++j) if (df_wrong == 1 || (gs.passes * 7 + j) % 3 == 0) ti[1 + j] = (ti[1 + j] + 1) % VOCAB;
+      }
+      const int cur0 = cur;
+      id<MTLCommandBuffer> cb = split ? [queue commandBufferWithUnretainedReferences] : cbd;
+      if (!inj_n) inj_pos = pos + fed;
+      df_from = inj_pos; df_dst = dfCapP;  // verify rows land after the pending ones
+      encode_pass(cb, 1 + nd, pos + fed, 0, false, 0, 1, true, true);
+      df_from = INT_MAX;
+      if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * HCD * 2); end(); }
+      [cb commit];
+      wait(cb, "verify");
+      if (split) wait(cbd, "draft");
+      const double gd = split ? cbd.GPUEndTime - cbd.GPUStartTime : 0.0;
+      gs.gpu_draft_s += gd;
+      const double gv = cb.GPUEndTime - cb.GPUStartTime;
+      gs.gpu_verify_s += gv; gs.gpu_verify_at[1 + nd] += gv; gs.verify_n[1 + nd]++;
+      ++gs.passes;
+      const int* va = (const int*)amax.contents + 8;  // the verify pass's argmax per row
+      int n = 0;
+      while (n < nd && va[n] == ti[1 + n]) ++n;
+      ++rnd;
+      if (cbm) {
+        wait(cbm, "mtp");
+        if (rnd > 3) pd_x += (cbm.GPUEndTime - cbm.GPUStartTime) * 1e3;
+        ++sh_n; sh_ok += ((const int*)mtp_tok.contents)[SHADOW / 4] == va[0];
+      }
+      if (use_m) {
+        pm_ms += (now_s() - tr0) * 1e3; ++pm_n; ++sh_n; sh_ok += n; df_mtp_rounds++;
+      } else {
+        idle = nd ? 0 : idle + 1;
+        csum[nd] += (now_s() - tr0) * 1e3; ccnt[nd]++;  // wall ms of the round: GPU time plus the CPU sync gap
+        if (probing && rnd > 3) { pd_ms += (now_s() - tr0) * 1e3; pd_tok += 1 + n; }  // not the first rounds
+      }
+      for (int k = 0; k < 7; ++k) {
+        if (use_m) break;
+        if (k < nd && k <= n) q[k] += df_alpha * ((k < n ? 1.0 : 0.0) - q[k]);  // offered after k accepted drafts
+        else q[k] += 0.02 * (qprior[k] - q[k]);
+      }
+      const int next = va[n];
+      gs.drafted += nd;
+      for (int i = 0; i < nd; ++i) gs.drafted_at[i]++;
+      for (int i = 0; i < n; ++i) gs.accepted_at[i]++;
+      int keep = n;
+      bool stopped = false;
+      for (int i = 0; i < n; ++i) if (is_stop(ti[1 + i])) { keep = i + 1; stopped = true; break; }
+      gs.accepted += keep;
+      const double tnow = now_s();
+      for (int i = 0; i < keep; ++i) { out.push_back(ti[1 + i]); gs.tok_t.push_back(tnow); }
+      const int m = 1 + keep;
+      pending_commit = m;
+      cur = (cur0 + m) % NSLOT;
+      inj_n += m;
+      fed += m;
+      if (mk) { pend = m; ptok.assign(ti + 1, ti + 1 + keep); }
+      if (stopped || (int)out.size() >= maxn) {
+        if (stopped) stop_at = (int)out.size() - 1;
+        nextlog.assign(lg + (size_t)(m - 1) * VOCAB, lg + (size_t)m * VOCAB);
+        break;
+      }
+      out.push_back(next);
+      gs.tok_t.push_back(tnow);
+      if (mk) ptok.push_back(next);
+      if (stream_out(out, stop_at)) maxn = (int)out.size();
+    }
+    if (mk) mtp_pend = pend;
+    if (inj_n) {  // keep the drafter's context complete for a later request
+      id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+      begin(cb); encode_df_inject(inj_n, inj_pos, dfCapP, 0); end();
+      [cb commit];
+      wait(cb, "dflash context");
+    }
+  }
+  int df_wrong = getenv("QW_DF_WRONG") ? atoi(getenv("QW_DF_WRONG")) : 0;  // test: 1 every draft wrong, 2 some
+  int df_adapt = getenv("QW_DFADAPT") ? atoi(getenv("QW_DFADAPT")) : 1;  // 0: always draft df_k
+  int df_vocab = getenv("QW_DFVOCAB") ? atoi(getenv("QW_DFVOCAB")) : 65536;  // token ids the drafter scores
+  double df_alpha = getenv("QW_DFALPHA") ? atof(getenv("QW_DFALPHA")) : 0.03;  // acceptance-rate EMA weight
+  double df_hyst = getenv("QW_DFHYST") ? atof(getenv("QW_DFHYST")) : 0.9;    // keep drafting above this x plain
+  int df_auto = 0;        // --draft auto: DFlash or MTP per run, after probing both (needs --mtp-weights)
+  int df_autop = getenv("QW_DFAUTOP") ? atoi(getenv("QW_DFAUTOP")) : 24;  // auto: probe rounds
+  int df_mtp_rounds = 0;  // auto mode: probe rounds that drafted with the MTP head
+  int df_auto_pick = 0;   // auto mode: 1 DFlash, 2 MTP (0: the run ended while probing)
+  double df_auto_rate[2] = {0, 0};  // auto mode: probe tokens per wall ms of DFlash, MTP
+  int df_sel = getenv("QW_DFSEL") ? atoi(getenv("QW_DFSEL")) : 0;  // 1: candidate selector walk (no gain at width 2-3 on M5 Max)
+  int df_split = getenv("QW_DFSPLIT") ? atoi(getenv("QW_DFSPLIT")) : 0;  // 1: draft and verify in separate buffers
+
   // Speculative decoding. Each round verifies the next token plus up to K drafts in one pass and keeps the longest
   // prefix the model agrees with (greedy) or the speculative-sampling prefix (sampled), so the output is the target's
   // own: a verify pass reproduces sequential decode bit for bit (MTLMathModeSafe, see docs/design.md). The conv rows are
@@ -1825,29 +2530,29 @@ struct Engine {
   // Invariant at the top of the loop: every emitted token but the last is fed, none of them is a stop.
   template <typename StopF>
   void spec_loop(std::vector<int>& out, int& stop_at, int maxn, const SampleP& sp_, std::mt19937_64& rng, int K,
-                 bool use_mtp, bool feed_final, StopF is_stop) {
+                 bool use_mtp, bool feed_final, StopF is_stop, int fed0 = 0) {
     const bool greedy = sp_.temperature <= 0.f;
-    const int pos = n_tokens;
+    const int pos = n_tokens;  // fed0 > 0: a continued dflash_loop (auto mode) has fed out[0..fed0) already
     K = std::min(K, NSLOT - 2);  // smode 0 writes slot (cur+1+t)%NSLOT: a pass may hold at most NSLOT-1 tokens
     std::vector<int> h;          // token history for prompt lookup
-    if (!use_mtp) { h = live_toks; h.push_back(out[0]); }
-    int fed = 0;
+    if (!use_mtp) { h = live_toks; h.insert(h.end(), out.begin(), out.end()); }
+    int fed = fed0;
     // pending MTP rows: hkeep rows [0, pend) hold the target states of positions pos+fed-pend.., each followed by
     // ptok[r]; the last of them is out.back(), the next token to feed
     int pend = has_mtp ? mtp_pend : 0;
     if (use_mtp && pend == 0) die("MTP state missing (no pending row)");
     std::vector<int> ptok;
-    if (pend) ptok = {out[0]};
+    if (pend) ptok = {out.back()};
     int* ti = (int*)tok_in.contents;
     int* pt = has_mtp ? (int*)mtp_tok.contents : nullptr;
     const size_t SCRATCH = 4 * 504;  // mtp_tok bytes for the argmax of sampled drafts (unused)
     std::vector<std::vector<double>> qv;  // sampled drafts: their distributions
     const float* lg = (const float*)logits.contents;
     auto wait = [&](id<MTLCommandBuffer> cb, const char* what) {
-      [cb waitUntilCompleted];
+      gpu_wait(cb);
       if (cb.error) die("%s failed: %s", what, cb.error.localizedDescription.UTF8String);
     };
-    for (int round = 0;; ++round) {
+    for (int round = 0;; ++round) @autoreleasepool {  // per round: the 1-3 command buffers of a round go with it
       for (int r = 0; r < pend; ++r) pt[r] = ptok[r];
       if (is_stop(out.back()) || (int)out.size() >= maxn) {
         if (is_stop(out.back())) stop_at = (int)out.size() - 1;
@@ -2004,6 +2709,17 @@ struct Engine {
     if (!csb) { fprintf(stderr, "[profile] %s\n", err.localizedDescription.UTF8String); return false; }
     profile = true; pnames.clear();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (pstage) {
+      pst_us.clear();
+      encode(cb);
+      pstage_flush();
+      profile = false;
+      double tot = 0;
+      for (auto& a : pst_us) tot += a.second;
+      fprintf(stderr, "[profile] %s nt=%d pos=%d: stage command buffers, sum %.1f us\n", what, nt_, pos0, tot);
+      for (auto& a : pst_us) fprintf(stderr, "  %-14s %8.1f us  %5.1f%%\n", a.first.c_str(), a.second, 100 * a.second / tot);
+      return true;
+    }
     encode(cb);
     profile = false;
     MTLTimestamp c0, g0, c1, g1;
@@ -2145,7 +2861,7 @@ static std::string chip_json(const Chip& c) {
 }
 static std::string g_tune = "none";  // the applied profile (result rows)
 static void apply_tune(const std::string& arg, int& nsg) {
-  static const char* keys[] = {"QW_GUSG", "QW_MDSG", "QW_HSPLIT", "QW_DX", "QW_KS", "QW_CMAX", "QW_PMIN",
+  static const char* keys[] = {"QW_GUSG", "QW_GUR", "QW_MDSG", "QW_HSPLIT", "QW_DX", "QW_KS", "QW_CMAX", "QW_PMIN",
                                "QW_QBK", "QW_NBK", "QW_BM32", "QW_NOSPLITK", "QW_BMG64"};
   std::string spec = !arg.empty() ? arg : getenv("QW_TUNE") ? getenv("QW_TUNE") : "";
   if (spec == "off" || spec == "0") { g_tune = "off"; return; }
@@ -2636,8 +3352,9 @@ int main(int argc, char** argv) {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;
     std::string draft_test, ref_tokens, results_path, tag;  // "FILE" (drafts are the true tokens) or "FILE:wrong" (drafts always wrong)
-    std::string mtpw, tune;
-    int gen = 128, spec = 0, nsg = 0, ctx = 32768, warmup = 1024, kv = 16, mtpk = 0;
+    std::string mtpw, tune, dfdir;
+    int dfk = -1, dfauto = 0;
+    int gen = 128, spec = 0, nsg = 0, ctx = 32768, warmup = 1024, kv = 16, mtpk = 0, vbench = 0;
     bool bw = false, quiet = false, prof = false, nonax = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -2648,6 +3365,9 @@ int main(int argc, char** argv) {
       else if (a == "--spec") spec = atoi(nx().c_str());
       else if (a == "--mtp") mtpk = atoi(nx().c_str());
       else if (a == "--mtp-weights") mtpw = nx();
+      else if (a == "--dflash") dfdir = nx();
+      else if (a == "--df") dfk = atoi(nx().c_str());
+      else if (a == "--draft") { std::string v = nx(); if (v != "auto") die("--draft: only 'auto'"); dfauto = 1; }
       else if (a == "--draft-test") draft_test = nx();
       else if (a == "--ref-tokens") ref_tokens = nx();
       else if (a == "--results") results_path = nx();
@@ -2663,12 +3383,14 @@ int main(int argc, char** argv) {
       else if (a == "--quiet") quiet = true;
       else if (a == "--warmup") warmup = atoi(nx().c_str());
       else if (a == "--profile") prof = true;
+      else if (a == "--verify-bench") vbench = atoi(nx().c_str());
       else if (a == "--no-nax") nonax = true;
       else if (a == "--tune") tune = nx();
       else die("unknown arg %s", a.c_str());
     }
-    if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--spec K] [--mtp K --mtp-weights FILE] [--ctx N]\n"
-                           "  [--nsg N] [--kv 8|16] [--out FILE] [--dump-logits FILE] [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off]\n"
+    if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--ctx N] [--spec K] [--mtp K --mtp-weights FILE]\n"
+                           "  [--dflash DIR [--df K] [--draft auto]] [--nsg N] [--kv 8|16] [--out FILE] [--dump-logits FILE]\n"
+                           "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off]\n"
                            "  eryth serve ... | eryth chip | eryth tune --model DIR [autotune.py args]");
     if (mtpk > 0 && mtpw.empty()) die("--mtp K needs --mtp-weights FILE (tools/mtp_extract.py)");
     if (mtpk > 3) die("--mtp max 3 (verify passes of up to 4 tokens)");
@@ -2679,6 +3401,7 @@ int main(int argc, char** argv) {
     Engine e;
     e.kvbits = kv;
     e.mtp_path = mtpw;
+    e.df_path = dfdir;
     if (nonax) e.nax_req = 0;
     e.init(model, nsg, ctx);
     if (bw) { bw_test(e); if (ids_path.empty()) return 0; }
@@ -2729,7 +3452,18 @@ int main(int argc, char** argv) {
     std::string prefill_path = (e.prefill_mode == 2 || (e.prefill_mode == 0 && (int)prompt.size() >= e.PMIN)) &&
                                !e.dump_layers && e.probe_layer < 0 ? "batched" : "chunk8";
     double t0 = now_s();
-    int first = e.prefill(prompt, 0, fl != nullptr || mtpk > 0);
+    if (e.has_df) e.df_k = dfk < 0 ? std::min(3, e.df_B - 1) : dfk;  // default 3: wider drafts did not pay on M5 Max
+    if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
+    e.df_auto = dfauto;
+    // Both drafters loaded, no width or mode asked for: 8-bit drafts with DFlash (adaptive), 4-bit with MTP, 1 token.
+    // On M5 Max that rule was within 3% of the better of the two in 14 of 18 cells and above --draft auto's probe
+    // (geomean 137.7 vs 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4; docs/design.md).
+    const char* draft_choice = dfauto ? "auto" : "explicit";
+    if (e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0) {
+      if (e.bits < 8) { mtpk = 1; e.df_k = 0; draft_choice = "rule-mtp1"; }
+      else draft_choice = "rule-dflash";
+    }
+    int first = e.prefill(prompt, 0, fl != nullptr || mtpk > 0 || vbench > 0 || e.df_k > 0);
     double t1 = now_s();
     e.dump_layers = false;
     if (!dump_layers.empty()) {
@@ -2750,7 +3484,84 @@ int main(int argc, char** argv) {
       e.pending_commit = 0;
       int pn = getenv("QW_PROFN") ? atoi(getenv("QW_PROFN")) : 2;  // nt=1 profile passes (the first is a warm-up)
       for (int k = 0; k < pn; ++k) e.profile_pass(1, (int)prompt.size());
-      if (!getenv("QW_PROFN")) for (int k = 2; k <= 4; ++k) e.profile_pass(k, (int)prompt.size());
+      if (!getenv("QW_PROFN")) for (int k = 2; k <= (getenv("QW_PROFK") ? atoi(getenv("QW_PROFK")) : 4); ++k) e.profile_pass(k, (int)prompt.size());
+      if (e.has_df) {  // drafter: a draft pass of 1, 2, 3, 7 tokens after the prompt (first one a warm-up), entering 3 rows
+        ((int*)e.tok_in.contents)[0] = prompt.back();
+        for (int nd : {2, 1, 2, 3, 7})
+          e.profile_run([&](id<MTLCommandBuffer> cb) { e.pcb = cb; e.encode_df_draft(nd); }, "dflash draft", nd, e.df_n);
+        e.profile_run([&](id<MTLCommandBuffer> cb) { e.pcb = cb; e.encode_df_inject(3, e.df_n - 3, e.dfCapP, 0); },
+                      "dflash enter", 3, e.df_n - 3);
+      }
+      return 0;
+    }
+    if (vbench > 0) {
+      // Verify-pass cost by width: GPU time of one smode-0 pass of nt tokens at the end of the prompt (median of
+      // vbench reps), and the distinct experts per MoE layer u(nt). The tokens are the engine's own greedy
+      // continuation, i.e. the rows a fully accepted draft would carry. 16 = two chained passes of 8.
+      e.n_tokens = (int)prompt.size(); e.live_toks = prompt;
+      const float* lg0 = (const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB;
+      e.nextlog.assign(lg0, lg0 + VOCAB);
+      if (!e.take_snapshot("vb")) die("verify bench: no room for a state snapshot");
+      bool hit = false;
+      std::vector<int> cont = e.live_generate(16, Engine::SampleP(), {}, hit, 0, 0, false);
+      if ((int)cont.size() < 16 || cont[0] != first) die("verify bench: greedy continuation failed");
+      const int pos = (int)prompt.size();
+      auto restore = [&] { e.restore_snapshot(*e.find_snap("vb")); };
+      restore();
+      std::string rows_ms = "{", rows_u = "{", rows_x = "{";
+      double ms1 = 0;
+      const int widths[] = {1, 2, 3, 4, 5, 6, 7, 8, 16};
+      for (int w : widths) {
+        std::vector<double> t;
+        double usum = 0; int un = 0;
+        for (int r = 0; r <= vbench; ++r) {  // rep 0 is a warm-up
+          double g = 0;
+          for (int h = 0; h < (w > 8 ? 2 : 1); ++h) {
+            const int c = std::min(w - 8 * h, 8);
+            memcpy(e.tok_in.contents, cont.data() + 8 * h, c * 4);
+            const int cur0 = e.cur;
+            id<MTLCommandBuffer> cb = [e.queue commandBuffer];
+            e.encode_pass(cb, c, pos + 8 * h, 0, false, 0, 1, true, true);
+            [cb commit];
+            e.wait_ok(cb, "verify bench");
+            g += cb.GPUEndTime - cb.GPUStartTime;
+            if (r == vbench && h == 0) {  // u(nt) of the first pass: route records of the 40 MoE layers
+              for (int li = 0; li < NLAYER; ++li) { usum += *(const int*)((const char*)e.route.contents + (size_t)li * ROUTE_STRIDE + 544); ++un; }
+            }
+            if (w > 8 && h == 0) { e.pending_commit = c; e.cur = (cur0 + c) % NSLOT; }  // the second half follows the first
+            else { e.cur = cur0; e.pending_commit = 0; }
+          }
+          if (w > 8) restore();
+          if (r > 0) t.push_back(g);
+        }
+        std::sort(t.begin(), t.end());
+        double ms = 1e3 * t[t.size() / 2];
+        if (w == 1) ms1 = ms;
+        char b[128];
+        snprintf(b, sizeof(b), "%s\"%d\": %.3f", w == 1 ? "" : ", ", w, ms); rows_ms += b;
+        snprintf(b, sizeof(b), "%s\"%d\": %.2f", w == 1 ? "" : ", ", w, un ? usum / un : 0.0); rows_u += b;
+        snprintf(b, sizeof(b), "%s\"%d\": %.3f", w == 1 ? "" : ", ", w, ms / ms1); rows_x += b;
+        fprintf(stderr, "[verify] nt %2d: %.3f ms (%.2fx nt=1), u %.1f experts/layer\n", w, ms, ms / ms1, un ? usum / un : 0.0);
+      }
+      rows_ms += "}"; rows_u += "}"; rows_x += "}";
+      char host[256] = {0}; gethostname(host, sizeof(host) - 1);
+      char ts[64]; time_t now_t = time(nullptr); strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S%z", localtime(&now_t));
+      std::string ids_base = ids_path.substr(ids_path.find_last_of('/') + 1);
+      char row[8192];
+      snprintf(row, sizeof(row),
+               "{\"run_id\": \"eryth-verify-%ld-%d\", \"ts\": \"%s\", \"kind\": \"eryth-verify\", \"machine\": %s, \"gpu\": %s, "
+               "\"bits\": %d, \"nsg\": %d, \"ids\": %s, \"tag\": %s, \"prompt\": %zu, \"ctx\": %d, \"kv_bits\": %d, \"nax\": %s, "
+               "\"gpu_arch\": %s, \"reps\": %d, \"prefill_tps\": %.2f, \"gpu_ms_by_nt\": %s, \"x_nt1_by_nt\": %s, "
+               "\"experts_per_layer_by_nt\": %s, \"note\": \"smode-0 verify pass at the prompt end, median GPU time; "
+               "rows = the engine's greedy continuation; 16 = two chained passes of 8\"}",
+               (long)now_t, (int)getpid(), ts, jstr(host).c_str(), jstr(e.dev.name.UTF8String).c_str(), e.bits, e.nsg,
+               jstr(ids_base).c_str(), jstr(tag).c_str(), prompt.size(), e.maxctx, e.kvbits, e.nax ? "true" : "false",
+               jstr(e.gpu_arch).c_str(), vbench, prompt.size() / (t1 - t0), rows_ms.c_str(), rows_x.c_str(), rows_u.c_str());
+      printf("%s\n", row);
+      if (!results_path.empty() && results_path != "-") {
+        FILE* rf = fopen(results_path.c_str(), "a");
+        if (rf) { fprintf(rf, "%s\n", row); fclose(rf); }
+      }
       return 0;
     }
     std::vector<int> out = {first};
@@ -2762,14 +3573,14 @@ int main(int argc, char** argv) {
     double gpu_s = 0;                  // summed GPU time of decode command buffers
     std::vector<double> tok_t;         // wall time at which each decoded token became available
     long disp0 = e.ndisp; double enc0 = e.enc_s;
-    if (mtpk > 0) {
-      // MTP drafts on the live-state path (the serve-mode loop), without feeding the final token
+    if (mtpk > 0 || e.df_k > 0) {
+      // MTP / DFlash drafts on the live-state path (the serve-mode loop), without feeding the final token
       e.n_tokens = (int)prompt.size(); e.live_toks = prompt;
       const float* lg = (const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB;
       e.nextlog.assign(lg, lg + VOCAB);
       bool hit = false;
       out = e.live_generate(gen, Engine::SampleP(), eos, hit, 0, mtpk, false);
-      if (out.empty() || out[0] != first) die("MTP path: first token %d != %d", out.empty() ? -1 : out[0], first);
+      if (out.empty() || out[0] != first) die("draft path: first token %d != %d", out.empty() ? -1 : out[0], first);
       steps = e.gs.passes; drafted_total = e.gs.drafted; accepted_total = e.gs.accepted;
       gpu_s = e.gs.gpu_draft_s + e.gs.gpu_verify_s; tok_t = e.gs.tok_t;
     } else if (spec == 0) {
@@ -2791,7 +3602,7 @@ int main(int argc, char** argv) {
         if (done >= issued) break;
         id<MTLCommandBuffer> cb = inflight[done];
         inflight[done] = nil;  // only the (at most two) passes in flight stay referenced
-        [cb waitUntilCompleted];
+        gpu_wait(cb);
         gpu_s += cb.GPUEndTime - cb.GPUStartTime;
         tok_t.push_back(now_s());
         if (cb.error) die("decode failed: %s", cb.error.localizedDescription.UTF8String);
@@ -2829,7 +3640,7 @@ int main(int argc, char** argv) {
         int cur0 = e.cur;
         id<MTLCommandBuffer> cb = [e.queue commandBufferWithUnretainedReferences];
         e.encode_pass(cb, T, pos, 0, false, 0, 1, true, fl != nullptr);
-        [cb commit]; [cb waitUntilCompleted];
+        [cb commit]; gpu_wait(cb);
         gpu_s += cb.GPUEndTime - cb.GPUStartTime;
         if (cb.error) die("verify failed: %s", cb.error.localizedDescription.UTF8String);
         const int* am = (const int*)e.amax.contents + 8;
@@ -2860,6 +3671,7 @@ int main(int argc, char** argv) {
     if (fl) fclose(fl);
     if (!out_path.empty()) {
       FILE* f = fopen(out_path.c_str(), "w");
+      if (!f) die("--out %s: %s", out_path.c_str(), strerror(errno));
       for (size_t i = 0; i < out.size(); ++i) fprintf(f, "%d\n", out[i]);
       fclose(f);
     }
@@ -2899,22 +3711,25 @@ int main(int argc, char** argv) {
     {  // the launch geometry this run used and the tune profile it came from (tools/autotune.py)
       auto ev = [](const char* k) { const char* v = getenv(k); return std::string(v ? v : ""); };
       char kb[512];
-      snprintf(kb, sizeof(kb), ", \"tune\": %s, \"knobs\": {\"nsg\": %d, \"gusg\": %d, \"mdsg\": %d, \"hsplit\": %d, \"dx\": %d, "
-               "\"ks\": %d, \"cmax\": %d, \"pmin\": %d, \"qbk\": %d, \"nbk\": %d, \"bm32\": %s, \"nosplitk\": %s, \"bmg64\": %s}}",
-               jstr(g_tune).c_str(), e.nsg, e.gusg, e.mdsg, e.hsplit, e.dx, e.kspl, e.CMAX, e.PMIN, e.qbk, e.nbk,
-               jstr(ev("QW_BM32")).c_str(), jstr(ev("QW_NOSPLITK")).c_str(), jstr(ev("QW_BMG64")).c_str());
+      snprintf(kb, sizeof(kb), ", \"tune\": %s, \"knobs\": {\"nsg\": %d, \"gusg\": %d, \"gur\": %d, \"mdsg\": %d, \"hsplit\": %d, \"dx\": %d, "
+               "\"ks\": %d, \"cmax\": %d, \"pmin\": %d, \"qbk\": %d, \"nbk\": %d, \"bm32\": %s, \"nosplitk\": %s, \"bmg64\": %s, "
+               "\"spin\": %s, \"maxtg\": %s}}",
+               jstr(g_tune).c_str(), e.nsg, e.gusg, e.gur, e.mdsg, e.hsplit, e.dx, e.kspl, e.CMAX, e.PMIN, e.qbk, e.nbk,
+               jstr(ev("QW_BM32")).c_str(), jstr(ev("QW_NOSPLITK")).c_str(), jstr(ev("QW_BMG64")).c_str(),
+               jstr(ev("QW_SPIN")).c_str(), jstr(ev("QW_MAXTG")).c_str());
       srow = srow.substr(0, srow.size() - 1) + kb;
     }
-    if (mtpk > 0) {  // MTP: acceptance by draft position, GPU time per round (draft passes, verify pass by size)
+    if (mtpk > 0 || e.df_k > 0) {  // MTP / DFlash: acceptance by draft position, GPU time per round (draft, verify by size)
       const Engine::GenStats& g = e.gs;
+      const int kk = mtpk > 0 ? mtpk : e.df_k;
       int rounds = 0;
       for (int k = 1; k <= NTMAX; ++k) rounds += g.verify_n[k];
       std::string da = "[", aa = "[", vn = "[", vm = "[";
-      for (int k = 0; k < mtpk; ++k) {
+      for (int k = 0; k < kk; ++k) {
         if (k) { da += ", "; aa += ", "; }
         da += std::to_string(g.drafted_at[k]); aa += std::to_string(g.accepted_at[k]);
       }
-      for (int k = 1; k <= mtpk + 1; ++k) {
+      for (int k = 1; k <= kk + 1; ++k) {
         if (k > 1) { vn += ", "; vm += ", "; }
         char b[32]; snprintf(b, sizeof(b), "%.3f", g.verify_n[k] ? 1e3 * g.gpu_verify_at[k] / g.verify_n[k] : 0.0);
         vn += std::to_string(g.verify_n[k]); vm += b;
@@ -2927,6 +3742,21 @@ int main(int argc, char** argv) {
                da.c_str(), aa.c_str(), vn.c_str(), vm.c_str(), rounds ? 1e3 * g.gpu_draft_s / rounds : 0.0,
                rounds ? 1e3 * g.gpu_verify_s / rounds : 0.0, e.mtp_wrong);
       srow = srow.substr(0, srow.size() - 1) + b2;
+      if (e.has_df && e.df_k == 0) {  // drafter loaded, MTP chosen (draft rule)
+        srow = srow.substr(0, srow.size() - 1) + ", \"draft_choice\": \"" + draft_choice + "\"}";
+      }
+      if (e.df_k > 0) {
+        char b3[1024];
+        snprintf(b3, sizeof(b3), ", \"dflash\": %d, \"dflash_drafter\": %s, \"dflash_tapmode\": %d, \"dflash_wrong\": %d, "
+                 "\"dflash_adaptive\": %d, \"dflash_split\": %d, \"dflash_vocab\": %d, \"dflash_selector\": %d, \"dflash_bits\": %d, "
+                 "\"dflash_auto\": %d, \"dflash_mtp_rounds\": %d, \"dflash_auto_pick\": \"%s\", "
+                 "\"dflash_auto_rate\": [%.4f, %.4f], \"dflash_auto_probe\": %d, \"draft_choice\": \"%s\"}",
+                 e.df_k, jstr(dfdir.substr(dfdir.find_last_of('/') + 1)).c_str(), e.df_tapmode, e.df_wrong, e.df_adapt,
+                 e.df_wrong || e.df_split, std::min(e.df_vocab, VOCAB), (int)(e.df_has_sel && e.df_sel), e.df_bits,
+                 e.df_auto, e.df_mtp_rounds, e.df_auto_pick == 2 ? "mtp" : e.df_auto_pick == 1 ? "dflash" : "none",
+                 e.df_auto_rate[0], e.df_auto_rate[1], e.df_autop, draft_choice);
+        srow = srow.substr(0, srow.size() - 1) + b3;
+      }
     }
     printf("%s\n", srow.c_str());
     if (results_path.empty()) {
