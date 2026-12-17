@@ -1,0 +1,51 @@
+{
+ "set": "eryth-prompts-v1-df",
+ "sources_sha256": "1cd847d083e4a7d1cb3b1027e8232728c8b33f7c44aaca6ce9ccec13b27879f7",
+ "built_with": {
+  "tokenizers": "0.23.3"
+ },
+ "files": [
+  {
+   "file": "code_2048.txt",
+   "kind": "code",
+   "length": 2048,
+   "tokens": 1792,
+   "sha256": "28f1874ecff5891821054b5d73e5ef0d785b4da119402fb24b3c83762ef53d0e"
+  },
+  {
+   "file": "code_16384.txt",
+   "kind": "code",
+   "length": 16384,
+   "tokens": 16128,
+   "sha256": "e8c26c2e27046f199da609c4cfeea941cea4abb50320f7ffdc4108e564cca9c7"
+  },
+  {
+   "file": "code_65536.txt",
+   "kind": "code",
+   "length": 65536,
+   "tokens": 65280,
+   "sha256": "5b9c39c4e3cace1a4a0c68a92f02403486a076541628359b0122ac861bd87bb5"
+  },
+  {
+   "file": "prose_2048.txt",
+   "kind": "prose",
+   "length": 2048,
+   "tokens": 1792,
+   "sha256": "368f26e13dce8d6ad01f416ed95c9567977b2d9a79c313e97e045aeb82f238ab"
+  },
+  {
+   "file": "prose_16384.txt",
+   "kind": "prose",
+   "length": 16384,
+   "tokens": 16128,
+   "sha256": "cc76bfacc949269574eeda516215ce959f873b84e7c097293a56f4897d468cd1"
+  },
+  {
+   "file": "prose_65536.txt",
+   "kind": "prose",
+   "length": 65536,
+   "tokens": 65280,
+   "sha256": "7f2895a78ff1d1114118dfae37e3fcdeb6a6d93a314e22ab2a37d1007765bc87"
+  }
+ ]
+}
