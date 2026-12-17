@@ -189,7 +189,8 @@ class Server:
         if getattr(a, "cache_generated", False):
             cmd.append("--cache-generated")
         for flag, v in (("--model-id", a.model_id), ("--kv", a.kv), ("--engine-args", a.engine_args or None),
-                        ("--engine-log", a.engine_log), ("--stats-log", a.stats_log)):
+                        ("--engine-log", a.engine_log), ("--stats-log", a.stats_log),
+                        ("--mtp", getattr(a, "mtp", None)), ("--mtp-weights", getattr(a, "mtp_weights", None))):
             if v is not None:
                 cmd += [flag, str(v)]
         self.proc = subprocess.Popen(cmd, env=dict(os.environ), stderr=None if os.environ.get("ERYTH_TEST_LOG")

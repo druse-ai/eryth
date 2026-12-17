@@ -176,9 +176,12 @@ def main():
                 live = live + (ids if stop_in_state or finish != "stop" else ids[:-1])
                 r.update(ids=ids, finish=finish, predicted_n=len(ids), predicted_ms=round(12.6 * len(ids), 3),
                          predicted_tps=79.4, n_tokens=len(live))
+                if c.get("mtp") or c.get("spec"):  # as eryth: drafted and kept draft tokens
+                    r.update(spec_drafted=2 * len(ids), spec_accepted=len(ids) // 2)
                 if debug:
                     r["state"] = state
                     r["sampling"] = {k: c.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "seed")}
+                    r["drafts"] = {k: c.get(k) for k in ("spec", "mtp")}
             elif cmd == "snapshot":
                 snaps.pop(c["name"], None)
                 snaps[c["name"]] = list(live)
