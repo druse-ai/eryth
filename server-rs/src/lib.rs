@@ -20,6 +20,9 @@ The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
     eryth server --model DIR [--port 8104 ...]   OpenAI-compatible HTTP server (docs/server.md)
     eryth serve --model DIR [--ctx auto]         engine JSON-lines protocol on stdin/stdout (docs/protocol.md)
     eryth --model DIR --ids FILE [--gen N]       one-shot generation from token ids
+        [--mtp K --mtp-weights FILE]             multi-token-prediction drafts (K = 1-3), same tokens as greedy
+    eryth chip                                   this GPU's key for tune profiles
+    eryth tune --model DIR                       per-chip launch tuning (source checkout: tools/autotune.py)
     eryth --version";
 
 /// Entry point for the commands the engine binary delegates: `server ...`, `--version`/`-V`,

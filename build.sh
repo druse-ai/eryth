@@ -27,7 +27,7 @@ else
   server=(server-rs/target/release/liberyth_server.a)
 fi
 clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wno-unused-function -Ibuild src/engine.mm "${server[@]}" \
-  -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -framework Metal -framework Foundation -Wl,-dead_strip \
+  -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -framework Metal -framework Foundation -framework IOKit -Wl,-dead_strip \
   -o build/eryth
 if [ "${ERYTH_STRIP:-0}" = 1 ]; then strip build/eryth; fi
 # Offline compile of the kernels for every weight width and KV cache variant the engine selects (MODEL_BITS 4/8;
@@ -44,6 +44,16 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
     done
   done
   echo "offline kernel check passed (MODEL_BITS 4/8 x KV8/BK8 0/0, 1/1, 1/0)"
+  # the tensor-op matmul library (M5 and later: the engine builds it at Metal 4.0 when the GPU has neural
+  # accelerators), when this SDK knows Metal 4
+  if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then
+    for b in 4 8; do
+      xcrun metal -std=metal4.0 -DMODEL_BITS=$b -DNAX=1 -DNAXONLY=1 -DNSG=2 -c src/kernels.metal -o build/kn$b.air
+    done
+    echo "offline tensor-op kernel check passed (Metal 4.0, MODEL_BITS 4/8)"
+  else
+    echo "skipped the offline tensor-op kernel check (this SDK has no Metal 4.0)"
+  fi
 else
   echo "skipped the offline kernel check (no Metal toolchain: xcodebuild -downloadComponent MetalToolchain);" \
        "kernels compile at startup"
