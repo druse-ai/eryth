@@ -36,9 +36,10 @@ CHARTS = {
         "title": "Qwen4-35B-A3B · Mac Studio, M5 Max (18-core CPU, 40-core GPU), 128 GB, 8-bit weights",
         "series": [("eryth", "s0"), ("mlx-vlm", "s1"), ("llama.cpp", "s2")],
         "prompts": ["2K", "16K", "64K", "256K"],
+        "note": "greedy, 128 tokens, 16-bit KV; llama.cpp: Q8_0 GGUF, llama-bench",
         "data": {
-            "Decode": {"eryth": [None] * 4, "mlx-vlm": [None] * 4, "llama.cpp": [None] * 4},
-            "Prefill": {"eryth": [None] * 4, "mlx-vlm": [None] * 4, "llama.cpp": [None] * 4},
+            "Decode": {"eryth": [107.9, 108.4, 105.8, 96.8], "mlx-vlm": [64.9, 57.6, 45.5, 24.3], "llama.cpp": [84.4, 82.5, 76.4, 59.3]},
+            "Prefill": {"eryth": [1598, 1482, 1444, 1320], "mlx-vlm": [2497, 2369, 2251, 1572], "llama.cpp": [2013, 2041, 1927, 1691]},
         },
     },
 }
