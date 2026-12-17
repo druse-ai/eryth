@@ -1,7 +1,8 @@
 #!/bin/bash
-# Reproduce one machine's speed table (docs/benchmarks.md): eryth, mlx-vlm and llama.cpp on the same machine, at
-# several prompt lengths, every run sampled for machine state through tools/bench.sh. This is the method of the
-# M4 Max table; the M4 Pro and M5 Max tables were made with the same tools one run at a time (see the page).
+# One machine's speed table (docs/benchmarks.md): eryth, mlx-vlm and llama.cpp on the same machine, at several
+# prompt lengths of the canonical prompt set (tools/prompts.py), every run sampled for machine state through
+# tools/bench.sh. eryth, mlx-vlm and llama-server read the same id files; llama-bench makes its own synthetic tokens
+# and is run at the same token counts.
 #
 # usage: MLX=<MLX snapshot dir> [GGUF=<first .gguf shard> LLAMA_BIN=<llama.cpp build/bin>] tools/bench_compare.sh
 #
@@ -9,14 +10,19 @@
 #   MLX        mlx-community Qwen4-35B-A3B 4-bit or 8-bit snapshot directory (required)
 #   GGUF       first shard of the GGUF to compare with; unset: no llama.cpp rows
 #   LLAMA_BIN  directory with llama-bench and llama-server [build/bin of a llama.cpp checkout, required with GGUF]
-#   PY         python with mlx-vlm installed (mlx-vlm rows, and the prompt ids) [python3]
-#   TEXT       a text file (e.g. a Project Gutenberg book) to build the prompts from with tools/mkids.py; unset: the
-#              Python source of the installed mlx-vlm via tools/ref.py mkids, which is how the M4 Max prompts were made
-#   DEPTHS     prompt lengths in tokens ["2048 16384 65536 131072"]
+#   PY         python with mlx-vlm installed (mlx-vlm rows; its `tokenizers` builds the prompt set) [python3]
+#   PROMPTS    directory of the canonical prompt set [.scratch/prompts/eryth-prompts-v1]; built and checked against
+#              tools/prompt_set/manifest.json with tools/prompts.py build before the first row
+#   DEPTHS     nominal lengths of the set to run, any of 2048 16384 65536 131072 262144 524288 1048576
+#              ["2048 16384 65536 131072"]; each prompt has exactly length - 256 tokens, and every engine gets a
+#              context of exactly `length` tokens (eryth --ctx, llama-server -c)
+#   ALLOW_UNPINNED=1  use ids_<length>.txt files in PROMPTS that are not the canonical set (no build, no check;
+#              tools/bench.sh then records "prompt_pinned": false in every row). Without it, unpinned files stop the run.
 #   GEN [128]  NSG (eryth --nsg) [empty: eryth's default]  KV (eryth --kv, 16 or 8) [16]
 #   MB         MLX_MAX_MB_PER_BUFFER for the mlx-vlm rows [unset]
 #   WHAT       which rows ["mlxvlm eryth llamabench llamaids"]
-#   OUT        output directory [.scratch/compare-<date>]; rows go to OUT/results.jsonl, the table to OUT/table.md
+#   OUT        output directory [.scratch/compare-<date>]; rows go to OUT/results.jsonl, the table to OUT/table.md.
+#              Every row carries prompt_set, prompt_length, prompt_tokens and prompt_sha256 (tools/bench.sh).
 #   LOADMAX [1.5]  TRIES [3]  GATE_MAX [900 s]: before every row, wait (up to GATE_MAX) until the 1-minute load is
 #              below LOADMAX, no macOS media/knowledge analyser runs and no process uses >= 20% CPU; a row that
 #              tools/bench.sh marks contended is run again, up to TRIES times. Contended rows stay in the file.
@@ -74,6 +80,14 @@ row() {  # row LABEL CMD...: wait for an idle machine, run through bench.sh, red
   fail "$label: still contended after $TRIES tries (rows kept, marked contended)"
 }
 
+PROMPTS=${PROMPTS:-.scratch/prompts/eryth-prompts-v1}
+if [[ ${ALLOW_UNPINNED:-0} == 1 ]]; then
+  export ALLOW_UNPINNED
+  log "ALLOW_UNPINNED=1: prompts from $PROMPTS are used as they are; rows record whether they are pinned"
+else
+  "$PY" tools/prompts.py build --out "$PROMPTS"
+fi
+PROMPTS=$(cd "$PROMPTS" && pwd)
 [ -x build/eryth ] || ./build.sh
 log "eryth src sha1: $(shasum src/engine.mm src/kernels.metal | cut -c1-12 | tr '\n' ' ')binary $(shasum build/eryth | cut -c1-12)"
 log "model $MLX ($BITS-bit); gguf ${GGUF:-none}; depths $DEPTHS; gen $GEN; kv $KV; nsg ${NSG:-default}; what $WHAT"
@@ -83,19 +97,9 @@ python3 -c 'import json, sys; sys.path.insert(0, "tools"); import machine_state;
   | tee "$OUT/host.json"
 
 for d in $DEPTHS; do
-  IDS=$OUT/ids_$d.txt
-  if [[ ! -s $IDS ]]; then
-    if [ -n "${TEXT:-}" ]; then
-      "$PY" tools/mkids.py --model "$MLX" --depth "$d" --out "$IDS" "$TEXT"
-    else
-      "$PY" tools/ref.py mkids --model "$MLX" --depth "$d" --out "$IDS"
-    fi
-  fi
+  IDS=$PROMPTS/ids_$d.txt
+  [[ -s $IDS ]] || { log "no $IDS: $d is not a length of the prompt set"; exit 1; }
   n=$(wc -w < "$IDS" | tr -d ' ')
-  if (( n < d - 64 )); then
-    log "ids_$d.txt has only $n tokens: the source text is too short for this depth; set TEXT to a longer text"
-    exit 1
-  fi
   log "ids_$d.txt: $n tokens, sha256 $(shasum -a 256 "$IDS" | cut -c1-16)"
   REF=$OUT/ref_$d.txt
   if has mlxvlm; then
@@ -105,16 +109,16 @@ for d in $DEPTHS; do
   if has eryth; then
     extra=(); [[ -s $REF ]] && extra=(--ref-tokens "$REF")
     row eryth-$d ./build/eryth --model "$MLX" --ids "$IDS" --gen "$GEN" ${NSG:+--nsg $NSG} \
-      --ctx $(( d + GEN + 1024 )) --kv "$KV" --warmup 1024 --out "$OUT/eryth_$d.txt" --quiet --results - \
+      --ctx "$d" --kv "$KV" --warmup 1024 --out "$OUT/eryth_$d.txt" --quiet --results - \
       --tag compare ${extra[@]+"${extra[@]}"}
   fi
   if has llamabench; then
     reps=2; (( d > 16384 )) && reps=1
-    row llamabench-$d python3 tools/llama_h2h.py bench --bin "$LLAMA_BIN" --gguf "$GGUF" --depth "$d" \
-      --gen "$GEN" --reps $reps
+    row llamabench-$d python3 tools/llama_h2h.py bench --bin "$LLAMA_BIN" --gguf "$GGUF" --depth "$n" \
+      --length "$d" --gen "$GEN" --reps $reps
   fi
   if has llamaids; then
-    row llamaids-$d python3 tools/llama_h2h.py ids --bin "$LLAMA_BIN" --gguf "$GGUF" --ids "$IDS" --gen "$GEN" \
+    row llamaids-$d python3 tools/llama_h2h.py ids --bin "$LLAMA_BIN" --gguf "$GGUF" --ids "$IDS" --ctx "$d" --gen "$GEN" \
       --ref "$REF" --out "$OUT/llama_$d.txt" --log "$OUT/llama_server_$d.log"
   fi
 done

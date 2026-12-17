@@ -5,7 +5,7 @@ hand-written kernels, and a token's whole forward pass runs in one command buffe
 
 | Model | Weights | Context |
 |---|---|---|
-| Qwen4-35B-A3B | MLX 4-bit, 8-bit | 1M tokens (tested to 1,039,996) |
+| Qwen4-35B-A3B | MLX 4-bit, 8-bit | 1M tokens (the model's native context) |
 
 ## Performance
 
@@ -28,21 +28,19 @@ UD-Q4_K_M GGUF, whose dense layers and output head stay at 8 bits: by a count of
 (an estimate, not measured memory traffic) it reads about 3.2 GB of weights per token against 1.9 GB for the MLX
 4-bit weights, so the weights are not the same.
 
-Other machines, with llama.cpp measured by llama-bench on its own synthetic tokens (a different workload from the
-prompt ids above; mean of its repetitions):
+The prompts are public and pinned: chat-templated requests over the Python source of mlx-vlm at commit ec9a754,
+rebuilt from the public files with matching SHA-256 (docs/benchmarks.md, section 1). They are not yet the canonical
+prompt set, so these rows are marked "legacy prompts, rerun pending".
 
-| Machine | Weights | eryth 2K / 64K | mlx-vlm 2K / 64K | llama-bench 2K / 64K |
-|---|---|---|---|---|
-| MacBook Pro (Mac16,7), M4 Pro, 14-core CPU (10P + 4E), 20-core GPU, 48 GB, 273 GB/s, macOS 26.7.3 | 4-bit | 79.8 / 77.1 † | 57.7 / 30.9 † | 43.6 † / 38.1 † |
-| Mac Studio (Mac17,14), M5 Max, 18-core CPU (6 super + 12 performance), 40-core GPU, 128 GB, 614 GB/s, macOS 27.2 | 8-bit | 107.9 / 105.8 | 64.9 / 45.5 | 84.4 / 76.4 |
-
-† from a run during which a macOS background service used 20% CPU or more. On the M4 Pro, eryth and mlx-vlm read
-different prompts at 2K, mlx-vlm had no warm-up there and its 2K value is the faster of two runs, and the eryth build
-predates later kernel changes. On the M5 Max, mlx-vlm and llama.cpp prefill faster than eryth; both use the GPU's
-matrix accelerators and eryth does not yet, which is the likely reason (not isolated by a measurement).
-[docs/benchmarks.md](docs/benchmarks.md) has the method, full machine specs, the exact versions, weights and commands
-for every engine, prefill, the 8-bit KV cache and the 1M-token runs, and the `results.jsonl` row behind each number;
-`tools/bench_compare.sh` reruns one machine's table.
+From now on every benchmark here uses one canonical prompt set, `eryth-prompts-v1`: public-domain books from the
+PG-19 test set and CPython 3.13.1 source files, fetched from pinned URLs, tokenized with the Qwen4 tokenizer at a
+pinned revision, at 2K to 1M tokens (`tools/prompts.py`; hashes in `tools/prompt_set/manifest.json`).
+`tools/bench.sh` refuses prompt files outside the set and records the prompt's SHA-256 in every row. Numbers for the
+other machines (an M4 Pro and an M5 Max) were measured on prompts that cannot be rebuilt from public text and have
+been taken out; they will be published after the rerun on the canonical set, and so will the M4 Max rerun.
+[docs/benchmarks.md](docs/benchmarks.md) has the method, the machine specs, the exact versions, weights and commands
+for every engine, prefill, and the `results.jsonl` row behind each number; `tools/bench_compare.sh` reruns one
+machine's table on the canonical set.
 
 ## Install
 

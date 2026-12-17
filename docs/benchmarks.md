@@ -1,16 +1,31 @@
 # Benchmarks
 
-Speed of Qwen4-35B-A3B on three Macs, eryth against mlx-vlm and llama.cpp on the same machine, measured on
-2026-12-16. This page gives the method, the machines, the exact software and weights, the commands with every flag
-that was set, and the results. Every number in the result tables is a row in [`results.jsonl`](../results.jsonl);
-each machine's section lists the timestamps of those rows. Where something was not recorded, the page says so.
+Speed of Qwen4-35B-A3B, eryth against mlx-vlm and llama.cpp on the same machine. This page gives the method, the
+prompts, the machine, the exact software and weights, the commands with every flag that was set, and the results.
+Every number in the result tables is a row in [`results.jsonl`](../results.jsonl); the results section lists the
+timestamps of those rows. Where something was not recorded, the page says so.
+
+Status, 2026-12-16:
+
+- From now on every benchmark uses one canonical prompt set, `eryth-prompts-v1` (section 1): public text from pinned
+  URLs, tokenized with the model's own tokenizer at a pinned revision, at seven lengths from 2K to 1M tokens, the
+  same token ids for every engine on every machine. `tools/bench.sh` refuses prompt files outside the set unless
+  told otherwise and records the prompt's SHA-256 in every row.
+- The only numbers published here are the M4 Max rows of 2026-12-16. Their prompts are public and pinned (the
+  legacy set in section 1, rebuilt from public files with matching hashes) but are not the canonical set, so every
+  M4 Max value is marked "legacy prompts, rerun pending".
+- Numbers measured on an M4 Pro and an M5 Max were published here earlier. Their prompts were made from text that
+  is not public (earlier development versions of this repository's source files, internal notes), several id files
+  were overwritten later, and some were made at a commit that was not recorded, so nobody can rebuild them. Those
+  numbers and their rows have been taken out of this page, the README, the charts and `results.jsonl` (they remain in
+  the git history). The M4 Pro and M5 Max numbers will be published after the rerun on the canonical set.
 
 1. [Method](#1-method)
-2. [Machines](#2-machines)
+2. [Machine](#2-machine)
 3. [Software and weights](#3-software-and-weights)
 4. [Commands](#4-commands)
-5. [Results](#5-results): [M4 Max](#m4-max-4-bit-weights) (same prompt ids for every engine), [M4 Pro](#m4-pro-4-bit-weights), [M5 Max](#m5-max-8-bit-weights)
-6. [Correctness summary](#6-correctness-summary)
+5. [Results](#5-results)
+6. [Correctness](#6-correctness)
 
 ## 1. Method
 
@@ -28,69 +43,140 @@ each machine's section lists the timestamps of those rows. Where something was n
 - **Warm-up**: eryth `--warmup 1024` (the default) prefills the first 1,024 prompt tokens, resets, and then starts the
   timed run. `tools/ref.py gen --warmup 1024` does the same for mlx-vlm (1,024 prompt tokens and 8 generated tokens,
   untimed). llama-server gets one untimed request with the first 1,024 ids and 8 generated tokens. llama-bench runs
-  its own untimed warm-up. Exception: the M4 Pro mlx-vlm rows at 2K and 16K had no warm-up.
+  its own untimed warm-up.
 - **Repetitions**: eryth, mlx-vlm and llama-server are one timed run per row, so their values have no run-to-run
-  distribution, and how far a repeat would move them was not measured. llama-bench averages `-r` runs (3, 2 or 1,
-  given per machine below) and the row keeps the standard deviation (`stddev_tps` or `prefill_tps_sd`,
+  distribution, and how far a repeat would move them was not measured. llama-bench averages `-r` runs (2 at 2K and
+  16K, 1 at 64K and 128K on the M4 Max) and the row keeps the standard deviation (`prefill_tps_sd`,
   `decode_tps_sd`); the M4 Max 16K decode value has 5.6 tok/s over 2 runs. The engines ran in a fixed order at each
-  length (on the M4 Max: mlx-vlm, eryth, llama-bench, llama-server), not alternated.
-- **KV cache**: 16-bit for all engines unless a table says otherwise (eryth `--kv 16`, mlx-vlm's default bf16 cache,
-  llama.cpp `-ctk f16 -ctv f16`).
+  length (mlx-vlm, eryth, llama-bench, llama-server), not alternated.
+- **KV cache**: 16-bit for all engines (eryth `--kv 16`, mlx-vlm's default bf16 cache, llama.cpp `-ctk f16 -ctv f16`).
 
-### Prompts
+### The canonical prompt set (`eryth-prompts-v1`)
 
-A prompt is a file of token ids: one chat-templated user message that asks for an explanation of a source text,
-followed by the generation prefix `<|im_start|>assistant\n<think>` (thinking on). The text is cut by a binary search
-on its length so that the whole prompt has close to the target number of tokens, which is why the counts are a few
-tokens under 2,048, 16,384 and so on. On each machine eryth, mlx-vlm and llama-server read the same id file (one
-exception, on the M4 Pro, is noted in its section). llama-bench does not read prompts; it generates its own tokens.
+Every prompt is one chat-templated user message in the model's own template, built from public text that anyone can
+download and check:
 
-Two tools make the id files:
+- **Books**: the first 8 books, by ascending Project Gutenberg number, of the PG-19 test split (Rae et al., 2019),
+  from the dataset authors' public bucket with each object's generation pinned in the URL. PG-19 is the standard
+  long-document language-modelling set: whole public-domain books published before 1919, unchanged since
+  2019-09-16. The 8 books give 909,358 tokens of prose.
+- **Code**: 25 standard-library modules of CPython v3.13.1 (commit `067145177975eadd61a0c907d0d177f7b6a5a3de`), from
+  GitHub's raw files at that commit, sorted by path. They give 412,336 tokens of Python.
+- **Tokenizer**: `tokenizer-compat/tokenizer.json` of `Qwen/Qwen4-35B-A3B` at revision
+  `c93e56b88723044caa5fb44d752795e41f7a0cc8` (SHA-256 `acfb8b5f1aef...`, the same file as in the mlx-community 4-bit
+  and 8-bit repositories used below).
 
-- `tools/ref.py mkids --model <MLX snapshot> --depth N --out ids_N.txt` (needs mlx-vlm and transformers). The text is
-  the Python source of the installed mlx-vlm package: `models/qwen*/*.py`, then `generate/*.py`, sorted by path,
-  each file preceded by `# file: <path>`. The request is "Read the following Python source and explain, step by
-  step, what the Qwen4 decode path does." The model's own chat template is applied through transformers'
-  `apply_chat_template(add_generation_prompt=True)`, which adds the template's default system line
-  `Reasoning effort is set to high.`
-- `tools/mkids.py --model <MLX snapshot> --depth N --out ids_N.txt TEXT_FILE...` (needs only `tokenizers`). The text
-  is the given files, each preceded by `# file: <name>`. The request is "Read the following source and explain, step
-  by step, what it does." The template is written out by hand, without a system line.
+Why this text: real prose and real code are what this model reads at long context (books and documents, coding
+agents working through a repository), and both are needed because the speed of a mixture-of-experts model can depend
+on the token content: the router picks experts per token, and the sparse attention indexer picks key blocks per
+token. Synthetic or repeated text does not behave like either. Both sources are large enough that even the 1M prompt
+repeats nothing, are fixed at a pinned revision, and allow redistribution (public domain books, Apache 2.0 for PG-19,
+the PSF License for CPython).
 
-The prompts behind each table:
+The layout, the same at every length (`tools/prompt_set/sources.json` holds the recipe, URLs and SHA-256 of every
+input):
 
-| machine, rows | prompt tokens | made with | text | public |
-|---|---|---|---|---|
-| M4 Max, all rows | 2,044 / 16,380 / 65,535 / 131,071 | `tools/ref.py mkids` | mlx-vlm source at commit ec9a754 | yes |
-| M4 Pro eryth 2K and 16K; M5 Max 2K and 16K | 2,045 / 16,381 | `tools/mkids.py` | an earlier development version of eryth's `src/kernels.metal` | no |
-| M4 Pro eryth and mlx-vlm 64K | 65,530 | `tools/mkids.py` | earlier development versions of `src/kernels.metal` and `src/engine.mm` | no |
-| M4 Pro mlx-vlm 2K and 16K | 2,044 / 16,380 | `tools/ref.py mkids` (inferred from the counts; the files were overwritten later) | mlx-vlm source, commit not recorded | yes, but not pinned |
-| M4 Pro 128K; M4 Pro 8-bit KV rows at 64K and above; M5 Max 64K and above | 65,534 to 1,039,996 | `tools/mkids.py` | internal notes and scripts | no |
+```
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+The text below has two parts: excerpts from public-domain books, then Python source files from the CPython
+standard library. Read all of it. Then summarize each book excerpt in a few sentences, and explain what each source
+file does and how its main functions work.
 
-The SHA-256 of each id file, so a regenerated file can be checked against the one that was used:
+# Part 1: books
+
+## Baby Mine by Margaret Mayo (1910). Project Gutenberg ebook 860, PG-19 test set.
+
+<book text ...>
+
+# Part 2: source files
+
+## file: Lib/argparse.py (CPython v3.13.1)
+
+<source ...><|im_end|>
+<|im_start|>assistant
+<think>
+```
+
+(The request is one line in the files.) The system line is what the model's template and Qwen's reference encoder
+add by default (reasoning effort high), and the prompt ends in the generation prefix with thinking on. A quarter of
+the body tokens come from the code and three quarters from the books, at every length, each cut from the start of
+its stream, so every shorter prompt's book part and code part are prefixes of the longer prompts' parts. The cuts
+are at token boundaries chosen so that every prompt has exactly its length minus 256 tokens. The 256-token margin
+lets 128 generated tokens plus 128 spare (for speculative drafts and engine bookkeeping) fit in a context of exactly
+the nominal length, so every engine is given `--ctx L` (or `-c L`) and nothing more; 1,048,576 is the model's native
+context. Text preparation: UTF-8, CRLF and CR to LF, runs of three or more newlines in the books to two, each
+document stripped of leading and trailing white space.
+
+| length (context) | prompt tokens | of which code | SHA-256 of `ids_<length>.txt` |
+|---|---|---|---|
+| 2,048 | 1,792 | 425 | `153ca78e76ac3d296beb2769dd70abc80a4f81051a8e67d6e2d786fa48171e87` |
+| 16,384 | 16,128 | 4,009 | `d04e961c8bbd0e597ed1d2ef88bbb159335d09a0d60f527984570a9e2d4661dc` |
+| 65,536 | 65,280 | 16,297 | `224e81a99b7375d6a1e63cd3cec823ca1f3613e03ed9c25092e79d4d17279be4` |
+| 131,072 | 130,816 | 32,681 | `04dea7cde1224df58bc5b4d310ad2460004cd9ff7c3b88dfaddb585cac704b87` |
+| 262,144 | 261,888 | 65,449 | `108ccbc621c965115e7d7bee366f09d416ac15864bb6d6a4628969b2219bb319` |
+| 524,288 | 524,032 | 130,985 | `9054541a56aedb7068f4d2170971bbcc3222dfcc173ced193709c8803c83aea9` |
+| 1,048,576 | 1,048,320 | 262,057 | `859334bb4f4346f187acd120a691fdf266f47e997184e94e73bfde6f9db48cf7` |
+
+"Of which code" counts the code tokens in the cut; the request, headings and template take the remaining few dozen
+tokens outside the two cuts. `tools/prompt_set/manifest.json` has these and the SHA-256 of the text files. The
+generated files (25 MB for all seven lengths) are not in the repository; they are rebuilt and checked:
+
+```
+pip install tokenizers                       # the only dependency of the build
+python3 tools/prompts.py build               # fetches the pinned inputs, checks them, builds every length
+python3 tools/prompts.py verify --template --official   # optional checks, need jinja2 and tiktoken
+```
+
+`build` writes to `.scratch/prompts/eryth-prompts-v1/` (or `--out DIR`, or `PROMPTS_DIR`) and stops if any input
+or output differs from the pinned hashes, so a built set is either exactly the published one or nothing. Per length it
+writes three files:
+
+| file | what | how an engine gets it |
+|---|---|---|
+| `ids_<L>.txt` | token ids, space separated | eryth `--ids`; mlx-vlm through `tools/ref.py gen --ids` (no template applied again); llama-server `/completion` with `"prompt": [ids]` (`tools/llama_h2h.py ids`); any server whose OpenAI `/v1/completions` takes a token-id array |
+| `prompt_<L>.txt` | the same prompt as text, control tokens written out | a raw-text completion endpoint that parses control tokens; tokenizing it gives `ids_<L>.txt` exactly |
+| `user_<L>.txt` | the user message alone | a server that only takes chat messages: send it as the one user message, with no system message and no reasoning-effort setting, and check that the server's `usage.prompt_tokens` equals the prompt tokens above |
+
+Checks run on 2026-12-16 (`tools/prompts.py verify`), all passed at all seven lengths: tokenizing the prompt text
+with `tokenizer.json` gives the id file and decoding the ids gives the text back; Qwen's reference tokenizer
+(`tiktoken.model` with the split pattern of `tokenization_qwen4.py`, message text encoded without control tokens, as
+its chat encoder does) gives the same ids; and the pinned `chat_template.jinja`, rendered for the user message with
+the generation prompt, gives exactly the prompt text. Builds with `tokenizers` 0.23.3 and 1.0.0 are identical. The
+text contains none of the tokenizer's control-token strings (the build checks this), which is where the compatibility
+tokenizer and Qwen's encoder are documented to differ. llama.cpp's own tokenizer has not been checked on the text;
+`tools/prompts.py verify --llama-tokenize <llama-tokenize> --gguf <file>` does that, and until it passes for a build,
+llama.cpp is fed the id files, never the text. llama-bench cannot read a prompt at all: it is run with `-p N` and
+`-d N` at the same token counts N (1,792 and so on) on its own synthetic tokens, and its numbers stay in separate
+columns.
+
+`tools/bench.sh` looks up every file given after `--ids` or `--chat-user` in the manifest before it runs a command,
+and refuses to run if one is not part of the set, unless `ALLOW_UNPINNED=1`. Every row gets `prompt_set`,
+`prompt_length`, `prompt_tokens`, `prompt_sha256` (of the id file) and `prompt_pinned`; rows of commands without a
+prompt (llama-bench) say `synthetic (llama-bench)` or `none`.
+
+### Legacy prompts (the M4 Max rows)
+
+The M4 Max rows were made before the canonical set, with `tools/ref.py mkids --model <MLX snapshot> --depth N`. A
+prompt is the Python source of mlx-vlm at commit `ec9a754288d3d6eeca34777c38bc918b497b513b` (`models/qwen*/*.py`,
+then `generate/*.py`, sorted by path, each file preceded by `# file: <path>`), behind the request "Read the following
+Python source and explain, step by step, what the Qwen4 decode path does.", in the model's chat template applied
+through transformers' `apply_chat_template(add_generation_prompt=True)` (with the default system line
+`Reasoning effort is set to high.`), cut by a binary search on the text length to a little under N tokens.
 
 | file | tokens | SHA-256 |
 |---|---|---|
-| M4 Max `ids_2048.txt` | 2,044 | `d7ccc5b9241e99519a6ef6bbfe6eb7909a461607c144b7aecb7bc72c961baf54` |
-| M4 Max `ids_16384.txt` | 16,380 | `7d7f757c45af55998580b03f65c9dfc55649dff5a991263f79372520dd7563b8` |
-| M4 Max `ids_65536.txt` | 65,535 | `5d51ff17d7935f227bf64d00884beea1452fbf01fccf58e1e7eff7e00f08628d` |
-| M4 Max `ids_131072.txt` | 131,071 | `20cafde9329179582d0817a2c5740ea5a690a175c6e807292d13ca639680574d` |
-| M4 Pro and M5 Max `ids_2048.txt` | 2,045 | `99168e7efb892e6e5495bc3935e1c31511a0a09d1dd45ed6ae0620d6b5e8ed54` |
-| M4 Pro and M5 Max `ids_16384.txt` | 16,381 | `ba8cc8e69f608901824fa62cf9e6b941822718032b3850ce29c162f0e3b364f1` |
-| M4 Pro `ids_65536.txt` | 65,530 | `b403067bdc7ca5ad6c6f3bd349d102a4afa41aa0f9586192d61f4567a93d61dd` |
-| M4 Pro `ids_131072.txt` | 131,069 | `4c1d0c667f50e7bbd83b6a95e9c17345208018de69c89a27eff0ad1fdb166c2c` |
-| M5 Max `corpus_65536.txt` | 65,535 | `c575f927374f08636f608c994b1a24cd7803e04b48b7d8a8027235d26932d723` |
-| M5 Max `corpus_262144.txt` | 262,143 | `718362cd0beffb669e0b094be9c6f46e8b1def9b163064d77a7092f5d20c8732` |
-| M5 Max `corpus_524288.txt` | 524,286 | `0b4f295674595059aadf17b6fff5e266529005201234457bd9afd214a0416b8a` |
-| M5 Max `corpus_1040000.txt` | 1,039,996 | `895702f83367353f51b79db94176f2989a68e1b8214d0e9cef8511dc29187835` |
+| `ids_2048.txt` | 2,044 | `d7ccc5b9241e99519a6ef6bbfe6eb7909a461607c144b7aecb7bc72c961baf54` |
+| `ids_16384.txt` | 16,380 | `7d7f757c45af55998580b03f65c9dfc55649dff5a991263f79372520dd7563b8` |
+| `ids_65536.txt` | 65,535 | `5d51ff17d7935f227bf64d00884beea1452fbf01fccf58e1e7eff7e00f08628d` |
+| `ids_131072.txt` | 131,071 | `20cafde9329179582d0817a2c5740ea5a690a175c6e807292d13ca639680574d` |
 
-The M4 Max prompts can be rebuilt exactly: install mlx-vlm at commit ec9a754 and run `tools/ref.py mkids` with the
-4-bit snapshot below (the transformers version on that machine was not recorded; 5.27.1 was installed on the other
-machines). The other prompts cannot be rebuilt from public text. To rerun those machines, build prompts of the same
-lengths from a public text, for example a Project Gutenberg book, with `tools/mkids.py`. That is not what the
-published rows used. The speed of this model can depend on the token content, because the router picks experts per
-token and the sparse attention indexer picks key blocks per token; how much the M4 Pro and M5 Max numbers would
-move with a different text was not measured.
+On 2026-12-16 these four files were rebuilt from public files only (the mlx-vlm sources at that commit from GitHub,
+`chat_template.jinja` and `tokenizer.json` of the 4-bit snapshot below, the same cut) and all four SHA-256 values
+matched. They are public and reproducible, but they differ from the canonical set (one source, a code-only text,
+inexact lengths, nothing above 131K), so the M4 Max rows are kept as legacy rows until the rerun on the canonical set.
+The rows record the hashes in `prompt_sha256` (added after the run).
 
 ### Machine state and contention
 
@@ -100,19 +186,16 @@ summary into the row as `machine_state`. A row is marked `"contended": true` whe
 benchmark's own used 20% CPU or more in any sample. The processes are listed in
 `machine_state.foreign_procs_cpu_ge20`: macOS services by name, other processes as `other user process`.
 
-- **M4 Max**: the machine was rebooted with no GUI login, the macOS analysers `spotlightknowledged`,
-  `mediaanalysisd`, `photoanalysisd` and `cloudphotod` were disabled, and other user jobs were stopped. Before every
-  row the driver waited until the 1-minute load was under 1.5 and no process used 20% CPU or more, and it ran a
-  contended row again, up to 3 times. Four rows were redone. Every M4 Max number below comes from an uncontended
-  row. That driver is now `tools/bench_compare.sh`.
-- **M4 Pro and M5 Max**: rows were run one at a time, without the wait and without redoing contended rows.
-  Contended values are marked † in the tables, and the notes under each table name the processes.
+On the M4 Max the machine was rebooted with no GUI login, the macOS analysers `spotlightknowledged`,
+`mediaanalysisd`, `photoanalysisd` and `cloudphotod` were disabled, and other user jobs were stopped. Before every
+row the driver waited until the 1-minute load was under 1.5 and no process used 20% CPU or more, and it ran a
+contended row again, up to 3 times. Four rows were redone. Every M4 Max number below comes from an uncontended row.
+That driver is now `tools/bench_compare.sh`.
 
 What `"contended": false` does and does not show: the sampler sees only the 6 busiest processes of each 5 s sample,
 never counts `WindowServer` and `kernel_task`, and misses bursts between samples. Other processes' GPU work and disk
 I/O that use little CPU are not detected, and the GPU utilisation it records includes the benchmark itself, so an
-uncontended row does not establish an idle GPU or disk. Overlapping work that is known from elsewhere is written in
-the row's `note`; where that applies to a row the sampler did not mark, its values carry ‡.
+uncontended row does not establish an idle GPU or disk.
 
 An earlier M4 Max pass, in which `spotlightknowledged` used a full CPU core throughout, is also in `results.jsonl`
 (rows from 17:13 to 17:53 with `"superseded_by"`); none of its numbers are used here.
@@ -120,9 +203,9 @@ An earlier M4 Max pass, in which `spotlightknowledged` used a full CPU core thro
 ### Finding the rows
 
 `results.jsonl` has one JSON object per line. The fields used here are `ts` (local time, UTC-5), `kind` (`eryth`,
-`mlx-vlm`, `llama-bench`, `llama-server-ids`, `kv_run`, `kv_compare`, `correctness`), `machine`, `prompt` or
-`depth`, `prefill_tps`, `decode_tps`, `tag`, `contended` and `machine_state`. llama-bench rows also keep the command
-line (`cmd`) or the settings (`settings`) and llama-bench's own JSON (`llama`). To list one machine's rows:
+`mlx-vlm`, `llama-bench`, `llama-server-ids`), `machine`, `prompt` or `depth`, `prompt_set` and `prompt_sha256`,
+`prefill_tps`, `decode_tps`, `tag`, `contended` and `machine_state`. llama-bench rows also keep the settings
+(`settings`). To list the rows:
 
 ```
 python3 -c 'import json, sys
@@ -141,22 +224,21 @@ published `results.jsonl` takes `RESULTS=results.jsonl`. It names processes in `
 replaces a host name in a row's `machine` field with the hardware description; the full per-sample file with
 command lines stays in `.scratch/state/`. The published rows predate that and were edited by hand to the same form.
 
-## 2. Machines
+## 2. Machine
 
-| | M4 Pro | M4 Max | M5 Max |
-|---|---|---|---|
-| computer (model identifier) | MacBook Pro (Mac16,7) | MacBook Pro (Mac16,6) | Mac Studio (Mac17,14) |
-| CPU | 14 cores: 10 performance, 4 efficiency | 16 cores: 12 performance, 4 efficiency | 18 cores: 6 super, 12 performance |
-| GPU | 20 cores | 40 cores | 40 cores |
-| memory | 48 GB | 48 GB | 128 GB |
-| rated memory bandwidth | 273 GB/s | 546 GB/s | 614 GB/s |
-| macOS | 26.7.3 | 26.6.2 | 27.2 |
-| GPU wired limit (`iogpu.wired_limit_mb`) | 40960 | 40960 | 122880 |
+| | M4 Max |
+|---|---|
+| computer (model identifier) | MacBook Pro (Mac16,6) |
+| CPU | 16 cores: 12 performance, 4 efficiency |
+| GPU | 40 cores |
+| memory | 48 GB |
+| rated memory bandwidth | 546 GB/s |
+| macOS | 26.6.2 |
+| GPU wired limit (`iogpu.wired_limit_mb`) | 40960 |
 
-The model identifier, core counts, memory, macOS version and wired limit were read from the machines
-(`tools/machine_state.py`, `sysctl`, `ioreg`); the M4 Pro and M4 Max values are recorded in the state files of the
-runs, the M5 Max core counts and wired limit were read after the runs. The bandwidth figures are Apple's rated
-numbers, not measurements. Whether the laptops ran on battery or mains power was not recorded.
+The model identifier, core counts, memory, macOS version and wired limit were read from the machine
+(`tools/machine_state.py`, `sysctl`, `ioreg`) and are recorded in the state files of the runs. The bandwidth figure
+is Apple's rated number, not a measurement. Whether the laptop ran on battery or mains power was not recorded.
 
 ## 3. Software and weights
 
@@ -164,55 +246,37 @@ numbers, not measurements. Whether the laptops ran on battery or mains power was
 
 The public source is `src/engine.mm` (SHA-1 `c17319f2ce69`) and `src/kernels.metal` (SHA-1 `e17ea31fc20b`),
 unchanged since the first commit, 09537a4. The engine had a different internal name before release, and the
-benchmarked builds print that name instead of `eryth`. Putting the old name in place of `eryth` in the public
-`engine.mm` gives SHA-1 `4e5b6ba9c4fd`, the file some of the runs were built from.
-
-| rows | `engine.mm` | `kernels.metal` | how this is known |
-|---|---|---|---|
-| M4 Max, all | `aade371d8af7` | `e17ea31fc20b` | recorded in the rows (`engine_src_sha1`, binary SHA-1 `4192c022f1ed`). This `engine.mm` is the public one without support for a quantized tensor whose scales and biases sit in another safetensors shard (needed only for the 8-bit weights), and with the old name. |
-| M4 Pro 128K (18:36) | `4e5b6ba9c4fd` | `e17ea31fc20b` | source files on the machine, older than the binary |
-| M5 Max, all | not recorded | `e17ea31fc20b` | kernel source embedded in the binary; the binary's strings match the public `engine.mm` |
-| M4 Pro 2K, 16K, 64K (15:07 to 15:13) | not recorded | not recorded | built from an earlier working copy; `kernels.metal` changed after these rows (16:43) |
+benchmarked build prints that name instead of `eryth`. The M4 Max rows record `engine_src_sha1` `aade371d8af7` for
+`engine.mm` and `e17ea31fc20b` for `kernels.metal` (binary SHA-1 `4192c022f1ed`). That `engine.mm` is the public one
+with the old name and without support for a quantized tensor whose scales and biases sit in another safetensors
+shard (needed only for 8-bit weights).
 
 Build: `./build.sh` (clang++ `-std=c++17 -O2` from the Xcode Command Line Tools). The Metal kernels are compiled at
 startup with Metal language 3.2 and the safe math mode. The clang version used was not recorded.
 
 ### mlx-vlm and MLX
 
-mlx-vlm 0.8.5 from git (github.com/Neywa-Labs/mlx-vlm, formerly Blaizzy/mlx-vlm; GitHub redirects the old name),
-on mlx 0.32.5 and mlx-metal 0.32.5, Python 3.12.13.
-
-| rows | mlx-vlm commit | other versions |
-|---|---|---|
-| M4 Max, all | `ec9a754288d3d6eeca34777c38bc918b497b513b` (main, 2026-12-16) | recorded in the rows' `config` field; transformers and tokenizers not recorded |
-| M4 Pro 64K and 128K | `ec9a754288d3d6eeca34777c38bc918b497b513b` | transformers 5.27.1, tokenizers 0.23.3 |
-| M4 Pro 2K and 16K (13:03 to 13:05) | not recorded (the rows say 0.8.5 on mlx 0.32.5) | not recorded |
-| M5 Max, all | `f1033c4b9046106f46288bf3eefcb86452dba32a` (main, 2026-12-15) | transformers 5.27.1, tokenizers 0.23.3 |
+mlx-vlm 0.8.5 from git (github.com/Neywa-Labs/mlx-vlm, formerly Blaizzy/mlx-vlm; GitHub redirects the old name) at
+commit `ec9a754288d3d6eeca34777c38bc918b497b513b` (main, 2026-12-16), on mlx 0.32.5 and mlx-metal 0.32.5, Python
+3.12.13. The versions are recorded in the rows' `config` field; the transformers and tokenizers versions were not
+recorded.
 
 ### llama.cpp
 
-| rows | commit | compiler |
-|---|---|---|
-| M4 Pro and M4 Max | `add4be32f486fccc6fa992d6bb8ea4c70cb37340` (master, 2026-12-16) | not recorded |
-| M5 Max | `c4b6890f8ae6051f1e6be32637de1319fc58fb61` (master, 2026-12-16) | AppleClang 21.0.0 |
+Commit `add4be32f486fccc6fa992d6bb8ea4c70cb37340` (master, 2026-12-16); the compiler was not recorded.
 
-Build: `cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF && cmake --build build -j`. The CMake caches of the
-M4 Pro and M5 Max builds show `LLAMA_CURL=OFF` as the only option given on the command line and these values that
-matter: `CMAKE_BUILD_TYPE=Release`, `GGML_METAL=ON`, `GGML_METAL_EMBED_LIBRARY=ON`, `GGML_BLAS=ON` (Apple
-Accelerate), `GGML_NATIVE=ON`, `BUILD_SHARED_LIBS=ON`. The M4 Max build tree was removed after the run, so only its
-commit is known.
+Build: `cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF && cmake --build build -j`. The M4 Max build tree
+was removed after the run, so only its commit is known.
 
 ### Weights
 
-| weights | Hugging Face repo, revision | files (bytes, SHA-256) | used for |
-|---|---|---|---|
-| MLX 4-bit (affine, group 64), 32.2 GB | `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c0174eea7d6ee46ccaefdc1b59b219800209` | 7 safetensors shards | eryth and mlx-vlm, M4 Pro and M4 Max |
-| MLX 8-bit (affine, group 64), 59.9 GB | `mlx-community/Qwen4-35B-A3B-8bit` at `b53e4e4ca4baad8b669c019e3d84f5235bbc3f91` | safetensors shards | eryth and mlx-vlm, M5 Max |
-| GGUF UD-Q4_K_M, 35.2 GB | `unsloth/Qwen4-35B-A3B-GGUF` at `3260a77d6f04ad2a5b227b1915b6a1d148140fad` | `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` (23,664,328,800, `d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433`), `-00002-of-00002.gguf` (11,520,258,240, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`) | llama.cpp, M4 Pro and M4 Max |
-| GGUF Q8_0, 60.0 GB | same repo and revision | `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` (38,232,743,776, `6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04`), `-00002-of-00002.gguf` (21,760,487,616, `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e`) | llama.cpp, M5 Max |
+| weights | Hugging Face repo, revision | files (bytes, SHA-256) |
+|---|---|---|
+| MLX 4-bit (affine, group 64), 32.2 GB | `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c0174eea7d6ee46ccaefdc1b59b219800209` | 7 safetensors shards |
+| GGUF UD-Q4_K_M, 35.2 GB | `unsloth/Qwen4-35B-A3B-GGUF` at `3260a77d6f04ad2a5b227b1915b6a1d148140fad` | `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` (23,664,328,800, `d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433`), `-00002-of-00002.gguf` (11,520,258,240, `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`) |
 
-The SHA-256 values are the Hugging Face file hashes of that revision; the copies on the benchmark machines have the
-same sizes.
+The SHA-256 values are the Hugging Face file hashes of that revision. MLX 4-bit is used by eryth and mlx-vlm, the
+GGUF by llama.cpp.
 
 ## 4. Commands
 
@@ -230,12 +294,9 @@ git clone https://github.com/ggml-org/llama.cpp ../llama.cpp
 git -C ../llama.cpp checkout add4be32f486fccc6fa992d6bb8ea4c70cb37340
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
 cmake --build ../llama.cpp/build -j --target llama-bench llama-server
-sudo sysctl iogpu.wired_limit_mb=40960      # what the 48 GB machines used; 122880 on the 128 GB one
+sudo sysctl iogpu.wired_limit_mb=40960      # what the 48 GB machine used
+.venv/bin/python tools/prompts.py build     # the canonical prompt set
 ```
-
-For the M5 Max table use `mlx-community/Qwen4-35B-A3B-8bit` at `b53e4e4ca4baad8b669c019e3d84f5235bbc3f91`, the
-`Q8_0/*` GGUF files, mlx-vlm `f1033c4b9046106f46288bf3eefcb86452dba32a` and llama.cpp
-`c4b6890f8ae6051f1e6be32637de1319fc58fb61`.
 
 ### One command for a whole table
 
@@ -244,45 +305,31 @@ MLX=models/mlx-4bit PY=.venv/bin/python NSG=4 LLAMA_BIN=../llama.cpp/build/bin \
   GGUF=models/gguf/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf tools/bench_compare.sh
 ```
 
-`tools/bench_compare.sh` is the M4 Max method: it builds eryth if needed, makes the prompts with `tools/ref.py mkids`
-(or `tools/mkids.py` from `TEXT=<file>`), then for each length runs mlx-vlm, eryth, llama-bench and llama-server
-with the settings below, each through `tools/bench.sh`, waiting for an idle machine and redoing contended rows. It
-writes the rows to `<OUT>/results.jsonl`, the machine description to `<OUT>/host.json` and prints the table
-(`tools/bench_table.py`). All settings are environment variables listed at the top of the script (`DEPTHS`, `GEN`,
-`NSG`, `KV`, `MB`, `WHAT`, `OUT`, `TEXT`). The mlx-vlm source runs out somewhere above 131,072 tokens; the script
-stops with a message if a prompt comes out short, and `TEXT` then has to name a longer text.
+`tools/bench_compare.sh` builds eryth if needed and builds and checks the canonical prompt set, then for each length
+runs mlx-vlm, eryth, llama-bench and llama-server with the settings below, each through `tools/bench.sh`, waiting for
+an idle machine and redoing contended rows. It writes the rows to `<OUT>/results.jsonl`, the machine description to
+`<OUT>/host.json` and prints the table (`tools/bench_table.py`). All settings are environment variables listed at the
+top of the script (`DEPTHS`, `GEN`, `NSG`, `KV`, `MB`, `WHAT`, `OUT`, `PROMPTS`). `DEPTHS` takes any of the seven
+lengths; how many fit depends on the machine's memory.
 
-The M4 Pro and M5 Max rows were run one at a time with the commands below, not with this script. To repeat them with
-it, set `NSG=2` (M4 Pro) or `NSG=8` (M5 Max) and the M5 Max weights, and expect these differences from what was run:
-the script redoes contended rows, uses the M4 Max llama-bench flags (`-r 2`/`-r 1`, `-t` = performance cores, the
-same as llama-bench's default thread count), sets eryth's `--ctx` to the target length plus 1,152, and gives mlx-vlm
-a warm-up.
+The published M4 Max rows were made by an earlier version of this script, which differed in three ways: the prompts
+were the legacy files above (`tools/ref.py mkids`), eryth's `--ctx` and llama-server's `-c` were the target length
+plus 1,152 (rounded up to 256 for llama-server) instead of exactly the length, and llama-bench ran at the round
+length (`-p 2048`, `-d 2048`, ...) instead of the prompt's token count. To repeat those rows exactly, put the legacy
+id files in a directory and run with `ALLOW_UNPINNED=1 PROMPTS=<dir>`, and expect the other two differences.
 
 ### eryth
 
 ```
-build/eryth --model models/mlx-4bit --ids ids_16384.txt --gen 128 --nsg 4 --ctx 17536 --kv 16 --warmup 1024 \
+build/eryth --model models/mlx-4bit --ids ids_16384.txt --gen 128 --nsg 4 --ctx 16384 --kv 16 --warmup 1024 \
   --quiet --results -
 ```
 
 It prints `[eryth] prefill N tokens in S s (X tok/s)` and `[eryth] decode 127 tokens in S s: X tok/s` on stderr
-(without `--quiet`), and with `--results -` one JSON row on stdout with `prefill_tps` and `decode_tps`.
-
-| machine | `--nsg` | `--ctx` | `--kv` | other flags |
-|---|---|---|---|---|
-| M4 Pro | 2 (eryth's default on Pro chips) | 32768 at 2K and 16K, 70000 at 64K, 131328 at 128K | 16 | `--gen 128`, `--warmup 1024` (default) |
-| M4 Max | 4 (the default on Max chips) | target length + 1,152 (3200, 17536, 66688, 132224) | 16 | same |
-| M5 Max | 8 | target length + 4,096; 1048576 at 1M | 16 and 8 | same |
-
-`--nsg` is the number of SIMD groups per threadgroup in the matrix-vector kernels. On the M5 Max it was chosen by a
-sweep at 2K (`--nsg 2`, `4`, `8`: 107.97, 107.68 and 108.56 tok/s decode). `--ctx` sets the size of the KV cache
-that is allocated. The M5 Max 512K rows came from `tools/kv_compare.py`, which runs `eryth serve` and generates 64
-tokens instead of 128:
-
-```
-python3 tools/kv_compare.py --kv 16 --nsg 8 --save DIR --model models/mlx-8bit --ids corpus_524288.txt
-python3 tools/kv_compare.py --kv 8  --nsg 8 --ref DIR  --model models/mlx-8bit --ids corpus_524288.txt
-```
+(without `--quiet`), and with `--results -` one JSON row on stdout with `prefill_tps` and `decode_tps`. The M4 Max
+rows used `--nsg 4` (the default on Max chips), `--kv 16`, and `--ctx` 3200, 17536, 66688 and 132224. `--nsg` is the
+number of SIMD groups per threadgroup in the matrix-vector kernels; `--ctx` sets the size of the KV cache that is
+allocated.
 
 ### mlx-vlm
 
@@ -293,48 +340,23 @@ python3 tools/kv_compare.py --kv 8  --nsg 8 --ref DIR  --model models/mlx-8bit -
 
 `tools/ref.py gen` loads the model with `mlx_vlm.load` and calls `mlx_vlm.generate.ar.generate_step` with
 `temperature=0.0`, `max_tokens=128` and mlx-vlm's default `prefill_step_size` of 2048, on the token ids as given (no
-chat template is applied again). It prints one JSON row with `prefill_tps` and `decode_tps`.
-
-| machine | flags and environment |
-|---|---|
-| M4 Pro 2K, 16K | `tools/ref_speed.sh MODEL 128 ids_2048.txt ids_16384.txt`: each prompt twice, with `MLX_MAX_MB_PER_BUFFER` unset and set to 2048; no warm-up. The table takes the faster value of the two runs for each number (see the M4 Pro notes). |
-| M4 Pro 64K, 128K | `WARMUP=1024 tools/ref_speed.sh MODEL 128 ids_65536.txt` (and `ids_131072.txt`); the table uses the run with `MLX_MAX_MB_PER_BUFFER` unset. |
-| M4 Max | as above, `MLX_MAX_MB_PER_BUFFER` unset |
-| M5 Max | as above with `--bits 8` (a label in the row only), `MLX_MAX_MB_PER_BUFFER` unset |
+chat template is applied again). It prints one JSON row with `prefill_tps` and `decode_tps`. The M4 Max rows ran
+with `MLX_MAX_MB_PER_BUFFER` unset.
 
 ### llama.cpp: llama-bench
 
-M4 Pro (through `tools/llama_bench.sh`, which adds `-o jsonl` and turns each test into a row):
-
-```
-llama-bench -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -fa on -ngl 99 -p 2048,16384,65536 -n 0 -r 3
-llama-bench -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -fa on -ngl 99 -p 0 -n 128 -d 2048,16384,65536 -r 3
-llama-bench -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -fa on -ngl 99 -p 131072 -n 0 -r 3
-llama-bench -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -fa on -ngl 99 -p 0 -n 128 -d 131072 -r 3
-```
-
-Defaults in effect, as recorded in the rows: `-b 2048 -ub 512 -ctk f16 -ctv f16 -t 10`.
-
-M4 Max (through `tools/llama_h2h.py bench`; `-r 2` at 2K and 16K, `-r 1` at 64K and 128K):
+Through `tools/llama_h2h.py bench` (`-r 2` at 2K and 16K, `-r 1` at 64K and 128K):
 
 ```
 llama-bench -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -fa 1 -r 2 -ngl 99 -b 2048 -ub 512 -ctk f16 -ctv f16 -t 12 -p 16384 -n 0 -o json
 llama-bench -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -fa 1 -r 2 -ngl 99 -b 2048 -ub 512 -ctk f16 -ctv f16 -t 12 -p 0 -n 128 -d 16384 -o json
 ```
 
-M5 Max (through `tools/llama_bench.sh`; `-r 3` at 2K and 16K, `-r 1` at 64K and 256K; defaults `-b 2048 -ub 512
--t 6` as recorded):
+In llama-bench's text output the `t/s` column of the `pp16384` line is prefill and of the `tg128 @ d16384` line is
+decode; in its JSON output the value is `avg_ts`. With the canonical set the script passes the prompt's token count
+(`-p 16128`, `-d 16128`).
 
-```
-llama-bench -m Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf -fa on -ngl 99 -ctk f16 -ctv f16 -p 16384 -n 0 -r 3
-llama-bench -m Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf -fa on -ngl 99 -ctk f16 -ctv f16 -p 0 -n 128 -d 16384 -r 3
-```
-
-The same commands with `-ctk q8_0 -ctv q8_0` were also run on the M5 Max; those rows are in `results.jsonl` and not in
-the tables. In llama-bench's text output the `t/s` column of the `pp16384` line is prefill and of the `tg128 @ d16384`
-line is decode; in its JSON output the value is `avg_ts`.
-
-### llama.cpp: llama-server on the same prompt ids (M4 Max)
+### llama.cpp: llama-server on the same prompt ids
 
 `tools/llama_h2h.py ids` starts the server, waits for `/health`, sends one warm-up request and then one timed request
 with the prompt ids:
@@ -349,38 +371,31 @@ curl -s 127.0.0.1:8110/completion -d '{"prompt": [<all ids>], "n_predict": 128, 
   "cache_prompt": false, "ignore_eos": true, "return_tokens": true}' | jq .timings
 ```
 
-`-c` is the prompt length plus 1,152, rounded up to a multiple of 256 (3328, 17664, 66816, 132352). Prefill is
-`timings.prompt_per_second`, decode `timings.predicted_per_second`. `cache_prompt: false` keeps the warm-up request
-from leaving part of the prompt in the cache.
+On the M4 Max `-c` was the prompt length plus 1,152, rounded up to a multiple of 256 (3328, 17664, 66816, 132352);
+with the canonical set it is the nominal length (`--ctx`). Prefill is `timings.prompt_per_second`, decode
+`timings.predicted_per_second`. `cache_prompt: false` keeps the warm-up request from leaving part of the prompt in
+the cache.
 
 ### Runtime behaviour to know about
 
 - llama.cpp turns flash attention off for this model on Metal even with `-fa on`. llama-server at add4be3 logs
   `resolve_fused_ops: layer 3 is assigned to device MTL0 but Flash Attention over K/V rows is assigned to device CPU
   (usually due to missing support)` and `Flash Attention over K/V rows not supported, set to disabled`. llama-bench
-  does not print this and its rows still say `flash_attn: 1`. Whether c4b6890 (M5 Max) does the same was not checked.
+  does not print this and its rows still say `flash_attn: 1`.
 - llama-bench uses its own generated tokens, not text, for both the prompt and the context of the decode test. The
-  M4 Max llama-server columns show the same engine on the real prompt ids.
-- llama-bench's default thread count is the number of performance cores (10 on the M4 Pro, 6 super cores on the
-  M5 Max); the M4 Max runs set `-t 12`.
+  llama-server columns show the same engine on the real prompt ids.
+- llama-bench's default thread count is the number of performance cores; the M4 Max runs set `-t 12`, the same.
 - eryth's `--nsg` default is 2, or 4 on chips whose name contains Max or Ultra.
-- `MLX_MAX_MB_PER_BUFFER` changes MLX's command-buffer size; it is unset except in the M4 Pro rows tagged `mb2048`.
+- `MLX_MAX_MB_PER_BUFFER` changes MLX's command-buffer size; it is unset in the M4 Max rows.
 - None of the runs use a prefix cache: eryth and mlx-vlm start each timed run from an empty cache, and llama-server
   requests set `cache_prompt: false`.
 
 ## 5. Results
 
-All values are tok/s. † marks a value from a contended row (a process outside the benchmark at 20% CPU or more
-during it); the processes are named under each table. ‡ marks a row the sampler did not mark contended although
-other work is known to have overlapped it (section 1). Row timestamps are 2026-12-16, UTC-5. Every eryth, mlx-vlm and
-llama-server value is a single run.
+All values are tok/s. Row timestamps are 2026-12-16, UTC-5. Every eryth, mlx-vlm and llama-server value is a single
+run.
 
-The M4 Max table comes first because it is the only one where eryth, mlx-vlm and llama.cpp (llama-server) read the
-same prompt id files, in uncontended rows from one build. llama-bench columns measure a different workload (its own
-synthetic tokens; prefill from an empty cache, decode after a context it fills itself) and are kept in separate
-columns.
-
-### M4 Max, 4-bit weights
+### M4 Max, 4-bit weights (legacy prompts, rerun pending)
 
 ![Decode and prefill tok/s on the M4 Max](perf-m4max.svg)
 
@@ -391,14 +406,21 @@ columns.
 | 64K | 113.6 | 45.4 | 52.3 | 50.8 | 954 | 905 | 799 | 784 |
 | 128K | 109.1 | 31.7 | 47.2 | 45.8 | 899 | 835 | 768 | 738 |
 
-Prompt tokens: eryth, mlx-vlm and llama-server 2,044 / 16,380 / 65,535 / 131,071 (the same id files); llama-bench
-2,048 / 16,384 / 65,536 / 131,072 (synthetic). Both llama.cpp columns use the UD-Q4_K_M GGUF. The chart shows
-llama-bench.
+Prompt tokens: eryth, mlx-vlm and llama-server 2,044 / 16,380 / 65,535 / 131,071 (the same legacy id files, section
+1); llama-bench 2,048 / 16,384 / 65,536 / 131,072 (synthetic). Both llama.cpp columns use the UD-Q4_K_M GGUF. The
+chart shows llama-bench.
 
 - No value comes from a contended row. Four runs were contended and redone: llama-bench 2K (`XprotectService` 73%),
   eryth 64K (`launchd` 23%), llama-bench 64K (`launchd` 32%) and mlx-vlm 128K (`searchpartyd` 31%). The contended
   runs stay in `results.jsonl`.
 - The llama-bench 16K decode value has a standard deviation of 5.6 tok/s over its 2 runs (`decode_tps_sd`).
+- The weights are not the same size. MLX 4-bit quantizes every matrix to 4 bits, while the UD-Q4_K_M GGUF keeps the
+  dense layers and the output head at 8 bits. Counted from the tensor sizes in the file headers
+  (`tools/active_bytes.py`), llama.cpp reads about 3.2 GB of weights per token against 1.9 GB for eryth and mlx-vlm.
+  That is an estimate of logical weight bytes, not measured memory traffic, and how much of the decode gap to
+  llama.cpp it accounts for was not measured.
+- Decode stays nearly flat with depth in eryth because attention above 2,048 keys is sparse: the model's own indexer
+  picks 512 blocks of 4 tokens to attend to.
 
 <details><summary>Rows behind each value</summary>
 
@@ -414,148 +436,15 @@ those rows.
 
 </details>
 
-### M4 Pro, 4-bit weights
+### Rerun on the canonical set
 
-![Decode and prefill tok/s by prompt length, eryth vs mlx-vlm and llama.cpp](perf.svg)
+Pending: every engine above on the M4 Max, M4 Pro and M5 Max at every length of `eryth-prompts-v1` that fits in the
+machine's memory, with the method of this page. Results will be added here with their rows; nothing measured on other
+prompts will be published.
 
-| prompt | decode, eryth | decode, mlx-vlm | decode, llama.cpp | prefill, eryth | prefill, mlx-vlm | prefill, llama.cpp |
-|---|---|---|---|---|---|---|
-| 2K | 79.8 | 57.7 | 43.6 † | 740 | 386 | 693 † |
-| 16K | 79.1 | 47.9 | 42.4 † | 674 | 586 | 632 † |
-| 64K | 77.1 † | 30.9 † | 38.1 † | 648 † | 619 † | 597 † |
-| 128K | 75.0 † | 20.9 † | 33.7 | 625 † | 579 † | 575 † |
+## 6. Correctness
 
-Prompt tokens: eryth 2,045 / 16,381 / 65,530 / 131,069; mlx-vlm 2,044 / 16,380 / 65,530 / 131,069; llama-bench
-2,048 / 16,384 / 65,536 / 131,072 (synthetic). llama.cpp is llama-bench on the UD-Q4_K_M GGUF.
-
-- At 2K and 16K, mlx-vlm read different prompts from eryth (2,044 and 16,380 tokens from `tools/ref.py mkids`
-  against eryth's 2,045 and 16,381 from `tools/mkids.py`) and had no warm-up. Its numbers there are the faster of
-  two runs: 2K decode and prefill from the `MLX_MAX_MB_PER_BUFFER=2048` run (default: 57.5 and 346); 16K decode from
-  the `=2048` run (default 47.3) and prefill from the default run (`=2048`: 420).
-- Contended rows: eryth 64K (`mobileassetd` 32%), eryth 128K (Spotlight metadata server 22%), mlx-vlm 64K (`helpd`
-  63%; the run with `MLX_MAX_MB_PER_BUFFER=2048`, uncontended, gave 30.8 and 599), mlx-vlm 128K (`PerfPowerServices`
-  104%, `top` 63%, `runningboardd` 38% and others), llama-bench prefill 2K to 64K (one run; Spotlight metadata server
-  53%, `log` 44%, a metrics exporter 23%), llama-bench decode 2K to 64K (one run; Spotlight metadata server 123%,
-  WeatherWidget 25%), llama-bench prefill 128K (`MTLCompilerService` 100%, `PerfPowerServices` 97% and others).
-
-<details><summary>Rows behind each value</summary>
-
-| prompt | eryth | mlx-vlm decode | mlx-vlm prefill | llama-bench prefill | llama-bench decode |
-|---|---|---|---|---|---|
-| 2K | 15:07:00 `final` | 13:03:53 `mb2048` | 13:03:53 `mb2048` | 17:48:25 (`pp2048`) | 17:51:14 (`tg128 @ d2048`) |
-| 16K | 15:07:38 `final` | 13:05:35 `mb2048` | 13:04:37 `default` | 17:48:25 (`pp16384`) | 17:51:14 (`tg128 @ d16384`) |
-| 64K | 15:13:48 `final` | 17:53:26 `default` | 17:53:26 `default` | 17:48:25 (`pp65536`) | 17:51:14 (`tg128 @ d65536`) |
-| 128K | 18:36:32 `final` | 19:00:15 `default` | 19:00:15 `default` | 18:52:01 (`pp131072`) | 18:56:06 (`tg128 @ d131072`) |
-
-</details>
-
-The weights are not the same size. MLX 4-bit quantizes every matrix to 4 bits, while the UD-Q4_K_M GGUF keeps the
-dense layers and the output head at 8 bits. Counted from the tensor sizes in the file headers (`tools/active_bytes.py`,
-`docs/vs-llama.md`), llama.cpp reads about 3.2 GB of weights per token against 1.9 GB for eryth and mlx-vlm. That is
-an estimate of logical weight bytes, not measured memory traffic, and how much of the decode gap to llama.cpp it
-accounts for was not measured; it is consistent with most of it.
-
-Decode stays flat with depth because attention above 2,048 keys is sparse: the model's own indexer picks 512 blocks
-of 4 tokens to attend to. In eryth's per-kernel profile (`build/eryth ... --profile`) the large matrix-vector kernels
-run at 200 to 250 GB/s, and a plain GPU read (`build/eryth --model M --bw`) measures 242 GB/s on this machine; the
-rest of the time goes to small per-layer kernels. These two measurements are described in `docs/correctness.md` and
-are not rows in `results.jsonl`.
-
-#### 8-bit KV cache (M4 Pro)
-
-With `--kv 8` the KV cache takes 13,780 bytes per token instead of 23,680, so the same 48 GB Mac holds 490,496
-tokens instead of 285,696 (the `ctx` that `--ctx auto` picks, recorded in the `kv_compare` rows; the 524K row set
-`--ctx 528384`).
-
-| prompt tokens | decode, 16-bit KV | decode, 8-bit KV | prefill, 16-bit KV | prefill, 8-bit KV | rows (16-bit, 8-bit) |
-|---|---|---|---|---|---|
-| 2,045 | 79.5 ‡ | 80.1 ‡ | 739 ‡ | 717 ‡ | 16:49:59, 16:50:18 |
-| 16,381 | 79.0 ‡ | 79.4 † | 674 ‡ | 653 † | 16:50:58, 16:51:39 |
-| 65,534 | 81.4 † | 81.5 † | 650 † | 635 † | 16:53:34, 16:55:34 |
-| 262,142 | 74.4 † | 71.9 † | 578 † | 586 † | 16:13:12, 17:08:29 |
-| 524,286 | does not fit | 69.7 † | does not fit | 519 † | 16:38:26 |
-
-The 2K to 64K rows are eryth CLI runs (`--ctx 70000`); the 262K and 524K rows are `tools/kv_compare.py` runs with 64
-generated tokens. The 524K row was measured with an earlier 8-bit attention kernel and was not rerun with the
-released one; with that earlier kernel the 262K row gave 76.7 decode and 576 prefill (16:21:12). The contended rows
-ran next to other jobs on the machine (disk scans, a 21 GB copy, file deletion, Spotlight); each row's `note` and
-`machine_state` say which. The rows 16:49:59, 16:50:18 and 16:50:58 (‡) have `"contended": false`, because no
-foreign process reached 20% CPU in a sample, but their `note` records overlapping file operations by another job (a
-21 GB copy to a network share during the first; `find`/`rm` on the model cache directory during the other two, with
-disk throughput peaking at 3.5 GB/s in `machine_state.disk_mb_s_max`). The records are left as measured. Every pair here
-is one run of each setting. The 64K and longer prompts here are the internal-notes prompts (section 1).
-
-Teacher-forced over 64 steps against the 16-bit cache, the 8-bit cache picks the same top token at 59, 64, 58 and 59
-of 64 positions at 2K, 16K, 64K and 262K, with a mean KL divergence of 0.019, 0.020, 0.043 and 0.021 (`kv_compare`
-rows 16:56:33 to 17:08:29). The control, the 16-bit cache with attention's fp32 sums reordered (`QW_KS=32`), gives
-0.019 at 2K and 0.011 at 16K (rows 15:55:42 and 15:59:17, both contended): the same at 2K and about half of the 8-bit cache's at
-16K. It measures sensitivity to summation order only, and no control was run at 64K or 262K, so the 64K value of
-0.043 has nothing to be compared with. One prompt per length.
-
-### M5 Max, 8-bit weights
-
-eryth with the 16-bit and the 8-bit KV cache:
-
-| prompt tokens | decode, 16-bit KV | decode, 8-bit KV | prefill, 16-bit KV | prefill, 8-bit KV |
-|---|---|---|---|---|
-| 2,045 | 107.9 | 109.2 | 1,598 | 1,591 |
-| 16,381 | 108.4 † | 109.7 | 1,482 † | 1,482 |
-| 65,535 | 105.8 | 107.0 | 1,444 | 1,451 |
-| 262,143 | 96.8 † | 98.0 † | 1,320 † | 1,357 † |
-| 524,286 (64 tokens generated) | 87.1 † | 89.8 † | 1,164 † | 1,240 † |
-| 1,039,996 | 74.6 † | 78.6 † | 868 † | 1,053 † |
-
-![Decode and prefill tok/s on the M5 Max, 8-bit weights](perf-m5max.svg)
-
-Against mlx-vlm (8-bit MLX weights, the same id files) and llama.cpp (llama-bench, Q8_0 GGUF, synthetic tokens),
-16-bit KV for all three:
-
-| prompt | decode, eryth | decode, mlx-vlm | decode, llama.cpp | prefill, eryth | prefill, mlx-vlm | prefill, llama.cpp |
-|---|---|---|---|---|---|---|
-| 2K | 107.9 | 64.9 | 84.4 | 1,598 | 2,497 | 2,013 † |
-| 16K | 108.4 † | 57.6 | 82.5 | 1,482 † | 2,369 | 2,041 |
-| 64K | 105.8 | 45.5 | 76.4 | 1,444 | 2,251 | 1,927 |
-| 256K | 96.8 † | 24.3 | 59.3 † | 1,320 † | 1,572 | 1,691 † |
-
-Prompt tokens: eryth and mlx-vlm 2,045 / 16,381 / 65,535 / 262,143; llama-bench 2,048 / 16,384 / 65,536 / 262,144.
-
-- mlx-vlm and llama.cpp use the M5 GPU's matrix accelerators (Metal 4 tensor ops) for prefill; eryth's kernels do
-  not yet. That is the likely reason eryth prefills slower than both here and faster than both on the M4 chips; it
-  was not isolated (no runs with the accelerators disabled).
-- The MLX 8-bit weights (59.9 GB) and the Q8_0 GGUF (60.0 GB) are close in size, so here the three engines should
-  read about the same weight bytes per token, unlike the 4-bit comparison (not counted per tensor for these files).
-- Contended rows: eryth 16K, 16-bit KV (`launchd` 22%); eryth 256K, 16-bit KV (`MTLCompilerService` 29%); eryth 256K,
-  8-bit KV (Spotlight metadata server 286% and others); eryth 512K and 1M (Spotlight, `spotlightknowledged`, `routined`
-  and others); llama-bench prefill 2K (a metrics exporter, 21%); llama-bench 256K prefill (`PerfPowerServices` 169%
-  and others) and decode (Spotlight metadata server 279%). The 256K, 512K and 1M eryth runs were repeated between
-  19:52 and 20:48 and were contended again; those rows are also in `results.jsonl`.
-- mlx-vlm at 524,286 tokens: 14.6 decode and 1,178 prefill (contended, 20:55:50). llama.cpp was not run above 256K.
-
-<details><summary>Rows behind each value</summary>
-
-| prompt | eryth 16-bit KV | eryth 8-bit KV | mlx-vlm | llama-bench prefill | llama-bench decode |
-|---|---|---|---|---|---|
-| 2K | 17:59:55 | 18:00:02 | 19:01:28 | 19:06:00 | 19:06:09 |
-| 16K | 18:00:18 | 18:00:38 | 19:01:45 | 19:07:08 | 19:07:28 |
-| 64K | 18:01:32 | 18:02:25 | 19:02:28 | 19:09:42 | 19:10:22 |
-| 256K | 18:05:52 | 18:09:17 | 19:05:29 | 19:17:27 | 19:20:08 |
-| 512K | 18:17:01 (`kv_run`) | 18:24:28 (`kv_compare`) | | | |
-| 1M | 18:44:40 | 19:01:18 | | | |
-
-</details>
-
-With 8-bit weights eryth picks the same token as mlx-vlm at 119 of 128 teacher-forced steps at 2K (every
-disagreement within 0.75 nats) and 124 of 128 at 16K (within 0.375 nats); `correctness` rows 17:55:40 and 17:56:14.
-
-## 6. Correctness summary
-
-The engine follows mlx-vlm's numerics: bf16 rounding at the same points, the same router tie-break and the same
-argmax. The three layers compared (0, 2 and 3 of 40) match mlx-vlm to 1.6-1.8e-3 (attention or delta half) and
-2.8-3.8e-3 (MoE half) relative L2 on the same input; the other layers, including the PLE layer 1, were not compared
-one by one. Token-for-token identity over long generations is not to be expected: in layer 2 on a 498-token prompt,
-183 of 498 tokens (37%) had an exact bf16 tie between the 8th and 9th expert, so one rounding difference swaps an
-expert. mlx-vlm's own prefill and token-by-token paths differ by 39% at the last layer. Fed the engine's output,
-mlx-vlm picks the same token at 125 of 128 steps at 2K and 126 of 128 at 16K, and every disagreement is within 0.25
-nats (M4 Pro, one prompt per length, `correctness` rows 13:06:31 and 13:11:31). These comparisons used the build of
-13:06; attention's block size and the `hc_pre` split changed later that day (fp32 summation order only) and the
-comparison was not rerun. Details in `docs/correctness.md`.
+How closely eryth follows mlx-vlm's numerics (bf16 rounding points, router tie-break, argmax, per-layer error) is
+described in [`docs/correctness.md`](correctness.md). Those comparisons, and the teacher-forced token agreement
+figures that were on this page, used prompts that are not public; their rows are not in `results.jsonl`. They will
+be redone on the canonical prompt set.

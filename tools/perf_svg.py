@@ -1,45 +1,24 @@
 #!/usr/bin/env python3
 """Draw the README speed charts: decode and prefill tok/s by prompt length, one panel each (two scales, so two
 charts, never a dual axis), one SVG per machine. Static SVG for GitHub, dark only. Numbers come from results.jsonl
-(docs/benchmarks.md lists the rows behind each value); edit CHARTS when new machines are measured.
+(docs/benchmarks.md lists the rows behind each value). Only numbers measured on public, pinned prompts go here
+(docs/benchmarks.md section 1); add a machine to CHARTS when its rows on the canonical prompt set exist.
 
   tools/perf_svg.py              # writes every chart in CHARTS
-  tools/perf_svg.py docs/perf-m5max.svg
+  tools/perf_svg.py docs/perf-m4max.svg
 """
 import sys
 
 # categorical slots 1, 2, 3 (dark/light steps in STYLE): eryth blue, mlx-vlm orange, llama.cpp aqua
 CHARTS = {
-    "docs/perf.svg": {
-        "title": "Qwen4-35B-A3B · MacBook Pro, M4 Pro (14-core CPU, 20-core GPU), 48 GB, 4-bit weights",
-        "series": [("eryth", "s0"), ("mlx-vlm", "s1"), ("llama.cpp", "s2")],
-        "prompts": ["2K", "16K", "64K", "128K"],
-        "note": "greedy, 128 tokens; llama.cpp: UD-Q4_K_M GGUF, llama-bench",
-        "data": {  # tok/s; None = not measured. llama.cpp: pp2048/16384/65536/131072 and tg128 at those depths
-            "Decode": {"eryth": [79.8, 79.1, 77.1, 75.0], "mlx-vlm": [57.7, 47.9, 30.9, 20.9],
-                       "llama.cpp": [43.6, 42.4, 38.1, 33.7]},
-            "Prefill": {"eryth": [740, 674, 648, 625], "mlx-vlm": [386, 586, 619, 579],
-                        "llama.cpp": [693, 632, 597, 575]},
-        },
-    },
     "docs/perf-m4max.svg": {
         "title": "Qwen4-35B-A3B · MacBook Pro, M4 Max (16-core CPU, 40-core GPU), 48 GB, 4-bit weights",
         "series": [("eryth", "s0"), ("mlx-vlm", "s1"), ("llama.cpp", "s2")],
         "prompts": ["2K", "16K", "64K", "128K"],
-        "note": "greedy, 128 tokens; llama.cpp: UD-Q4_K_M GGUF, llama-bench",
+        "note": "greedy, 128 tokens; llama.cpp: UD-Q4_K_M GGUF, llama-bench; legacy prompts, rerun pending",
         "data": {
             "Decode": {"eryth": [125.8, 124.0, 113.6, 109.1], "mlx-vlm": [75.6, 64.9, 45.4, 31.7], "llama.cpp": [70.1, 56.7, 52.3, 47.2]},
             "Prefill": {"eryth": [1438, 1218, 954, 899], "mlx-vlm": [1288, 1195, 905, 835], "llama.cpp": [1308, 925, 799, 768]},
-        },
-    },
-    "docs/perf-m5max.svg": {
-        "title": "Qwen4-35B-A3B · Mac Studio, M5 Max (18-core CPU, 40-core GPU), 128 GB, 8-bit weights",
-        "series": [("eryth", "s0"), ("mlx-vlm", "s1"), ("llama.cpp", "s2")],
-        "prompts": ["2K", "16K", "64K", "256K"],
-        "note": "greedy, 128 tokens, 16-bit KV; llama.cpp: Q8_0 GGUF, llama-bench",
-        "data": {
-            "Decode": {"eryth": [107.9, 108.4, 105.8, 96.8], "mlx-vlm": [64.9, 57.6, 45.5, 24.3], "llama.cpp": [84.4, 82.5, 76.4, 59.3]},
-            "Prefill": {"eryth": [1598, 1482, 1444, 1320], "mlx-vlm": [2497, 2369, 2251, 1572], "llama.cpp": [2013, 2041, 1927, 1691]},
         },
     },
 }

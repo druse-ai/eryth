@@ -3,11 +3,12 @@
 
   bench_table.py RESULTS.jsonl [--since TS] [--machine TEXT]
 
-A column is one engine kind on one machine with one configuration: build, weights, KV cache type, engine settings
-and the experimenter's tag (the fields of config_key below that a row has). Rows that differ in any of these are never
+A column is one engine kind on one machine with one configuration: build, weights, KV cache type, engine settings,
+prompt set and the experimenter's tag (the fields of config_key below that a row has). Rows that differ in any of these are never
 merged into one column; the column headers name the fields that tell columns of the same engine apart.
 
-The prompt length comes from the ids file name for eryth, mlx-vlm and llama-server-ids rows (ids_16384.txt -> 16384),
+The prompt length is the nominal length of the canonical prompt set (`prompt_length`, recorded by tools/bench.sh;
+the exact token count is listed under the table). For older rows it comes from the ids file name for eryth, mlx-vlm and llama-server-ids rows (ids_16384.txt -> 16384),
 and for llama-bench rows from `depth`, or from `prompt` for a prefill-only test (-p N -n 0, where depth is 0). Within
 one column and length, each value comes from the last uncontended row that has it, else the last row; a value from a
 contended row (a foreign process at >= 20% CPU during it) is marked with a dagger. If one column has rows with
@@ -23,6 +24,8 @@ ENGINES = [("eryth", "eryth"), ("mlx-vlm", "mlx-vlm"), ("llama-bench", "llama.cp
 
 
 def depth_of(r):
+    if r.get("prompt_length"):  # canonical prompt set (tools/prompts.py): the nominal length, recorded by bench.sh
+        return int(r["prompt_length"])
     m = re.search(r"_(\d+)\.txt$", r.get("ids") or "")
     if m:
         return int(m.group(1))
@@ -71,10 +74,10 @@ def config_key(r):
                         r.get("mlx_version"), r.get("llama_commit")], sort_keys=True)
     weights = r.get("weights") or r.get("gguf") or r.get("model") or ""
     return (r.get("machine") or "", r["kind"], build, weights, kv_of(r), settings_of(r), r.get("tag") or "",
-            r.get("h2h") or "")
+            r.get("h2h") or "", r.get("prompt_set") or "")
 
 
-FIELD_NAMES = ["machine", "kind", "build", "weights", "KV", "settings", "tag", "run"]
+FIELD_NAMES = ["machine", "kind", "build", "weights", "KV", "settings", "tag", "run", "prompts"]
 
 
 def main():
@@ -129,7 +132,7 @@ def main():
         s = f"{v:,.1f}" if v < 1000 else f"{v:,.0f}"
         return s + (" †" if r.get("contended") else "")
 
-    head = ["prompt tokens"] + [f"decode, {label(c)}" for c in cfgs] + [f"prefill, {label(c)}" for c in cfgs]
+    head = ["prompt"] + [f"decode, {label(c)}" for c in cfgs] + [f"prefill, {label(c)}" for c in cfgs]
     print("| " + " | ".join(head) + " |")
     print("|" + "---|" * len(head))
     for d in depths:

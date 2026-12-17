@@ -29,7 +29,7 @@ Attention's key block size and the `hc_pre` split changed later that day (fp32 s
     so at 16,380 tokens its reference can differ from mlx-vlm's own generation in summation order.
 
 Measured on the M4 Pro (M4 Pro, 20 GPU cores, 48 GB, macOS 26.7.3) on 2026-12-16, 4-bit mlx-community weights.
-- Every row is in `results.jsonl` with its machine state. The sampler records CPU contention only (see below and
+- These are development measurements on prompts that are not public (`docs/benchmarks.md`, section 1); their rows were taken out of `results.jsonl`, and the numbers will be replaced after the rerun on the canonical prompt set. The rows had machine state; the sampler records CPU contention only (see below and
   `docs/benchmarks.md`, section 1); it cannot show GPU work by other processes.
 - Prompts: 2,044 and 16,380 tokens. Greedy, 128 generated tokens. Each value is one run.
 - "after warm-up" (`decode_tps_after_warmup`) leaves out the first decode intervals: 9 in the eryth rows (the engine

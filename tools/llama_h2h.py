@@ -4,10 +4,12 @@
 Prints one JSON row (last stdout line) so tools/bench.sh can merge in the machine state and append it to
 results.jsonl. Stdlib only.
 
-  llama_h2h.py bench --bin DIR --gguf FIRST.gguf --depth 16384 [--gen 128] [--reps 2]
+  llama_h2h.py bench --bin DIR --gguf FIRST.gguf --depth 16128 [--length 16384] [--gen 128] [--reps 2]
       llama-bench twice: prefill of a `depth`-token prompt (-p depth -n 0), then decode of `gen` tokens after a
       `depth`-token context (-p 0 -n gen -d depth). Synthetic tokens (llama-bench's own), fa on, all layers on GPU.
-  llama_h2h.py ids --bin DIR --gguf FIRST.gguf --ids ids.txt [--gen 128] [--ref ref_tokens.txt] [--extra ARGS] [--env A=1]
+      With the canonical prompt set, pass the set's token count as --depth and its nominal length as --length, so
+      the row lines up with the id-file rows of the same length (tools/prompts.py).
+  llama_h2h.py ids --bin DIR --gguf FIRST.gguf --ids ids.txt [--ctx N] [--gen 128] [--ref ref_tokens.txt] [--extra ARGS] [--env A=1]
       starts llama-server on exactly these prompt token ids (the files eryth and mlx-vlm read), one warm-up request,
       then one timed greedy request with cache off and EOS ignored; speed from the server's timings and the client
       wall clock; greedy tokens compared with the mlx-vlm reference tokens when --ref is given.
@@ -53,7 +55,9 @@ def cmd_bench(a):
     row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "kind": "llama-bench", "machine": socket.gethostname(),
            "runtime": "llama.cpp", "llama_commit": p.get("build_commit") or build_info(a.bin),
            "gguf": os.path.basename(a.gguf), "quant": p.get("model_type"), "model_size_gb": round(p["model_size"] / 1e9, 2),
-           "depth": a.depth, "gen": a.gen, "reps": a.reps, "prompt_tokens": "synthetic (llama-bench)",
+           "depth": a.depth, "gen": a.gen, "reps": a.reps, "prompt_tokens": a.depth,
+           "prompt_set": "synthetic (llama-bench)", "prompt_sha256": None, "prompt_pinned": False,
+           **({"prompt_length": a.length} if a.length else {}),
            "prefill_tps": round(p["avg_ts"], 2), "prefill_tps_sd": round(p["stddev_ts"], 2),
            "decode_tps": round(d["avg_ts"], 3), "decode_tps_sd": round(d["stddev_ts"], 3),
            "settings": {"fa": 1, "ngl": 99, "n_batch": p.get("n_batch"), "n_ubatch": p.get("n_ubatch"),
@@ -73,7 +77,8 @@ def post(url, body, timeout=3600):
 
 def cmd_ids(a):
     ids = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
-    ctx = (len(ids) + a.gen + 1024 + 255) // 256 * 256
+    # --ctx: the canonical set uses its nominal length (prompt + gen fit by construction); default: the old rule
+    ctx = a.ctx or (len(ids) + a.gen + 1024 + 255) // 256 * 256
     log = open(a.log, "w") if a.log else subprocess.DEVNULL
     env = dict(os.environ)
     for kv in a.env.split():
@@ -155,12 +160,14 @@ def main():
     p = sub.choices["bench"]
     p.add_argument("--depth", type=int, required=True)
     p.add_argument("--reps", type=int, default=2)
+    p.add_argument("--length", type=int, help="nominal length of the canonical prompt this row stands in for")
     p = sub.choices["ids"]
     p.add_argument("--ids", required=True)
     p.add_argument("--ref")
     p.add_argument("--out")
     p.add_argument("--log")
     p.add_argument("--port", type=int, default=8110)
+    p.add_argument("--ctx", type=int, help="server context (-c); default prompt + gen + 1024, rounded up to 256")
     p.add_argument("--extra", default="", help="extra llama-server args, e.g. '--spec-type draft-mtp --spec-draft-n-max 1'")
     p.add_argument("--env", default="", help="extra env for llama-server, e.g. 'LLAMA_DISTILLED=1'")
     a = ap.parse_args()

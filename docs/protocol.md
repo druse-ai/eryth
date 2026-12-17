@@ -73,7 +73,7 @@ PROTOCOL.md v0: `info`, `reset`, `prefill`, `generate`, `snapshot`, `restore`, `
 
   It also reports, without asserting, the batched prefill against the 8-token path (see "Prefill exactness").
 
-  Runs on the M4 Pro (rows in `results.jsonl`, all checks pass, split-prefill logprob diff 0.0 every time):
+  Runs on the M4 Pro (all checks pass, split-prefill logprob diff 0.0 every time; development measurements on prompts that are not public (`docs/benchmarks.md`, section 1); their rows were taken out of `results.jsonl`, and the numbers will be replaced after the rerun on the canonical prompt set):
 
   | prompt | prefill (8-token path) | prefill (batched) | greedy | sampled | spec 3 drafted/accepted |
   |---|---|---|---|---|---|
@@ -85,5 +85,6 @@ PROTOCOL.md v0: `info`, `reset`, `prefill`, `generate`, `snapshot`, `restore`, `
 - **`spec`.** `generate` takes an optional `spec` (0-3, capped at 3 because a verify pass may span at most 4 of
   the 5 delta-state slots). Greedy only; ignored when sampling. Replies add `spec_drafted`, `spec_accepted` and
   `passes`. On thinking-mode text it is about even with plain greedy (which keeps two passes in flight).
-- **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`.
+- **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set instead
+  (`tools/prompts.py`, `docs/benchmarks.md`).
 

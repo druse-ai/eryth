@@ -22,7 +22,8 @@ Speeds being explained:
   mainline ggml-metal 45.5 and 45.9 (PR body, resident table). Their other tables give 47.7-53.7 tok/s and a GPU
   time of 18.84-18.87 ms per token (backport-ideas.md:13, :19, :100; qwen4-35b-a3b.md:112-113, :131-132).
 - eryth: 79.8 / 79.1 / 77.1 tok/s at 2K / 16K / 64K, GPU 12.2-12.6 ms per token, 478 dispatches per token
-  (README.md:126, :288-290; `gpu_ms_per_token` in results.jsonl).
+  (README.md:126, :288-290; `gpu_ms_per_token` in a development row that is not in results.jsonl, because its
+  prompt is not public).
 
 ## Short answer
 

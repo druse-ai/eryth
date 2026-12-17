@@ -63,7 +63,8 @@ Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones
     as decode. The matmuls differ from decode in more than summation order: `qmm` rounds dequantized weights to
     half (11-bit significand) in threadgroup memory and converts bf16 activations to half, clamped to +-65504 (bf16
     values below half's normal range, 6.1e-5, lose precision). Decode keeps both in fp32.
-- **Speed (M4 Pro, 4-bit, warm, rows in `results.jsonl`).**
+- **Speed (M4 Pro, 4-bit, warm;
+  development measurements on prompts that are not public (`docs/benchmarks.md`, section 1); their rows were taken out of `results.jsonl`, and the numbers will be replaced after the rerun on the canonical prompt set).**
 
   | prompt | 8-token path | batched | mlx-vlm (better setting) | decode after |
   |---|---|---|---|---|
@@ -103,7 +104,7 @@ rows carry `kv_bits`/`bk_bits`.
   (a first version with per-block `simd_max` and byte gathers cost 13 us per layer). The kv8 attention reads two
   rows per step (each half-simdgroup one row, 16 bytes per lane) and merges the two softmax states at the end.
 
-**Measured on the M4 Pro, 2026-12-16** (4-bit, rows in `results.jsonl` with machine state). Prompts: 2k and 16k as
+**Measured on the M4 Pro, 2026-12-16** (4-bit; development measurements on prompts that are not public (`docs/benchmarks.md`, section 1); their rows were taken out of `results.jsonl`, and the numbers will be replaced after the rerun on the canonical prompt set). Prompts: 2k and 16k as
 above; 64k, 256K and 512K are long contexts made by `tools/mkids.py` from about 4 MB of the internal development
 repository's sources, notes and scripts (664 unique files, no repeated text; not public and not the 55 files of this
 repository, see `docs/benchmarks.md` section 1), so sparse QSA attention selects among genuinely different blocks.
@@ -125,7 +126,7 @@ Speed (CLI rows, final kernels, 128 tokens; 256K/512K through `tools/kv_compare.
   table's kv8 value is from the first kv8 kernel; the final-kernel kv8 run gave 71.9 tok/s against kv16's 74.4
   (rows 17:08:29 and 16:13:12, both contended), so kv8 is not shown to be faster at every depth. On the M5 Max (8-bit
   weights) kv8 decoded faster at every length measured, 2K to 1M (single runs, several
-  contended; `docs/benchmarks.md`).
+  contended; development runs on prompts that are not public, not published).
 - Prefill with kv8 is 2-3% slower up to 64k (the quantizing write and int8 dequantization in the prefill
   attention, which is compute-bound there) and equal at 256K.
 - 512K needs `--ctx 528384`, just above the kv8 auto cap of 490,496 (it eats into the 4 GB reserve; minimum free

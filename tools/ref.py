@@ -2,6 +2,7 @@
 """mlx-vlm reference for the eryth engine (run in a venv with mlx-vlm main).
 
   ref.py mkids  --model M --depth N --out ids.txt          chat prompt of ~N tokens (code summarisation request)
+                the legacy prompts of the M4 Max rows; new benchmarks use tools/prompts.py (docs/benchmarks.md)
   ref.py gen    --model M --ids ids.txt --gen 128 --out tok.txt [--top top.txt]
                 greedy via mlx_vlm.generate.generate_step (temperature 0); prints prefill/decode timing as JSON
   ref.py layers --model M --ids ids.txt --out h.npy         hidden state (4 x 2048) after every layer, last prompt token

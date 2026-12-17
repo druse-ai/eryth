@@ -1,0 +1,283 @@
+{
+ "set": "eryth-prompts-v1",
+ "about": "Recipe of the canonical benchmark prompt set: pinned public sources, tokenizer and prompt layout. tools/prompts.py builds the set from this file; tools/prompt_set/manifest.json holds the hashes of what it builds. Any change here is a new set with a new name.",
+ "model": "Qwen4-35B-A3B",
+ "tokenizer": {
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "files": [
+   {
+    "name": "tokenizer.json",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json",
+    "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+    "bytes": 13305274,
+    "use": "builds the id files"
+   },
+   {
+    "name": "chat_template.jinja",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/chat_template.jinja",
+    "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+    "bytes": 11897,
+    "use": "verify --template: the rendered template must equal each prompt text"
+   },
+   {
+    "name": "tiktoken.model",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tiktoken.model",
+    "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "bytes": 4827458,
+    "use": "verify --official: Qwen's reference tokenizer (tiktoken) must give the same ids"
+   }
+  ],
+  "note": "tokenizer.json and chat_template.jinja have the same SHA-256 as the files in mlx-community/Qwen4-35B-A3B-4bit at 8f55c0174eea7d6ee46ccaefdc1b59b219800209; tokenizer.json also matches mlx-community/Qwen4-35B-A3B-8bit at b53e4e4ca4baad8b669c019e3d84f5235bbc3f91."
+ },
+ "layout": {
+  "lengths": [
+   2048,
+   16384,
+   65536,
+   131072,
+   262144,
+   524288,
+   1048576
+  ],
+  "margin": 256,
+  "margin_note": "every prompt has exactly length - 256 tokens, so prompt + 128 generated tokens + 128 spare fit a context of exactly `length` tokens in every engine (1,048,576 is the model's native context)",
+  "code_fraction": 0.25,
+  "system": "Reasoning effort is set to high.",
+  "ask": "The text below has two parts: excerpts from public-domain books, then Python source files from the CPython standard library. Read all of it. Then summarize each book excerpt in a few sentences, and explain what each source file does and how its main functions work.",
+  "prose_heading": "# Part 1: books",
+  "code_heading": "# Part 2: source files",
+  "template": "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>",
+  "user": "{ask}\n\n{prose_heading}\n\n{prose}\n\n{code_heading}\n\n{code}",
+  "prose_doc": "## {title} ({year}). Project Gutenberg ebook {id}, PG-19 test set.\n\n{text}",
+  "code_doc": "## file: {path} (CPython v3.13.1)\n\n{text}",
+  "doc_separator": "\n\n",
+  "normalize": "decode UTF-8 (strict); CRLF and CR to LF; prose only: runs of 3 or more newlines to 2; strip leading and trailing whitespace of each document"
+ },
+ "prose": {
+  "what": "PG-19 test split (Rae et al. 2019, DeepMind), the first 8 books by ascending Project Gutenberg number; object generations pinned in the URL; unchanged since 2019-09-16",
+  "license": "public-domain books; PG-19 is released under Apache 2.0",
+  "docs": [
+   {
+    "id": "860",
+    "title": "Baby Mine by Margaret Mayo",
+    "year": "1910",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/860.txt?generation=1568646215641686",
+    "sha256": "4b52c996d63bfeb3c942fff20b6b2298d3455be8954d44a3350022c3187dd584",
+    "bytes": 280293
+   },
+   {
+    "id": "2544",
+    "title": "From Sand Hill to Pine by Bret Harte",
+    "year": "1900",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/2544.txt?generation=1568646214156379",
+    "sha256": "0c79ceaf5bcc208b8c924037613c2c7fb1606de21ec8d99d5c446a516c4af787",
+    "bytes": 352384
+   },
+   {
+    "id": "3129",
+    "title": "The Story of Pocahantas by Charles Dudley Warner",
+    "year": "1849",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/3129.txt?generation=1568646214350757",
+    "sha256": "7e561c6b6d4fa20f508b9484f56a9703a88d469e7c2d7a47d91e74431e4c6ff0",
+    "bytes": 82156
+   },
+   {
+    "id": "3247",
+    "title": "The Patrol of the Sun Dance Trail by Ralph Connor",
+    "year": "1914",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/3247.txt?generation=1568646215407010",
+    "sha256": "aa97806b530ffb25b5678e4c562e49055715eb5734c533c0b244537734b6a59c",
+    "bytes": 539667
+   },
+   {
+    "id": "3340",
+    "title": "The Wandering Jew Book 2 by Eugene Sue",
+    "year": "1844",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/3340.txt?generation=1568646214725370",
+    "sha256": "0d3bea08577a6bde3265827ddf5e688d8aa8ce1ab4ff4243075358c19709d788",
+    "bytes": 392865
+   },
+   {
+    "id": "3608",
+    "title": "The Ragged Trousered Philanthropists by Robert Tressell",
+    "year": "1914",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/3608.txt?generation=1568646214680601",
+    "sha256": "acfd0b06c2fea46583b113cf10df45d83f24f3b85bf2d8ccd22d2f0a1127dc9a",
+    "bytes": 1434234
+   },
+   {
+    "id": "3754",
+    "title": "The Wonders Of Instinct by J. H. Fabre",
+    "year": "1918",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/3754.txt?generation=1568646214748125",
+    "sha256": "05c3b16201f534fd6ab8643feb9b1c59e482a913c9a47fd513255791d9e67f60",
+    "bytes": 507933
+   },
+   {
+    "id": "3890",
+    "title": "Memoirs of Marie Antoinette Queen Of France Vol. 7",
+    "year": "1900",
+    "url": "https://storage.googleapis.com/deepmind-gutenberg/test/3890.txt?generation=1568646215306394",
+    "sha256": "3163b5e7a5ee8ca3eb44e7e647872b433cefc10877ad1299478acdf074a581fa",
+    "bytes": 163873
+   }
+  ]
+ },
+ "code": {
+  "what": "CPython v3.13.1 (commit 067145177975eadd61a0c907d0d177f7b6a5a3de), 25 standard-library modules, sorted by path",
+  "license": "PSF License 2.0",
+  "docs": [
+   {
+    "path": "Lib/argparse.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/argparse.py",
+    "sha256": "a21e8ced677ee3710d7361c39e903819c702668a37f022c0feafb7275f53dead",
+    "bytes": 101648
+   },
+   {
+    "path": "Lib/ast.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/ast.py",
+    "sha256": "3483a6af8b86927c5c98c99de724fef77da5c544f82227ec0eab4f8981783852",
+    "bytes": 65254
+   },
+   {
+    "path": "Lib/asyncio/base_events.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/asyncio/base_events.py",
+    "sha256": "ef326f68e5f43ba3da55e79b956c55b5184e48a2c287927ba9e3c5c949b58aa7",
+    "bytes": 79722
+   },
+   {
+    "path": "Lib/asyncio/tasks.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/asyncio/tasks.py",
+    "sha256": "821f2e08c8c33160250db98defbd5dc193b292ec057ae0565f372fbe6cfc5b5e",
+    "bytes": 39757
+   },
+   {
+    "path": "Lib/collections/__init__.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/collections/__init__.py",
+    "sha256": "987b438cbfdd2f354a92e8a42655239ee5791c6869ab40c5d01cdb4cde229ad6",
+    "bytes": 52500
+   },
+   {
+    "path": "Lib/dataclasses.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/dataclasses.py",
+    "sha256": "18b8b97f6c43ece379793745dfd505ed713a4c86bc6babdcdec593101b5f4399",
+    "bytes": 64545
+   },
+   {
+    "path": "Lib/difflib.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/difflib.py",
+    "sha256": "0c6afc23568d55b3e9ac914f9c5361e3033e778aa5b58d3cc82835fc5c638679",
+    "bytes": 83308
+   },
+   {
+    "path": "Lib/enum.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/enum.py",
+    "sha256": "0c30fcf9c03140155d96248b177c01c259c745659f1412070b97c4cdf51069ef",
+    "bytes": 85362
+   },
+   {
+    "path": "Lib/functools.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/functools.py",
+    "sha256": "6450c51733e129c11cd21e15491f70cd32dcbc4db06e99e8cd2d57bf3c3d1703",
+    "bytes": 39565
+   },
+   {
+    "path": "Lib/http/client.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/http/client.py",
+    "sha256": "d78f92c3b6e5aa778d2ec8ef7faa14d6005a2ba7784d9e69fd872ecc81287774",
+    "bytes": 57228
+   },
+   {
+    "path": "Lib/inspect.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/inspect.py",
+    "sha256": "d92f922cb947f058c5ea0d0f3a4a9912c21b1c1a15ab5687f79b4f4a873b6ed7",
+    "bytes": 126989
+   },
+   {
+    "path": "Lib/json/decoder.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/json/decoder.py",
+    "sha256": "6d95679fccf178f2af9e9eead42f8efb084c58735951dc47fce89aec11d44955",
+    "bytes": 12872
+   },
+   {
+    "path": "Lib/json/encoder.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/json/encoder.py",
+    "sha256": "3c9263358ba86870d71c52d64a64889ca968c54083ba690dd79c4c0e03f13e8d",
+    "bytes": 16074
+   },
+   {
+    "path": "Lib/logging/__init__.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/logging/__init__.py",
+    "sha256": "8a0c633a1396c81d99d932e84fba2feb30e58e5f6aabb45bfb8ccda06995d03d",
+    "bytes": 83714
+   },
+   {
+    "path": "Lib/pickle.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/pickle.py",
+    "sha256": "8140370a0f3f23769cfb5e99546abf7a35bc0e286f2f81acb6e43a3544162302",
+    "bytes": 66957
+   },
+   {
+    "path": "Lib/random.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/random.py",
+    "sha256": "9c32afbb4e316c43468ccdb77212f26054f9d86a4571ab894517d640b8a74f09",
+    "bytes": 37000
+   },
+   {
+    "path": "Lib/shutil.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/shutil.py",
+    "sha256": "ce110d23884b9bdc75f7b1654dbd2d7cf5d6762046a4cf8c316b96fd937d1e0b",
+    "bytes": 57463
+   },
+   {
+    "path": "Lib/statistics.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/statistics.py",
+    "sha256": "0f618d7c13e99f5289d5e2a20ba8b7340be27ab424f2bffb739ab3be291fe261",
+    "bytes": 61831
+   },
+   {
+    "path": "Lib/subprocess.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/subprocess.py",
+    "sha256": "e84782f0d4a19f6001624f21b7d5c20c610e8e27113e2fd9c0482eb1dcd760cd",
+    "bytes": 89096
+   },
+   {
+    "path": "Lib/tarfile.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/tarfile.py",
+    "sha256": "801a7289a4ddbeceadaf61dcfdf47c2db36350e66fa7552c7e082f32702a26f4",
+    "bytes": 110062
+   },
+   {
+    "path": "Lib/threading.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/threading.py",
+    "sha256": "5ac2a426526a1e4bf8897847de2f989e8c14a111d6a8cd17a9c5967791cca340",
+    "bytes": 55166
+   },
+   {
+    "path": "Lib/typing.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/typing.py",
+    "sha256": "ccfac8940c54bcdaf4cfa14a34d0a50bb26d17af79e8e93c42d263a57b4f8679",
+    "bytes": 132626
+   },
+   {
+    "path": "Lib/unittest/case.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/unittest/case.py",
+    "sha256": "ce2499ee6f34a9e6e24f11ae1e2f02e71a3529cca03d5488f0bdcfea8d5d8481",
+    "bytes": 58363
+   },
+   {
+    "path": "Lib/urllib/parse.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/urllib/parse.py",
+    "sha256": "b1bb83c482a4838241c40bca0092d57fd0200b3ee2411fc1d73e0751718ca6db",
+    "bytes": 45008
+   },
+   {
+    "path": "Lib/zipfile/__init__.py",
+    "url": "https://raw.githubusercontent.com/python/cpython/067145177975eadd61a0c907d0d177f7b6a5a3de/Lib/zipfile/__init__.py",
+    "sha256": "4743478681682a016952618173451379e6d66b8f6d44c1e676bd3c97ad2213e3",
+    "bytes": 88551
+   }
+  ]
+ }
+}

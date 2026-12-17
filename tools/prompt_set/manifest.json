@@ -1,0 +1,168 @@
+{
+ "set": "eryth-prompts-v1",
+ "sources_sha256": "1cd847d083e4a7d1cb3b1027e8232728c8b33f7c44aaca6ce9ccec13b27879f7",
+ "tokenizer": {
+  "file": "tokenizer.json",
+  "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+ },
+ "built_with": {
+  "tokenizers": "0.23.3"
+ },
+ "streams": {
+  "prose_sha256": "67d69ff9006cf5db72387f99b970de81aacb3441ba0f64f14b169158e12ef4ab",
+  "prose_tokens": 909358,
+  "code_sha256": "b91150620af47ddadaa5d1c422bc614b82fba0dc622f0dedab46008eb5ba6b64",
+  "code_tokens": 412336
+ },
+ "lengths": [
+  {
+   "length": 2048,
+   "tokens": 1792,
+   "prose_cut_tokens": 1275,
+   "code_cut_tokens": 425,
+   "ids": {
+    "file": "ids_2048.txt",
+    "bytes": 8190,
+    "sha256": "153ca78e76ac3d296beb2769dd70abc80a4f81051a8e67d6e2d786fa48171e87"
+   },
+   "prompt": {
+    "file": "prompt_2048.txt",
+    "bytes": 7664,
+    "sha256": "323f78fae258c1df035f4903b6ecaf5e58fd8fd11090d80b56f7101095a24aa4"
+   },
+   "user": {
+    "file": "user_2048.txt",
+    "bytes": 7545,
+    "sha256": "6b3ca6210b711c415db08051f8f9a986695f00760e0f43fc0fbd0f877efe3cbe"
+   }
+  },
+  {
+   "length": 16384,
+   "tokens": 16128,
+   "prose_cut_tokens": 12027,
+   "code_cut_tokens": 4009,
+   "ids": {
+    "file": "ids_16384.txt",
+    "bytes": 73809,
+    "sha256": "d04e961c8bbd0e597ed1d2ef88bbb159335d09a0d60f527984570a9e2d4661dc"
+   },
+   "prompt": {
+    "file": "prompt_16384.txt",
+    "bytes": 67055,
+    "sha256": "9cca32bd84684c6001c1d363cd4984c78ccb487a642e661e6e971f668c25a4f8"
+   },
+   "user": {
+    "file": "user_16384.txt",
+    "bytes": 66936,
+    "sha256": "88a85135a2b83f51535daf3c4f2c6245b2f6f9ac6b96f18b78da4791ef6ce1ea"
+   }
+  },
+  {
+   "length": 65536,
+   "tokens": 65280,
+   "prose_cut_tokens": 48891,
+   "code_cut_tokens": 16297,
+   "ids": {
+    "file": "ids_65536.txt",
+    "bytes": 298837,
+    "sha256": "224e81a99b7375d6a1e63cd3cec823ca1f3613e03ed9c25092e79d4d17279be4"
+   },
+   "prompt": {
+    "file": "prompt_65536.txt",
+    "bytes": 269534,
+    "sha256": "63e85e469b116d8792591cfecc6a423b1c49132b9a52c86ad808d68d565da451"
+   },
+   "user": {
+    "file": "user_65536.txt",
+    "bytes": 269415,
+    "sha256": "fccc98af0a75bf182d3042f9ab566eb78d2227d9defb81bb7c4e5b15b985b12c"
+   }
+  },
+  {
+   "length": 131072,
+   "tokens": 130816,
+   "prose_cut_tokens": 98043,
+   "code_cut_tokens": 32681,
+   "ids": {
+    "file": "ids_131072.txt",
+    "bytes": 596707,
+    "sha256": "04dea7cde1224df58bc5b4d310ad2460004cd9ff7c3b88dfaddb585cac704b87"
+   },
+   "prompt": {
+    "file": "prompt_131072.txt",
+    "bytes": 537273,
+    "sha256": "4379d254755cca8fd6fb41682d7c2f12552d205a2b2805e086fb60ab85031f9e"
+   },
+   "user": {
+    "file": "user_131072.txt",
+    "bytes": 537154,
+    "sha256": "0c76162d94a4d9ba08dc3539df69e8e67a8706748d004e1144f7236473da3405"
+   }
+  },
+  {
+   "length": 262144,
+   "tokens": 261888,
+   "prose_cut_tokens": 196347,
+   "code_cut_tokens": 65449,
+   "ids": {
+    "file": "ids_262144.txt",
+    "bytes": 1190539,
+    "sha256": "108ccbc621c965115e7d7bee366f09d416ac15864bb6d6a4628969b2219bb319"
+   },
+   "prompt": {
+    "file": "prompt_262144.txt",
+    "bytes": 1076824,
+    "sha256": "1baf08dbd259bbbb4d976e607fbf74be02e06e460760ea1d18d1e57c8b9f60c4"
+   },
+   "user": {
+    "file": "user_262144.txt",
+    "bytes": 1076705,
+    "sha256": "98b232464e1b8fe52619eadd4997d2a9a591d67e835ce9e4ea639f486f27d12e"
+   }
+  },
+  {
+   "length": 524288,
+   "tokens": 524032,
+   "prose_cut_tokens": 392955,
+   "code_cut_tokens": 130985,
+   "ids": {
+    "file": "ids_524288.txt",
+    "bytes": 2374014,
+    "sha256": "9054541a56aedb7068f4d2170971bbcc3222dfcc173ced193709c8803c83aea9"
+   },
+   "prompt": {
+    "file": "prompt_524288.txt",
+    "bytes": 2130756,
+    "sha256": "6c4b50ae578601a5cb6b14804f4d51619e1813e6651eeec46eaf704001568023"
+   },
+   "user": {
+    "file": "user_524288.txt",
+    "bytes": 2130637,
+    "sha256": "cddc30e7f96fc328d00271f1af49d8cce480143263143f5d36e10f2afca15e27"
+   }
+  },
+  {
+   "length": 1048576,
+   "tokens": 1048320,
+   "prose_cut_tokens": 786171,
+   "code_cut_tokens": 262057,
+   "ids": {
+    "file": "ids_1048576.txt",
+    "bytes": 4725828,
+    "sha256": "859334bb4f4346f187acd120a691fdf266f47e997184e94e73bfde6f9db48cf7"
+   },
+   "prompt": {
+    "file": "prompt_1048576.txt",
+    "bytes": 4273326,
+    "sha256": "f9708b0d550a25c6c2d4ff23681855e2cecfbeedf351f9cb56aede7129af577d"
+   },
+   "user": {
+    "file": "user_1048576.txt",
+    "bytes": 4273207,
+    "sha256": "8b2b4081e9ca866aea9d6ccf8fa783248053b293f42a0200c0ca086bd46e0191"
+   }
+  }
+ ]
+}

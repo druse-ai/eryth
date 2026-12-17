@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Make chat-templated prompt ids of ~DEPTH tokens without mlx-vlm (needs only the `tokenizers` package).
 
+For ad-hoc tests only. Benchmarks use the canonical prompt set (tools/prompts.py); tools/bench.sh refuses id files
+from this tool unless ALLOW_UNPINNED=1.
+
   mkids.py --model SNAPSHOT_DIR --depth 2048 --out ids_2048.txt TEXT_FILE...
 
 The user message asks for an explanation of the given source text; the prompt ends with the generation prefix
