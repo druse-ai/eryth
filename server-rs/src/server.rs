@@ -24,17 +24,22 @@ use hyper::{body::Incoming, Method, Request, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::convert::Infallible;
 use std::io::Write;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::oneshot;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 pub const USAGE: &str = "\
 usage: eryth server --model DIR [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--ctx N|auto]
                     [--kv {8,16}] [--host HOST] [--port PORT] [--model-id ID] [--snapshots K]
                     [--snapshot-gb GB] [--spec N] [--mtp K] [--mtp-weights FILE] [--exact-plain]
-                    [--stats-log FILE] [--cache-generated] [--max-queue N]
+                    [--stats-log FILE] [--cache-generated] [--max-queue N] [--max-connections N]
+                    [--http-timeout S]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
 POST /v1/chat/completions, GET /v1/models, GET /health (503 until the engine has loaded).
@@ -52,7 +57,7 @@ options:
   --model-id ID       id reported by /v1/models (default: the model dir name)
   --snapshots K       prompt snapshots kept (newest K, default 4)
   --snapshot-gb GB    also evict snapshots beyond this many GB (0 = off, default)
-  --spec N            prompt-lookup draft length passed to generate (0 = off, default)
+  --spec N            prompt-lookup draft length passed to generate, up to 3 (0 = off, default)
   --mtp K             MTP drafts per pass (1-3) for every request. Default: the engine's fast exact choice (2 at
                       4 bits on M5, else 1) when it has an MTP head; greedy output is the plain greedy output,
                       sampled output follows the model's distribution
@@ -62,10 +67,21 @@ options:
   --cache-generated   also reuse the engine state holding a reply's generated tokens for the next turn
                       (faster agent turns, but NOT exact: decode and prefill arithmetic differ, so the next
                       answer can differ from a fresh engine's); default: exact caching, prompts only
-  --max-queue N       requests waiting beyond this get HTTP 503 (default 64)";
+  --max-queue N       requests waiting beyond this get HTTP 503 (default 64)
+  --max-connections N connections beyond this get HTTP 503 (default 256)
+  --http-timeout S    close a connection that stalls this long while its request is read (or between requests), or
+                      while it should read our reply (default 60; waiting for the model does not count)";
 
 /// request body bytes (a 1M-token prompt is ~4-8 MB of JSON)
 const MAX_BODY: usize = 64 << 20;
+/// bytes of all request bodies being read, queued or worked on together: beyond this, HTTP 503
+const BODY_BUDGET: usize = 256 << 20;
+/// the budget is taken in steps of this many bytes
+const BODY_STEP: usize = 64 << 10;
+/// a body must be complete within this many times --http-timeout, however steadily it trickles
+const BODY_DEADLINE: u32 = 10;
+/// pauses between attempts to start an engine that does not come up: doubled from the first to the last
+const RESTART_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 /// SSE deltas waiting for a client that does not read: beyond this, generation stops
 const MAX_BACKLOG: usize = 1 << 16;
 
@@ -90,6 +106,8 @@ pub struct Args {
     /// --exact-plain: the engine drafts only when asked (--mtp K)
     pub exact_plain: bool,
     pub max_queue: usize,
+    pub max_connections: usize,
+    pub http_timeout: f64,
     /// /test/* endpoints for server/tests (the Python tests read the server's internals through them)
     pub test_hooks: bool,
     /// JSON-lines access to the chat formatting for server/tests, no HTTP, no engine
@@ -121,6 +139,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         cache_generated: false,
         exact_plain: false,
         max_queue: 64,
+        max_connections: 256,
+        http_timeout: 60.0,
         test_hooks: false,
         harness: false,
     };
@@ -173,7 +193,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
             }
             "--spec" => {
                 let v = val()?;
-                a.spec = v.parse().map_err(|_| bad("--spec", &v))?;
+                // the engine takes up to 3 and refuses every request with more
+                a.spec = v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--spec", &v))?;
             }
             "--mtp" => {
                 let v = val()?;
@@ -186,6 +207,16 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
             "--max-queue" => {
                 let v = val()?;
                 a.max_queue = v.parse().map_err(|_| bad("--max-queue", &v))?;
+            }
+            "--max-connections" => {
+                let v = val()?;
+                a.max_connections =
+                    v.parse().ok().filter(|n| (1..=65536).contains(n)).ok_or_else(|| bad("--max-connections", &v))?;
+            }
+            "--http-timeout" => {
+                let v = val()?;
+                a.http_timeout =
+                    v.parse().ok().filter(|s| (0.1..=86400.0).contains(s)).ok_or_else(|| bad("--http-timeout", &v))?;
             }
             "--test-hooks" => a.test_hooks = true,
             "--harness" => a.harness = true,
@@ -280,10 +311,35 @@ pub enum Item {
     Error(ReqErr),
 }
 
-/// A streaming request: the worker puts items on `tx`; the handler sets `cancel` when the client goes away.
+/// A request body as received, with its share of BODY_BUDGET. It is queued like this and parsed when its turn comes:
+/// parsed JSON can take many times the memory.
+pub struct Held {
+    data: Bytes,
+    _budget: Option<OwnedSemaphorePermit>,
+}
+
+/// A queued request. Whoever takes the body out gives its place in the queue back: the worker when its turn comes, or
+/// the HTTP side when the client goes away before that.
+pub struct Ticket {
+    held: Mutex<Option<Held>>,
+    /// the client is gone: stop at the next prefill piece or token
+    cancel: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+}
+
+impl Ticket {
+    fn claim(&self) -> Option<Held> {
+        let h = self.held.lock().unwrap().take();
+        if h.is_some() {
+            self.shared.queue.fetch_sub(1, Ordering::SeqCst);
+        }
+        h
+    }
+}
+
+/// A streaming request: the worker puts items on `tx`.
 pub struct StreamCtx {
     pub tx: tokio::sync::mpsc::UnboundedSender<Item>,
-    pub cancel: Arc<AtomicBool>,
     /// deltas sent and not yet taken by the HTTP side (bounded by MAX_BACKLOG)
     pub pending: Arc<AtomicUsize>,
 }
@@ -295,7 +351,7 @@ pub enum Out {
 
 pub enum Job {
     Complete {
-        body: Map<String, Value>,
+        ticket: Arc<Ticket>,
         out: Out,
     },
     /// /test/* endpoints: "last", "state", or an engine command
@@ -375,24 +431,45 @@ impl Worker {
         self.start_engine()
     }
 
+    /// The next job. While the engine is down (it died and did not come back), keep trying to start it, with growing
+    /// pauses; requests that arrive meanwhile are answered 503.
+    fn next_job(&mut self, jobs: &mpsc::Receiver<Job>, retry: &mut Option<(Instant, Duration)>) -> Option<Job> {
+        loop {
+            if self.ready {
+                *retry = None;
+                return jobs.recv().ok();
+            }
+            let (due, pause) = *retry.get_or_insert_with(|| (Instant::now() + RESTART_PAUSE.0, RESTART_PAUSE.0));
+            match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(job) => return Some(job),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Err(e) = self.restart_engine() {
+                let pause = (pause * 2).min(RESTART_PAUSE.1);
+                log(&format!("engine failed to start: {e}; next try in {} s", pause.as_secs()));
+                *retry = Some((Instant::now() + pause, pause));
+            }
+        }
+    }
+
     fn run(mut self, jobs: mpsc::Receiver<Job>) {
-        for job in jobs {
+        let mut retry = None;
+        while let Some(job) = self.next_job(&jobs, &mut retry) {
             match job {
-                Job::Complete { body, out } => {
-                    self.shared.queue.fetch_sub(1, Ordering::SeqCst);
+                Job::Complete { ticket, out } => {
+                    let Some(held) = ticket.claim() else { continue }; // the client left while it was queued
+                    // checked before it was queued: this parse does not fail
+                    let body = obj(serde_json::from_slice(&held.data).unwrap_or(Value::Null));
                     match out {
                         Out::Plain(reply) => {
-                            let r = self.complete(&body, None);
+                            let r = self.complete(&body, &ticket.cancel, None);
                             self.publish();
                             let _ = reply.send(r);
                         }
                         Out::Stream(ctx) => {
                             let tx = ctx.tx.clone();
-                            let r = if ctx.cancel.load(Ordering::SeqCst) {
-                                Err(ReqErr::internal("ClientGone: gone while queued"))
-                            } else {
-                                self.complete(&body, Some(ctx))
-                            };
+                            let r = self.complete(&body, &ticket.cancel, Some(ctx));
                             self.publish();
                             let _ = tx.send(match r {
                                 Ok(resp) => Item::End(resp),
@@ -432,8 +509,15 @@ impl Worker {
 
     // ---- one request ----
 
-    /// One chat completion; `stream`: send deltas to a streaming handler as they are generated.
-    fn complete(&mut self, body: &Map<String, Value>, stream: Option<StreamCtx>) -> Result<Value, ReqErr> {
+    /// One chat completion; `stream`: send deltas to a streaming handler as they are generated. `cancel` is set when
+    /// the client goes away: the work stops at the next prefill piece or token.
+    fn complete(
+        &mut self,
+        body: &Map<String, Value>,
+        cancel: &AtomicBool,
+        stream: Option<StreamCtx>,
+    ) -> Result<Value, ReqErr> {
+        let gone = || cancel.load(Ordering::SeqCst);
         if !self.ready {
             return Err(ReqErr { code: 503, message: "Loading model".into(), etype: "unavailable_error" });
         }
@@ -482,24 +566,30 @@ impl Worker {
         };
         let mut result = None;
         for attempt in 0..2 {
-            let r = match st.as_mut() {
-                None => self
-                    .cache
-                    .load(&mut self.engine, &prompt)
-                    .and_then(|load| self.engine.call("generate", gen_fields.clone()).map(|g| (load, g))),
-                Some(st) => match self.cache.load(&mut self.engine, &prompt) {
-                    Err(e) => Err(e),
-                    Ok(load) => {
-                        if st.cancelled() {
-                            // gone during prefill: the live state is the prompt, as cached
-                            return Err(ReqErr::internal("ClientGone: gone during prefill"));
-                        }
-                        let mut f = gen_fields.clone();
+            // an error, and whether the engine's state may be the cause: then start over from an empty one
+            let r = match self.cache.load(&mut self.engine, &prompt, &gone) {
+                Err(e) => Err((e, true)),
+                // gone during prefill: the live state is the part of the prompt that is in, as cached
+                Ok(None) => return Err(ReqErr::internal("ClientGone: gone during prefill")),
+                Ok(Some(_)) if gone() => return Err(ReqErr::internal("ClientGone: gone during prefill")),
+                Ok(Some(load)) => {
+                    let mut f = gen_fields.clone();
+                    let g = if st.is_none() && self.engine_streams == Some(false) {
+                        self.engine.call("generate", f)
+                    } else {
+                        // token events also for a plain request: it can be stopped when its client goes away
                         f.insert("stream".into(), Value::Bool(true));
                         let fmt = &self.fmt;
-                        self.engine.call_stream("generate", f, &mut |ev| st.on_event(fmt, ev)).map(|g| (load, g))
-                    }
-                },
+                        self.engine.call_stream("generate", f, &mut |ev| {
+                            st.as_mut().is_some_and(|st| st.on_event(fmt, ev)) || gone()
+                        })
+                    };
+                    // the engine refuses a request it does not like before it touches its state
+                    g.map(|g| (load, g)).map_err(|e| {
+                        let state = matches!(&e, EngineErr::Error(m) if m.contains("empty state"));
+                        (e, state)
+                    })
+                }
             };
             let streamed = st.as_ref().map(|s| s.started).unwrap_or(false); // tokens went out: cannot start over
             match r {
@@ -507,13 +597,14 @@ impl Worker {
                     result = Some(x);
                     break;
                 }
-                Err(EngineErr::Died(msg)) => {
+                Err((EngineErr::Died(msg), _)) => {
                     self.restart_engine()?;
                     if attempt == 1 || streamed {
                         return Err(EngineErr::Died(msg).into());
                     }
                 }
-                Err(EngineErr::Error(msg)) => {
+                Err((EngineErr::Error(msg), false)) => return Err(EngineErr::Error(msg).into()), // the cache is fine
+                Err((EngineErr::Error(msg), true)) => {
                     // e.g. a snapshot the engine no longer has: start clean once
                     log(&format!("engine error, retrying from an empty state: {msg}"));
                     self.cache.clear(Some(&mut self.engine));
@@ -717,11 +808,19 @@ fn number(
 fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64, mtp: i64) -> Result<Checked, ReqErr> {
     let dflt = |k: &str, d: f64| g.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
     let mut s = Map::new();
-    let temp = number(body, "temperature", Some(0.0), None, false)?.unwrap_or(dflt("temperature", 1.0));
+    // the engine computes with 32-bit floats and ints and refuses values outside their range
+    let mut temp = number(body, "temperature", Some(0.0), None, false)?
+        .unwrap_or_else(|| Some(dflt("temperature", 1.0)).filter(|t| *t >= 0.0).unwrap_or(1.0))
+        .min(f32::MAX as f64);
+    let mut top_p = number(body, "top_p", Some(0.0), Some(1.0), false)?
+        .unwrap_or_else(|| Some(dflt("top_p", 1.0)).filter(|p| (0.0..=1.0).contains(p)).unwrap_or(1.0));
+    if top_p as f32 <= 0.0 {
+        (temp, top_p) = (0.0, 1.0); // a nucleus of nothing but the top token: greedy
+    }
     s.insert("temperature".into(), json!(temp));
-    s.insert("top_p".into(), json!(number(body, "top_p", Some(0.0), Some(1.0), false)?.unwrap_or(dflt("top_p", 1.0))));
+    s.insert("top_p".into(), json!(top_p));
     let top_k = number(body, "top_k", Some(-1.0), None, true)?.unwrap_or(dflt("top_k", 0.0)) as i64;
-    s.insert("top_k".into(), json!(top_k.max(0))); // 0 and -1: off
+    s.insert("top_k".into(), json!(top_k.clamp(0, i32::MAX as i64))); // 0 and -1: off
     s.insert("min_p".into(), json!(number(body, "min_p", Some(0.0), Some(1.0), false)?.unwrap_or(0.0)));
     number(body, "seed", None, None, true)?;
     let seed = match body.get("seed").and_then(|v| v.as_number()) {
@@ -847,10 +946,6 @@ impl Stream {
         self.created = created;
     }
 
-    fn cancelled(&self) -> bool {
-        self.ctx.as_ref().is_some_and(|c| c.cancel.load(Ordering::SeqCst))
-    }
-
     fn start(&mut self) {
         if let (false, Some(ctx)) = (self.started, &self.ctx) {
             self.started = true;
@@ -920,7 +1015,7 @@ impl Stream {
         }
     }
 
-    /// Engine event -> true to stop generation (client gone or not reading, a stop string was hit, or an error).
+    /// Engine event -> true to stop generation (client not reading, a stop string was hit, or an error).
     fn on_event(&mut self, fmt: &ChatFormat, ev: &Reply) -> bool {
         if ev.get("event").and_then(|e| e.as_str()) == Some("token") {
             let ids: Vec<u32> = ev
@@ -930,7 +1025,7 @@ impl Stream {
                 .unwrap_or_default();
             self.add(fmt, &ids, true);
         }
-        self.cancelled() || self.backlog || self.parser.stopped || self.err.is_some()
+        self.backlog || self.parser.stopped || self.err.is_some()
     }
 
     /// The engine's reply is in: catch up on ids no event carried (an engine without streaming), flush the held
@@ -1003,18 +1098,75 @@ fn send_error(e: &ReqErr) -> Response<Body> {
     send_json(e.code, &json!({"error": {"code": e.code, "message": e.message, "type": e.etype}}))
 }
 
-/// Sets the request's cancel flag when dropped armed: hyper drops the handler future (before the stream
-/// started) or the response body (while streaming) when the client goes away.
+/// Cancels the request when dropped armed: hyper drops the handler future (before the reply started) or the response
+/// body (while streaming) when the client goes away. A request still in the queue gives its place and memory back.
 struct CancelGuard {
-    cancel: Arc<AtomicBool>,
+    ticket: Arc<Ticket>,
     armed: bool,
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.store(true, Ordering::SeqCst);
+            self.ticket.cancel.store(true, Ordering::SeqCst);
+            drop(self.ticket.claim());
         }
+    }
+}
+
+/// A connection that fails a write which made no progress for `limit`: a client that stopped reading.
+struct StallGuard<S> {
+    io: S,
+    limit: Duration,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> StallGuard<S> {
+    fn watch(&mut self, cx: &mut Context<'_>, r: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if r.is_ready() {
+            self.timer = None;
+            return r;
+        }
+        let limit = self.limit;
+        let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::ErrorKind::TimedOut.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for StallGuard<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StallGuard<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.watch(cx, r)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.watch(cx, r)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -1087,10 +1239,9 @@ impl hyper::body::Body for SseBody {
     type Error = Infallible;
 
     fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
-        use std::task::Poll;
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
         let this = &mut *self;
         loop {
             if let Some(b) = this.pending.pop_front() {
@@ -1118,9 +1269,76 @@ struct Http {
     spec: i64,
     mtp: i64,
     max_queue: usize,
+    timeout: Duration,
+    /// BODY_BUDGET in steps of BODY_STEP
+    budget: Arc<Semaphore>,
 }
 
 impl Http {
+    /// Read a request body: at most MAX_BODY bytes, within the shared budget, from a client that keeps sending.
+    async fn read_body(&self, mut body: Incoming) -> Result<Held, ReqErr> {
+        let err = |code, message, etype| ReqErr { code, message, etype };
+        let too_large = || {
+            err(413, format!("request body too large (at most {MAX_BODY} bytes)"), "invalid_request_error")
+        };
+        if hyper::body::Body::size_hint(&body).lower() > MAX_BODY as u64 {
+            return Err(too_large());
+        }
+        let deadline = tokio::time::Instant::now() + self.timeout * BODY_DEADLINE;
+        let mut data: Vec<u8> = vec![];
+        let mut budget: Option<OwnedSemaphorePermit> = None;
+        loop {
+            let until = deadline.min(tokio::time::Instant::now() + self.timeout);
+            let frame = match tokio::time::timeout_at(until, body.frame()).await {
+                Err(_) => return Err(err(408, "timed out reading the request body".into(), "invalid_request_error")),
+                Ok(None) => break,
+                Ok(Some(Err(e))) => return Err(ReqErr::bad(format!("reading the body: {e}"))),
+                Ok(Some(Ok(f))) => f,
+            };
+            let Ok(chunk) = frame.into_data() else { continue };
+            if data.len() + chunk.len() > MAX_BODY {
+                return Err(too_large());
+            }
+            let have = budget.as_ref().map_or(0, |b| b.num_permits());
+            let need = (data.len() + chunk.len()).div_ceil(BODY_STEP);
+            if need > have {
+                let Ok(more) = self.budget.clone().try_acquire_many_owned((need - have) as u32) else {
+                    return Err(err(503, "server busy: too many large requests waiting".into(), "unavailable_error"));
+                };
+                match budget.as_mut() {
+                    Some(b) => b.merge(more),
+                    None => budget = Some(more),
+                }
+            }
+            data.extend_from_slice(&chunk);
+        }
+        data.shrink_to_fit();
+        Ok(Held { data: Bytes::from(data), _budget: budget })
+    }
+
+    /// Queue a request for the worker. Dropping the guard armed cancels it.
+    fn enqueue(&self, held: Held, out: Out) -> Result<CancelGuard, ReqErr> {
+        let queued = self.shared.queue.load(Ordering::SeqCst);
+        if queued >= self.max_queue {
+            return Err(ReqErr {
+                code: 503,
+                message: format!("server busy: {queued} requests queued"),
+                etype: "unavailable_error",
+            });
+        }
+        self.shared.queue.fetch_add(1, Ordering::SeqCst);
+        let ticket = Arc::new(Ticket {
+            held: Mutex::new(Some(held)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            shared: self.shared.clone(),
+        });
+        let guard = CancelGuard { ticket: ticket.clone(), armed: true };
+        if self.jobs.send(Job::Complete { ticket, out }).is_err() {
+            return Err(ReqErr::internal("the worker is gone"));
+        }
+        Ok(guard)
+    }
+
     async fn hook(&self, what: &str, fields: Map<String, Value>) -> Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.jobs.send(Job::Hook { what: what.into(), fields, reply: tx });
@@ -1129,18 +1347,13 @@ impl Http {
 
     /// Server-sent events while the worker generates (see Stream). Errors before the first token are plain JSON
     /// errors with their status; later ones an `error` event before [DONE].
-    async fn send_stream(&self, body: Map<String, Value>) -> Response<Body> {
-        let include_usage =
-            body.get("stream_options").and_then(|o| o.get("include_usage")).map(py::truthy).unwrap_or(false);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut guard = CancelGuard { cancel: cancel.clone(), armed: true };
+    async fn send_stream(&self, held: Held, include_usage: bool) -> Response<Body> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let pending = Arc::new(AtomicUsize::new(0));
-        self.shared.queue.fetch_add(1, Ordering::SeqCst);
-        let ctx = StreamCtx { tx, cancel, pending: pending.clone() };
-        if self.jobs.send(Job::Complete { body, out: Out::Stream(ctx) }).is_err() {
-            return send_error(&ReqErr::internal("the worker is gone"));
-        }
+        let mut guard = match self.enqueue(held, Out::Stream(StreamCtx { tx, pending: pending.clone() })) {
+            Ok(g) => g,
+            Err(e) => return send_error(&e),
+        };
         // queued, prefilling and until the first token: wait for start (or an error); a client that leaves drops
         // this future
         let (id, created) = match rx.recv().await {
@@ -1218,25 +1431,14 @@ impl Http {
         if path != "/v1/chat/completions" && path != "/chat/completions" && !is_test {
             return send_error(&ReqErr { code: 404, message: "not found".into(), etype: "not_found_error" });
         }
-        let too_large = || ReqErr {
-            code: 413,
-            message: format!("request body too large (at most {MAX_BODY} bytes)"),
-            etype: "invalid_request_error",
+        let held = match self.read_body(req.into_body()).await {
+            Ok(h) => h,
+            Err(e) => return send_error(&e),
         };
-        let declared =
-            req.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-        if declared.is_some_and(|n| n > MAX_BODY as u64) {
-            return send_error(&too_large());
-        }
-        let data = match http_body_util::Limited::new(req.into_body(), MAX_BODY).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(e) if e.is::<http_body_util::LengthLimitError>() => return send_error(&too_large()),
-            Err(e) => return send_error(&ReqErr::bad(format!("reading the body: {e}"))),
-        };
-        let body: Value = if data.is_empty() {
+        let body: Value = if held.data.is_empty() {
             json!({})
         } else {
-            match serde_json::from_slice(&data) {
+            match serde_json::from_slice(&held.data) {
                 Ok(v) => v,
                 Err(e) => return send_error(&ReqErr::bad(format!("invalid JSON: {e}"))),
             }
@@ -1251,29 +1453,25 @@ impl Http {
             }
             return send_json(200, &self.hook("engine", body).await);
         }
-        if self.shared.status.lock().unwrap().ready {
-            // malformed fields: 400 now, not after waiting in the queue
-            if let Err(e) = check(&body, &self.gen_config, self.spec, self.mtp) {
-                return send_error(&e);
-            }
+        // malformed fields: 400 now, not after waiting in the queue
+        if let Err(e) = check(&body, &self.gen_config, self.spec, self.mtp) {
+            return send_error(&e);
         }
-        let queued = self.shared.queue.load(Ordering::SeqCst);
-        if queued >= self.max_queue {
-            return send_error(&ReqErr {
-                code: 503,
-                message: format!("server busy: {queued} requests queued"),
-                etype: "unavailable_error",
-            });
-        }
-        if body.get("stream").map(py::truthy).unwrap_or(false) {
-            return self.send_stream(body).await;
+        let stream = body.get("stream").map(py::truthy).unwrap_or(false);
+        let include_usage =
+            body.get("stream_options").and_then(|o| o.get("include_usage")).map(py::truthy).unwrap_or(false);
+        drop(body);
+        if stream {
+            return self.send_stream(held, include_usage).await;
         }
         let (tx, rx) = oneshot::channel();
-        self.shared.queue.fetch_add(1, Ordering::SeqCst);
-        if self.jobs.send(Job::Complete { body, out: Out::Plain(tx) }).is_err() {
-            return send_error(&ReqErr::internal("the worker is gone"));
-        }
-        match rx.await {
+        let mut guard = match self.enqueue(held, Out::Plain(tx)) {
+            Ok(g) => g,
+            Err(e) => return send_error(&e),
+        };
+        let r = rx.await; // a client that leaves drops this future, and the guard
+        guard.armed = false;
+        match r {
             Ok(Ok(resp)) => send_json(200, &resp),
             Ok(Err(e)) => {
                 if e.code == 500 {
@@ -1422,20 +1620,38 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
             spec: a.spec,
             mtp: a.mtp,
             max_queue: a.max_queue,
+            timeout: Duration::from_secs_f64(a.http_timeout),
+            budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
         });
+        let slots = Arc::new(Semaphore::new(a.max_connections));
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         loop {
             tokio::select! {
                 r = listener.accept() => {
-                    let Ok((stream, _)) = r else { continue };
+                    let Ok((stream, _)) = r else {
+                        // e.g. out of file descriptors: the connection stays pending, so don't spin
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        let _ = stream.try_write(
+                            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                        continue;
+                    };
                     let http = http.clone();
                     tokio::spawn(async move {
+                        let _slot = slot;
+                        let limit = http.timeout;
+                        let stream = StallGuard { io: stream, limit, timer: None };
                         let svc = hyper::service::service_fn(move |req| {
                             let http = http.clone();
                             async move { Ok::<_, Infallible>(http.handle(req).await) }
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(limit)
                             .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
                             .await;
                     });

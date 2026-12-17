@@ -9,7 +9,8 @@ The server runs the same binary's `serve` as its engine process and speaks [the 
 
 ```
 eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engine CMD] [--stats-log FILE]
-             [--cache-generated] [--max-queue N] [--spec N | --mtp K] [--mtp-weights FILE] [--exact-plain]
+             [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S]
+             [--spec N | --mtp K] [--mtp-weights FILE] [--exact-plain]
 ```
 
 It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
@@ -48,7 +49,17 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   (a number >= 0), `top_p` and `min_p` (0 to 1), `top_k` (an integer >= -1; 0 and -1 are off), `seed` (an
   integer), `max_tokens`/`max_completion_tokens` (an integer >= 1, or -1 for no limit), `stop` (a string or a list
   of strings), `chat_template_kwargs` (an object). `null` means not set: the model's `generation_config.json`
-  default, or a random seed. Bodies over 64 MB get 413; more than `--max-queue` (64) waiting requests get 503.
+  default, or a random seed. Values the engine's 32-bit numbers cannot hold are clamped, and a `top_p` of 0 means
+  greedy. A request the engine still refuses fails alone: the prompt cache stays.
+- **Limits.** There is no authentication: `--host` other than the default 127.0.0.1 lets everyone who reaches the
+  port use the model. One client cannot block the others for long, though:
+  - Bodies over 64 MB get 413. All bodies being read, waiting or worked on share 256 MB; beyond that, and with more
+    than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused.
+  - `--http-timeout` (60 s) ends a connection that stalls: sending its headers or the next part of its body (408; the
+    whole body gets ten times as long), idle between requests, or not reading the reply. Waiting for the model is not
+    stalling.
+  - A client that disconnects, streaming or not, gives its place in the queue back, or stops its request at the next
+    token, or during prefill at the next 8,192 tokens (what is in stays usable for a retry).
 - **Streaming** (`stream: true`). OpenAI's chunk format: a role chunk, `reasoning_content` deltas while the model
   thinks, `content` deltas, each tool call as one `tool_calls` delta once its `</tool_call>` arrived (markup is never
   sent as content), a chunk with `finish_reason`, with `stream_options.include_usage` a chunk with `usage`, then
@@ -59,8 +70,7 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
     and otherwise finds out from the first streamed reply.
   - Text is detokenized incrementally without splitting UTF-8 characters, and held back while it could still
     become a stop string or a tag. The deltas add up to the non-streaming answer. A stop string stops the engine
-    early, and a client that disconnects (while queued, prefilling or generating) or stops reading stops generation
-    at the next token with the engine's `cancel`.
+    early, and a client that stops reading stops generation at the next token with the engine's `cancel`.
   - With a v0 engine (eryth 0.1, through `--engine`), `stream: true` still gets a valid event stream, but all deltas
     arrive together after generation ends; `engine_streamed` is false and `ttft_ms` and `stream_per_second` are null
     (they would only time the server's own parsing), and a stop string or a disconnect cannot stop it early.
@@ -94,14 +104,16 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   drafted, `timings` carries `draft_n` and `draft_n_accepted`. DFlash drafting is not available through the server
   (CLI only).
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
-  were already streamed).
+  were already streamed). One that does not come up again is tried again after 1 s, 2 s and so on up to every
+  minute; until then requests get 503.
 - **Timings.** Every reply carries llama-server-style `timings`, measured by the engine:
   - `prompt_n` (the tokens actually prefilled), `prompt_ms`, `predicted_n`, `predicted_ms` and `cache_n`;
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 64 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
-  state, context overflow, crash and restart, streaming, disconnects). They drive `build/eryth` as a black box
+  the protocol: 97 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
+  state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
+  files and options). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
   `tests/ref.json` holds the transformers renderings and token ids the template tests compare against.

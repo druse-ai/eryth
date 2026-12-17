@@ -185,7 +185,7 @@ class Server:
         a = self.a
         cmd = [*SERVER_CMD, "--model", a.model, "--engine", a.engine, "--ctx", str(a.ctx), "--port", str(self.port),
                "--snapshots", str(a.snapshots), "--snapshot-gb", str(a.snapshot_gb), "--spec", str(a.spec),
-               "--max-queue", str(getattr(a, "max_queue", 64)), "--test-hooks"]
+               "--max-queue", str(getattr(a, "max_queue", 64)), "--test-hooks", *getattr(a, "server_args", ())]
         if getattr(a, "cache_generated", False):
             cmd.append("--cache-generated")
         for flag, v in (("--model-id", a.model_id), ("--kv", a.kv), ("--engine-args", a.engine_args or None),

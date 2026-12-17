@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum EngineErr {
-    /// the engine answered ok:false, or sent something that is not a reply
+    /// the engine answered ok:false
     Error(String),
-    /// the process is gone or its pipes broke
+    /// the process is gone, its pipes broke, or it sent something that is not a reply
     Died(String),
 }
 
@@ -156,7 +156,8 @@ impl Engine {
                 Ok(Value::Object(r)) => r,
                 _ => {
                     let head: String = reply.chars().take(200).collect();
-                    return Err(EngineErr::Error(format!("engine sent a non-JSON line: {head:?}")));
+                    // the pipe is out of step
+                    return Err(EngineErr::Died(format!("engine sent a non-JSON line: {head:?}")));
                 }
             };
             if !r.contains_key("ok") {
@@ -275,6 +276,10 @@ impl Drop for Engine {
         }
     }
 }
+
+/// Tokens per `prefill` command: between two of them a request whose client went away is dropped. A multiple of the
+/// engine's own chunk sizes, so the passes are the ones a single command would make.
+const PREFILL_PIECE: usize = 8192;
 
 fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -421,8 +426,14 @@ impl PromptCache {
         }
     }
 
-    /// Get `prompt` into the engine's live state. Returns stats for timings.
-    pub fn load(&mut self, e: &mut Engine, prompt: &[u32]) -> Result<Load, EngineErr> {
+    /// Get `prompt` into the engine's live state. Returns stats for timings, or None when `gone` said so before all of
+    /// it was in (the live state is then the part that is, and a request that extends it can go on from there).
+    pub fn load(
+        &mut self,
+        e: &mut Engine,
+        prompt: &[u32],
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Option<Load>, EngineErr> {
         let (source, n) = self.plan(prompt);
         let t0 = Instant::now();
         match source.as_deref() {
@@ -453,23 +464,26 @@ impl PromptCache {
             }
         }
         let cache_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let r = if n < prompt.len() {
-            // always the batched path: split-invariant, so a cached prefix plus this prefill == a fresh prefill
-            let r = e.call("prefill", obj(json!({"ids": &prompt[n..], "path": "batched"})));
-            self.sync(e);
-            r?
-        } else {
-            // fully cached: the state already has the next-token logits
-            obj(json!({"n_tokens": n, "prompt_n": 0, "prompt_ms": 0.0}))
-        };
-        self.live = prompt.to_vec();
-        if let Some(nt) = r.get("n_tokens").and_then(|v| v.as_u64()) {
-            if nt as usize != prompt.len() {
-                return Err(EngineErr::Error(format!("prefill: engine has {nt} tokens, expected {}", prompt.len())));
+        // n == prompt.len(): fully cached, the state already has the next-token logits
+        let (mut prompt_n, mut prompt_ms) = (0, 0.0);
+        for piece in prompt[n..].chunks(PREFILL_PIECE) {
+            if gone() {
+                return Ok(None);
             }
+            // always the batched path: split-invariant, so a cached prefix plus this prefill == a fresh prefill
+            let r = e.call("prefill", obj(json!({"ids": piece, "path": "batched"})));
+            self.sync(e);
+            let r = r?;
+            self.live.extend_from_slice(piece);
+            if let Some(nt) = r.get("n_tokens").and_then(|v| v.as_u64()) {
+                if nt as usize != self.live.len() {
+                    return Err(EngineErr::Error(format!("prefill: engine has {nt} tokens, expected {}", self.live.len())));
+                }
+            }
+            prompt_n += r.get("prompt_n").and_then(|v| v.as_i64()).unwrap_or(piece.len() as i64);
+            prompt_ms += num(&r, "prompt_ms").unwrap_or(0.0);
         }
         let (snapshot, snapshot_bytes) = self.snapshot(e, prompt)?;
-        let prompt_n = r.get("prompt_n").and_then(|v| v.as_i64()).unwrap_or((prompt.len() - n) as i64);
         let t = &mut self.totals;
         t.requests += 1;
         t.prompt_tokens += prompt.len() as u64;
@@ -480,15 +494,15 @@ impl PromptCache {
             None => t.misses += 1,
             Some(_) => t.snap_hits += 1,
         }
-        Ok(Load {
+        Ok(Some(Load {
             source: source.unwrap_or_else(|| "none".into()),
             cache_n: n,
             prompt_n,
-            prompt_ms: num(&r, "prompt_ms").unwrap_or(0.0),
+            prompt_ms,
             cache_ms,
             snapshot,
             snapshot_bytes,
-        })
+        }))
     }
 
     fn snapshot(&mut self, e: &mut Engine, prompt: &[u32]) -> Result<(Option<String>, u64), EngineErr> {
