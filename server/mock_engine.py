@@ -14,14 +14,54 @@ Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when gener
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
 eryth, which feeds every generated token); MOCK_LOAD_S=<s> sleeps before the first reply (slow load);
 MOCK_DIE_AFTER=<n> exits after n commands (crash test).
+
+Streaming (generate with "stream": true): one {"event": "token", "ids": [...]} line per chunk, chunk sizes cycling
+through MOCK_STREAM_CHUNKS (default "1"; e.g. "1,3,2" imitates accepted speculative runs), MOCK_TOKEN_S seconds per
+token (real sleeping, default 0), then the usual reply. A line on stdin while streaming cancels, as in eryth: the
+reply comes with finish "length" and the tokens sent so far (all in the live state), then the cancel line itself is
+answered {"ok": true}.
 """
 import argparse
 import json
 import os
+import select
 import sys
 import time
 
 from tokenizers import Tokenizer
+
+
+class Lines:
+    """stdin as lines, plus a non-blocking "is a line waiting?" (sys.stdin's own buffering would hide it)."""
+
+    def __init__(self, fd=0):
+        self.fd, self.buf = fd, b""
+
+    def _fill(self, timeout):
+        if select.select([self.fd], [], [], timeout)[0]:
+            data = os.read(self.fd, 65536)
+            if not data:
+                return False
+            self.buf += data
+        return True
+
+    def pending(self):
+        if b"\n" in self.buf:
+            return True
+        if not self._fill(0):
+            return True       # EOF: the server is gone, stop like eryth (poll reports the hangup)
+        return b"\n" in self.buf
+
+    def __iter__(self):
+        while True:
+            while b"\n" not in self.buf:
+                if not self._fill(None):
+                    if self.buf:
+                        line, self.buf = self.buf, b""
+                        yield line.decode()
+                    return
+            line, self.buf = self.buf.split(b"\n", 1)
+            yield line.decode()
 
 
 def main():
@@ -45,8 +85,11 @@ def main():
     time.sleep(float(os.environ.get("MOCK_LOAD_S", "0")))
     print(f"mock engine: model {a.model}, ctx {a.ctx}", file=sys.stderr, flush=True)
 
+    chunks = [int(x) for x in os.environ.get("MOCK_STREAM_CHUNKS", "1").split(",")]
+    token_s = float(os.environ.get("MOCK_TOKEN_S", "0"))
+    stdin = Lines()
     live, snaps, n_cmds, n_gen = [], {}, 0, 0
-    for line in sys.stdin:
+    for line in stdin:
         if not line.strip():
             continue
         n_cmds += 1
@@ -89,6 +132,18 @@ def main():
                 mx = min(mx, a.ctx - len(live))
                 if len(ids) > mx:
                     ids, finish = ids[:mx], "length"
+                if c.get("stream"):
+                    sent, k = 0, 0
+                    while sent < len(ids):
+                        n = chunks[k % len(chunks)]
+                        k += 1
+                        time.sleep(token_s * n)
+                        sys.stdout.write(json.dumps({"event": "token", "ids": ids[sent:sent + n]}) + "\n")
+                        sys.stdout.flush()
+                        sent += n
+                        if sent < len(ids) and stdin.pending():
+                            ids, finish = ids[:sent], "length"  # as eryth: like reaching max_tokens
+                            break
                 live = live + (ids if stop_in_state or finish != "stop" else ids[:-1])
                 r.update(ids=ids, finish=finish, predicted_n=len(ids), predicted_ms=round(12.6 * len(ids), 3),
                          predicted_tps=79.4, n_tokens=len(live))
@@ -109,6 +164,8 @@ def main():
                     raise ValueError(f"truncate {n}: not a snapshot position")
                 live = live[:n]
                 r["n_tokens"] = n
+            elif cmd == "cancel":
+                pass  # generation already over (or just cancelled): nothing to do
             elif cmd == "drop":
                 snaps.pop(c["name"], None)
             else:
