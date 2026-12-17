@@ -52,17 +52,20 @@ eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server, d
 eryth serve --model <snapshot dir> --ctx auto      # the engine itself, JSON lines, docs/protocol.md
 ```
 
-One `eryth` command: `server` runs the Python server on the bundled engine, anything else goes to the engine binary.
+One native binary, no Python: `eryth server` is the OpenAI-compatible server (Rust, linked into the engine binary),
+which runs `eryth serve` as its engine process.
 
 ## Running it from source
 
-It needs macOS on Apple Silicon and the clang++ from Xcode's Command Line Tools. Python only for the server and the reference tools.
+It needs macOS on Apple Silicon, the clang++ from Xcode's Command Line Tools and Rust's cargo (for the server;
+`ERYTH_NO_SERVER=1 ./build.sh` builds the engine alone). Python only for the tests and the reference tools.
 
 ```
 ./build.sh
 build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128
 build/eryth serve --model <snapshot dir> --ctx auto        # JSON lines on stdin/stdout, docs/protocol.md
-server/setup.sh && server/.venv/bin/python server/server.py --model <snapshot dir> --port 8105
+build/eryth server --model <snapshot dir> --port 8105      # OpenAI-compatible server, docs/server.md
+server/setup.sh                                            # server tests (mock engine, no GPU)
 ```
 
 `--ctx auto` takes the model's native 1M context, capped by the GPU memory left after the weights. macOS lets the

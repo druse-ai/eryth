@@ -1,7 +1,12 @@
 #!/bin/bash
-# Build eryth (Metal engine) with clang++ only; kernels are embedded as source and compiled at startup
-# with per-model/per-machine macros. Output: build/eryth
-# MACOSX_DEPLOYMENT_TARGET: default and minimum 15.0 (the kernels need Metal language 3.2, macOS 15).
+# Build eryth: the Metal engine (clang++; kernels are embedded as source and compiled at startup with
+# per-model/per-machine macros) with the OpenAI-compatible server (server-rs, Rust, cargo) linked into the same
+# binary. Output: build/eryth (`eryth serve` = engine, `eryth server` = HTTP server).
+#   ./build.sh                     # needs cargo (rustup.rs, or brew install rust)
+#   ERYTH_NO_SERVER=1 ./build.sh   # engine only, no cargo needed
+#   ERYTH_STRIP=1 ./build.sh       # strip symbols (release packaging: 4.9 MB instead of 7 MB)
+# MACOSX_DEPLOYMENT_TARGET: default and minimum 15.0 (the kernels need Metal language 3.2, macOS 15); it applies to
+# the Rust part too (cargo and cc read it).
 set -euo pipefail
 cd "$(dirname "$0")"
 MIN=15.0
@@ -13,8 +18,16 @@ if ! awk -v t="$MACOSX_DEPLOYMENT_TARGET" -v m="$MIN" 'BEGIN { split(t, a, ".");
 fi
 mkdir -p build
 xxd -i -n kernels_metal src/kernels.metal > build/kernels_src.h
-clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wno-unused-function -Ibuild src/engine.mm \
-  -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -framework Metal -framework Foundation -o build/eryth
+server=(-DERYTH_NO_SERVER)
+if [ "${ERYTH_NO_SERVER:-0}" != 1 ]; then
+  command -v cargo >/dev/null || { echo "build.sh: cargo not found; install Rust or set ERYTH_NO_SERVER=1" >&2; exit 1; }
+  cargo build --release --locked --manifest-path server-rs/Cargo.toml --lib
+  server=(server-rs/target/release/liberyth_server.a)
+fi
+clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wno-unused-function -Ibuild src/engine.mm "${server[@]}" \
+  -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -framework Metal -framework Foundation -Wl,-dead_strip \
+  -o build/eryth
+if [ "${ERYTH_STRIP:-0}" = 1 ]; then strip build/eryth; fi
 # Offline compile of the kernels for every weight width and KV cache variant the engine selects (MODEL_BITS 4/8;
 # KV8=0, KV8=1 with BK8=1 (the --kv 8 default) and KV8=1 with BK8=0 (QW_BK8=0)), when the Metal toolchain is
 # present. A missing toolchain only skips this (the engine compiles the kernels at startup); a compile error fails.

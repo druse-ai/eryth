@@ -16,7 +16,7 @@ from pathlib import Path
 from util import MODEL_DIR, SERVER, needs_model
 
 from cases import SYSTEM, TOOLS
-from server import HTTPError, Server
+from backend import SERVER_CMD, HTTPError, Server
 
 MOCK = f"{sys.executable} {SERVER / 'mock_engine.py'}"
 CALL_LS = ("Look first.</think><tool_call>\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>\n"
@@ -34,7 +34,7 @@ def make_server(script=(), ctx=32768, snapshots=4, kv=None, **env):
     json.dump(list(script), f)
     f.close()
     os.environ.update({"MOCK_SCRIPT": f.name, "MOCK_DEBUG": "1", "MOCK_STOP_IN_STATE": "1", "MOCK_DIE_AFTER": "0",
-                       **{k: str(v) for k, v in env.items()}})
+                       "MOCK_STREAM_CHUNKS": "1", "MOCK_TOKEN_S": "0", **{k: str(v) for k, v in env.items()}})
     a = argparse.Namespace(model=str(MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
                            model_id="mock", snapshots=snapshots, snapshot_gb=0, spec=0, stats_log=None, kv=kv)
     srv = Server(a)
@@ -211,7 +211,7 @@ class TestHTTP(unittest.TestCase):
         cls.script.close()
         cls.stats = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False).name
         env = {**os.environ, "MOCK_SCRIPT": cls.script.name, "MOCK_LOAD_S": "1.5", "MOCK_DIE_AFTER": "0"}
-        cls.proc = subprocess.Popen([sys.executable, str(SERVER / "server.py"), "--model", str(MODEL_DIR),
+        cls.proc = subprocess.Popen([*SERVER_CMD, "--model", str(MODEL_DIR),
                                      "--engine", MOCK, "--port", str(cls.port), "--ctx", "65536",
                                      "--stats-log", cls.stats], env=env, stderr=subprocess.DEVNULL)
         cls.base = f"http://127.0.0.1:{cls.port}"
@@ -273,14 +273,17 @@ class TestHTTP(unittest.TestCase):
         with self.assertRaises(agent.ContextOverflow):
             agent.chat(self.base, [{"role": "user", "content": "hello " * 70000}], params, tools=TOOLS)
 
-        # stream=true: one SSE delta, then finish + [DONE]
+        # stream=true over the real process (details in test_stream.py): role chunk, deltas, finish, [DONE]
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(
             {"messages": [{"role": "user", "content": "hi"}], "stream": True}).encode(),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             events = [x for x in r.read().decode().split("\n\n") if x]
         self.assertEqual(events[-1], "data: [DONE]")
-        self.assertEqual(len(events), 3)
+        chunks = [json.loads(e[6:]) for e in events[:-1]]
+        self.assertGreater(len(chunks), 4)
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertIn("timings", chunks[-1])
 
 
 if __name__ == "__main__":

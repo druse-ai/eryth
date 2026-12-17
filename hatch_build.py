@@ -1,4 +1,5 @@
-"""Wheel build hook: compile the engine with build.sh and ship it as eryth/bin/eryth in a macOS arm64 wheel."""
+"""Wheel build hook: build.sh compiles the engine and links the Rust server into it (needs clang++ and cargo); the
+binary ships as a wheel script, so pip/uv install it as <env>/bin/eryth with no Python launcher in between."""
 import os
 import platform
 import subprocess
@@ -22,7 +23,8 @@ class CustomBuildHook(BuildHookInterface):
         major, minor = (target.split(".") + ["0"])[:2]
         if (int(major), int(minor)) < tuple(int(x) for x in MACOS_MIN.split(".")):
             raise RuntimeError(f"MACOSX_DEPLOYMENT_TARGET={target} is below {MACOS_MIN}, which eryth needs")
+        env["ERYTH_STRIP"] = "1"
         subprocess.run([str(root / "build.sh")], check=True, env=env)  # build.sh passes it to clang++ and checks it too
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-macosx_{major}_{minor}_arm64"
-        build_data["force_include"][str(root / "build" / "eryth")] = "eryth/bin/eryth"
+        build_data["shared_scripts"][str(root / "build" / "eryth")] = "eryth"

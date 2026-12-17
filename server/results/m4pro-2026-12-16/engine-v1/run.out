@@ -1,0 +1,23 @@
+turn1          finish=tool_calls cache=0(none) prefill=1210 gen=43 render=0.3ms tok=2.9ms wall=11317.0ms
+turn2          finish=stop       cache=1253(live) prefill=22 gen=53 render=1.3ms tok=1.5ms wall=843.6ms
+turn3          finish=stop       cache=1328(live) prefill=22 gen=48 render=0.2ms tok=0.8ms wall=775.9ms
+nothink        finish=stop       cache=0(none) prefill=39 gen=4 render=0.1ms tok=0.1ms wall=253.1ms
+nothink_retry  finish=stop       cache=39(p4) prefill=0 gen=4 render=0.1ms tok=0.0ms wall=50.3ms
+turn1_stream   finish=tool_calls cache=1210(p1) prefill=0 gen=43 render=0.1ms tok=0.8ms wall=542.3ms
+PASS
+run.sh: line 21: 31912 Terminated: 15          "$@" --model "$M" --engine "$E" --ctx auto --port $PORT 2> "$name.log"
+turn1          finish=tool_calls cache=0(none) prefill=1210 gen=43 render=0.6ms tok=1.1ms wall=15126.4ms
+turn2          finish=stop       cache=1253(live) prefill=22 gen=53 render=0.4ms tok=1.2ms wall=842.5ms
+turn3          finish=stop       cache=1328(live) prefill=22 gen=48 render=0.1ms tok=0.7ms wall=776.6ms
+nothink        finish=stop       cache=0(none) prefill=39 gen=4 render=0.0ms tok=0.0ms wall=251.9ms
+nothink_retry  finish=stop       cache=39(p4) prefill=0 gen=4 render=0.0ms tok=0.0ms wall=49.4ms
+turn1_stream   finish=tool_calls cache=1210(p1) prefill=0 gen=43 render=0.1ms tok=0.6ms wall=535.9ms
+request        same           render+tok ms       wall - engine ms
+turn1          True        1.7 vs       3.2        6.3 vs       8.9
+turn2          True        1.6 vs       2.8        3.6 vs       5.2
+turn3          True        0.8 vs       1.0        2.7 vs       3.5
+nothink        True        0.0 vs       0.2        3.3 vs       3.8
+nothink_retry  True        0.0 vs       0.1        0.8 vs       1.1
+turn1_stream   True        0.7 vs       0.9        2.4 vs       3.6
+PASS
+done
