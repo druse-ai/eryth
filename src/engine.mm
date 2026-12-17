@@ -1676,8 +1676,21 @@ static int serve_main(int argc, char** argv) {
   return 0;
 }
 
+#ifndef ERYTH_NO_SERVER
+// server-rs (Rust, linked in by build.sh): `eryth server` (the OpenAI-compatible server, which runs this binary's
+// `serve` as its engine), --version and --help
+extern "C" int eryth_server_main(int argc, char** argv);
+#endif
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "serve") return serve_main(argc, argv);
+#ifndef ERYTH_NO_SERVER
+  {
+    std::string a = argc > 1 ? argv[1] : "help";
+    if (a == "server" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
+      return eryth_server_main(argc, argv);
+  }
+#endif
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;

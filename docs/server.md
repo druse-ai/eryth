@@ -2,21 +2,28 @@
 
 ## Server (OpenAI API)
 
-`server/` is an OpenAI-compatible chat server in front of `eryth serve`. It is Python (stdlib `http.server`,
-`jinja2`, `tokenizers`), and `server/setup.sh` makes its `.venv`.
+`eryth server` is an OpenAI-compatible chat server in front of `eryth serve`. It is written in Rust (`server-rs/`:
+hyper on a single-threaded tokio runtime, minijinja for the chat template, Hugging Face's `tokenizers` crate) and
+`build.sh` links it into the `eryth` binary, so the engine and the server ship as one native file with no Python.
+The server runs the same binary's `serve` as its engine process and speaks [the protocol](protocol.md) to it.
 
 ```
-server/.venv/bin/python server/server.py --model <snapshot dir> [--engine build/eryth] [--ctx auto] [--port 8105]
+eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engine CMD] [--stats-log FILE]
+             [--cache-generated] [--max-queue N]
 ```
+
+It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
+(below) and passing the same tests.
 
 - **Endpoints.**
-  - `POST /v1/chat/completions` is non-streaming. With `stream: true` the finished answer comes back as one SSE chunk.
+  - `POST /v1/chat/completions`, streaming or not.
   - `GET /v1/models`.
   - `GET /health` answers 503 until the engine's first `info` reply, then 200 with the cache totals.
-  - Requests run one at a time, in arrival order.
+  - Requests run one at a time, in arrival order, on one worker thread that owns the engine.
 - **Prompt.** The model's own `chat_template.jinja` is rendered the way transformers' `apply_chat_template` does it:
-  same jinja environment, `tojson`, and `{% generation %}` handling. The prompt is then tokenized with
-  `tokenizer.json`.
+  trim_blocks/lstrip_blocks, `{% generation %}` rendered as its body, transformers' `tojson` (Python's
+  `json.dumps`, byte for byte), Python's `str()` for printed values, `dict.get`, `raise_exception`. The prompt is
+  then tokenized with `tokenizer.json`.
   - `chat_template_kwargs` are passed through: `enable_thinking`, `preserve_thinking` (template default true) and
     `reasoning_effort`. A top-level `reasoning_effort` is accepted too; `medium` maps to `high`.
   - String tool-call arguments are JSON-decoded first, because the template reads them only as dicts.
@@ -26,24 +33,93 @@ server/.venv/bin/python server/server.py --model <snapshot dir> [--engine build/
   - `</think>` splits off `reasoning_content`. A reply with no `</think>` is all reasoning.
   - `<tool_call><function=..><parameter=..>` blocks become OpenAI `tool_calls`. Parameter values stay strings unless
     the tool schema says otherwise, as in llama.cpp's Qwen3-Coder parser.
-  - A tool call that was cut off is left in `content`, not returned as a call.
+  - Only when the request has `tools` and `tool_choice` is not `none` (then the model is not shown the tools
+    either). A call must name a declared tool, be complete (a closed function block holding only closed
+    parameters; only the final `</tool_call>` may be missing, and only when the reply ended on the stop token) and
+    have object arguments. Anything else, a call that was cut off included, stays in `content` as text. Text before,
+    between and after the calls is `content`. Argument values are not checked against the schema.
   - `finish_reason` is `stop`, `length` or `tool_calls`.
+  - `stop` strings cut the text at the match that is completed first (ties: the one that starts first), the same
+    streamed or not: output `abc` with stops `["bc", "abc"]` gives `""`, output `abcd` with `["abcd", "bc"]` gives
+    `a`. The engine is stopped there (with a v1 engine; also for non-streaming requests). `usage.completion_tokens`
+    counts the tokens up to the one that completed the stop string; `timings.predicted_n` counts what the engine
+    computed, and `timings.discarded_n` the difference when there is one.
+- **Requests are checked** before they are queued, with HTTP 400 and a message naming the field: `temperature`
+  (a number >= 0), `top_p` and `min_p` (0 to 1), `top_k` (an integer >= -1; 0 and -1 are off), `seed` (an
+  integer), `max_tokens`/`max_completion_tokens` (an integer >= 1, or -1 for no limit), `stop` (a string or a list
+  of strings), `chat_template_kwargs` (an object). `null` means not set: the model's `generation_config.json`
+  default, or a random seed. Bodies over 64 MB get 413; more than `--max-queue` (64) waiting requests get 503.
+- **Streaming** (`stream: true`). OpenAI's chunk format: a role chunk, `reasoning_content` deltas while the model
+  thinks, `content` deltas, each tool call as one `tool_calls` delta once its `</tool_call>` arrived (markup is never
+  sent as content), a chunk with `finish_reason`, with `stream_options.include_usage` a chunk with `usage`, then
+  `timings` on the last chunk (plus `engine_streamed`, `ttft_ms`, `stream_per_second`, `stream_deltas`,
+  `cancelled`) and `[DONE]`.
+  - **The engine bundled in this branch speaks protocol v0: it does not stream.** With it, `stream: true` still
+    gets a valid event stream, but all deltas arrive together after generation ends; `engine_streamed` is false
+    and `ttft_ms` and `stream_per_second` are null (they would only time the server's own parsing). A stop string
+    or a client disconnect cannot stop a v0 engine early.
+  - Token-by-token streaming needs an engine with protocol v1 (`generate` with `stream` sends each decoded token,
+    plus `cancel`), which is not part of this branch yet. The server reads the engine's `info` (`"stream": true` or
+    `"protocol": 1`) and otherwise finds out from the first streamed reply.
+  - With a v1 engine: text is detokenized incrementally without splitting UTF-8 characters, and held back while it
+    could still become a stop string or a tag. The deltas add up to the non-streaming answer. A stop string stops
+    the engine early, and a client that disconnects (while queued, prefilling or generating) or stops reading stops
+    generation at the next token with the engine's `cancel`.
+  - The 200 and the event-stream headers go out with the first generated token (or with the final reply), so an
+    error before the first token is a plain JSON error with its status; a later one is an `error` event.
+  - One known difference from the non-streaming parse: a malformed tool call after earlier ones were already sent
+    becomes content on its own; the sent calls stay.
 - **Prompt cache.**
   - The server keeps the token ids of the engine's live state and of the newest K snapshots (`--snapshots`,
     default 4).
   - For each request it uses the longest of those that is a prefix of the new prompt, restoring a snapshot if
     that is the one, and prefills only the rest. Then it snapshots the end of the prompt.
-  - Qwen4 writes its replies in the template's own layout, so the next turn's prompt usually extends the live
-    state, generated tokens included. The snapshot is the fallback for when it doesn't, or when the history was
-    edited.
+  - Exact by default: a cached state gives the same logits as a fresh engine prefilling the whole prompt. Every
+    prefill uses the engine's batched path (`"path": "batched"`, which gives the same result however the prompt is
+    split; the short-prompt 8-token path does not), and a state holding generated tokens is never reused, because
+    decoding and prefilling the same tokens use different arithmetic. So the next turn restores the snapshot of the
+    previous prompt and prefills the reply along with the new messages.
+  - `--cache-generated` reuses the live state with the reply's generated tokens when the next prompt extends it
+    (Qwen4 writes its replies in the template's own layout, so it usually does): fewer tokens to prefill per agent
+    turn, but not exact; answers can differ from a fresh engine's.
+  - Snapshot memory: an engine that manages a snapshot budget reports every snapshot's current size
+    (`snapshot_bytes`) in its replies and may evict snapshots; the server follows those sizes (`--snapshot-gb`
+    uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
+    request goes on. The bundled engine does not report sizes; then the size at snapshot time is used.
+- **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
+  were already streamed).
 - **Timings.** Every reply carries llama-server-style `timings`, measured by the engine:
   - `prompt_n` (the tokens actually prefilled), `prompt_ms`, `predicted_n`, `predicted_ms` and `cache_n`;
-  - plus `cache_source`, `render_ms`, `tokenize_ms` and `wall_ms`.
+  - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
-- **Tests.** `server/setup.sh` runs them on any Mac, with no GPU: 24 tests against `mock_engine.py`, a fake
-  engine that speaks PROTOCOL.md. They cover:
-  - template rendering;
-  - tool-call parsing;
-  - cache hits and fallbacks, checked against the engine's actual token state;
-  - context overflow;
-  - engine crash and restart;
+- **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
+  the protocol: 63 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
+  state, context overflow, crash and restart, streaming, disconnects). They drive `build/eryth` as a black box
+  (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
+  `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
+  `tests/ref.json` holds the transformers renderings and token ids the template tests compare against.
+
+### Rust vs the 0.1 Python server on the real engine
+
+On a MacBook Pro M4 Pro (14-core CPU, 20-core GPU, 48 GB), the same engine and weights (4-bit, `--ctx auto` =
+285,696 tokens) behind each server in turn, driven by `server/chat_check.py --stream`: the same greedy answers
+(reasoning, content, tool calls) for all six requests, the same cache hits, and the streamed turn equal to the plain
+one. Server overhead per request, Rust vs Python (ms; rows and machine state in
+`server/results/m4pro-2026-12-16/`). These runs predate exact caching: turns 2 and 3 reused the
+live state with the generated reply, as `--cache-generated` does now. Streaming numbers come from the `engine-v1`
+run, whose v1 engine was built outside this branch.
+
+| request | prompt | cache | render + tokenize | wall minus engine time |
+|---|---|---|---|---|
+| tool-call turn 1 | 1,210 | none | 1.7 vs 3.2 | 6.3 vs 8.9 |
+| turn 2 (tool result) | 1,275 | live, 1,253 | 1.6 vs 2.8 | 3.6 vs 5.2 |
+| turn 3 (user) | 1,350 | live, 1,328 | 0.8 vs 1.0 | 2.7 vs 3.5 |
+| thinking off | 39 | none | 0.0 vs 0.2 | 3.3 vs 3.8 |
+| its retry | 39 | snapshot, 39 | 0.0 vs 0.1 | 0.8 vs 1.1 |
+| turn 1 streamed | 1,210 | snapshot, 1,210 | 0.7 vs 0.9 | 2.4 vs 3.6 |
+
+On long prompts (mock engine, this Mac) render + tokenize of a 139K-token agent history takes 90 ms in Rust and
+161 ms in Python.
+
+The binary: `eryth` with the server is 4.9 MB stripped (the engine alone 0.4 MB); `cargo build` with opt-level "s"
+(3.5 MB standalone server vs 4.1 MB at opt-level 3, ~8% slower render + tokenize). The wheel is 1.9 MB.

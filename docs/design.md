@@ -87,7 +87,7 @@ Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones
 ## 8-bit KV cache (`--kv 8`)
 
 Optional; the default stays bf16 (`--kv 16`), whose numerics are unchanged. `eryth --kv 8`, `eryth serve --kv 8`,
-`server.py --kv 8` (or `KV=8 server/run_host.sh`). `info` reports `kv_bits`, `bk_bits` and `kv_bytes_per_token`; CLI
+`eryth server --kv 8`. `info` reports `kv_bits`, `bk_bits` and `kv_bytes_per_token`; CLI
 rows carry `kv_bits`/`bk_bits`.
 
 - **Format: q8_0, as llama.cpp's `-ctk q8_0 -ctv q8_0`.** Blocks of 32 values, int8 `round(x / d)` with one fp16

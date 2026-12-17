@@ -1,0 +1,36 @@
+[package]
+name = "eryth-server"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+libc = "0.2"
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "preserve_order", "serde", "loop_controls"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
+regex = "1.13.2"
+serde = "1.0.230"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+shlex = "2.0.1"
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "sync", "signal", "time", "macros"] }
+
+[lib]
+name = "eryth_server"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "eryth-server"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"  # measured: 3.5 MB vs 4.1 MB at 3; render+tokenize of a 139K-token prompt 90 vs 83 ms (Python 161)
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

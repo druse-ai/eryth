@@ -1,0 +1,48 @@
+//! eryth's OpenAI-compatible server (a port of server/*.py), linked into the `eryth` binary as a static library:
+//! the engine's main() hands `eryth server ...`, `--version` and `--help` to `eryth_server_main`. The server runs
+//! the engine as a child process (`<this binary> serve ...`) and speaks docs/protocol.md to it.
+
+mod chat;
+mod engine;
+mod harness;
+mod py;
+mod server;
+
+use std::ffi::{c_char, c_int, CStr};
+
+pub use server::main as server_main;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const HELP: &str = "\
+The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
+
+    eryth server --model DIR [--port 8104 ...]   OpenAI-compatible HTTP server (docs/server.md)
+    eryth serve --model DIR [--ctx auto]         engine JSON-lines protocol on stdin/stdout (docs/protocol.md)
+    eryth --model DIR --ids FILE [--gen N]       one-shot generation from token ids
+    eryth --version";
+
+/// Entry point for the commands the engine binary delegates: `server ...`, `--version`/`-V`,
+/// `--help`/`-h`/`help` and no arguments. Returns the exit code.
+pub fn cli(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("server") => server::main(&args[1..], true),
+        Some("-V") | Some("--version") => {
+            println!("eryth {VERSION}");
+            0
+        }
+        _ => {
+            println!("{HELP}");
+            0
+        }
+    }
+}
+
+/// # Safety
+/// argv must hold argc valid C strings (main's arguments).
+#[no_mangle]
+pub unsafe extern "C" fn eryth_server_main(argc: c_int, argv: *const *const c_char) -> c_int {
+    let args: Vec<String> =
+        (1..argc as isize).map(|i| CStr::from_ptr(*argv.offset(i)).to_string_lossy().into_owned()).collect();
+    cli(&args)
+}

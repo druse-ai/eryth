@@ -12,19 +12,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable  # the server (server-rs) is Rust, linked into the eryth binary
+      - name: versions agree
+        run: |
+          py=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          rs=$(sed -n 's/^version = "\(.*\)"/\1/p' server-rs/Cargo.toml)
+          [ "$py" = "$rs" ] || { echo "pyproject.toml $py != server-rs/Cargo.toml $rs"; exit 1; }
       - run: uv build
       - name: smoke test the wheel
         run: |
           uv venv -q .venv-check
           uv pip install -q --python .venv-check/bin/python dist/*.whl
-          .venv-check/bin/eryth --version
-          .venv-check/bin/eryth server --help >/dev/null
-          # the bundled native engine: arm64 only, macOS 15 minimum, and it starts. Without --model it prints its
-          # usage and exits 1 before touching the GPU, so this needs no weights.
-          bin=$(.venv-check/bin/python -c 'import eryth.cli as c; print(c.engine_path())')
+          .venv-check/bin/eryth --version | grep -F "$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
+          .venv-check/bin/eryth server --help | grep -q -- --model
+          .venv-check/bin/python -m eryth --version
+          # the native binary (engine + server): arm64 only, macOS 15 minimum, and the engine starts. Without
+          # --model it prints its usage and exits 1 before touching the GPU, so this needs no weights.
+          bin=.venv-check/bin/eryth
           test "$(lipo -archs "$bin")" = arm64
           otool -l "$bin" | grep -A4 LC_BUILD_VERSION | grep 'minos 15.0'
-          set +e; out=$(.venv-check/bin/eryth --gen 1 2>&1); rc=$?; set -e
+          set +e; out=$("$bin" --gen 1 2>&1); rc=$?; set -e
           echo "$out"
           test "$rc" = 1
           echo "$out" | grep '^usage: eryth --model' >/dev/null
@@ -36,6 +43,11 @@ jobs:
           v=$(.venv-check/bin/eryth --version | awk '{print $2}')
           echo "package $v, tag $TAG"
           test "$TAG" = "v$v" || test "$TAG" = "$v"
+      - name: server tests against the wheel's binary (mock engine, no GPU)
+        run: |
+          server/setup.sh --no-test
+          cd server/tests && ERYTH_BIN="$GITHUB_WORKSPACE/.venv-check/bin/eryth" \
+            ../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream
       - uses: actions/upload-artifact@v4
         with:
           name: dist
