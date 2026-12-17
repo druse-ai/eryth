@@ -17,9 +17,9 @@ Decode tok/s, Qwen4-35B-A3B, greedy, measured 2026-12-16:
 |---|---|---|---|---|
 | MacBook Pro, M4 Pro, 20-core GPU, 48 GB | 4-bit | 79.8 / 77.1 | 57.7 / 30.9 | 43.6 / 38.1 |
 | MacBook Pro, M4 Max, 40-core GPU, 48 GB | 4-bit | 125.8 / 113.6 | 75.6 / 45.4 | 70.1 / 52.3 |
-| Mac Studio, M5 Max, 40-core GPU, 128 GB | 8-bit | 107.9 / 105.8 | running | running |
+| Mac Studio, M5 Max, 40-core GPU, 128 GB | 8-bit | 107.9 / 105.8 | 64.9 / 45.5 | 84.4 / 76.4 |
 
-llama.cpp runs the UD-Q4_K_M GGUF, which keeps the dense layers at 8 bits, so it reads more bytes per token. Full
+llama.cpp runs the UD-Q4_K_M GGUF at 4 bits (dense layers kept at 8 bits, so it reads more bytes per token) and Q8_0 at 8 bits. On the M5 Max, mlx-vlm and llama.cpp prefill faster than eryth because they use the GPU's matrix accelerators; eryth does not yet. Full
 machine specs, prefill, 8-bit KV cache and 1M-token runs are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Install
