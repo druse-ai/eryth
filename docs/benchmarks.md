@@ -51,8 +51,6 @@ Measured on a MacBook Pro (Mac16,6) with an M4 Max (16-core CPU, 40-core GPU, 54
 
 ## M5 Max, 8-bit weights
 
-mlx-vlm and llama.cpp rows for this machine are still running and will be added.
-
 Measured on a Mac Studio (Mac17,14) with an M5 Max (18-core CPU: 6 Super and 12 Performance cores, 40-core GPU,
 614 GB/s rated memory bandwidth), 128 GB, macOS 27.2, GPU wired limit 120 GB, 8-bit mlx-community weights,
 greedy, 128 tokens, 2026-12-16.
@@ -65,6 +63,20 @@ greedy, 128 tokens, 2026-12-16.
 | 262,143 | 96.8 tok/s | 98.0 tok/s | 1,320 tok/s | 1,357 tok/s |
 | 524,286 (64 tokens) | 87.1 tok/s | 89.8 tok/s | 1,164 tok/s | 1,240 tok/s |
 | 1,039,996 | 74.6 tok/s | | 868 tok/s | |
+
+Against mlx-vlm 0.8.5 (8-bit mlx-community weights, same prompt ids) and llama.cpp c4b6890 (Q8_0 GGUF,
+`llama-bench -fa on -ngl 99 -ctk f16 -ctv f16 -r 3`, synthetic tokens), 16-bit KV for all three:
+
+| prompt tokens | decode, eryth | decode, mlx-vlm | decode, llama.cpp | prefill, eryth | prefill, mlx-vlm | prefill, llama.cpp |
+|---|---|---|---|---|---|---|
+| 2K | 107.9 tok/s | 64.9 tok/s | 84.4 tok/s | 1,598 tok/s | 2,497 tok/s | 2,013 tok/s |
+| 16K | 108.4 tok/s | 57.6 tok/s | 82.5 tok/s | 1,482 tok/s | 2,369 tok/s | 2,041 tok/s |
+| 64K | 105.8 tok/s | 45.5 tok/s | 76.4 tok/s | 1,444 tok/s | 2,251 tok/s | 1,927 tok/s |
+| 256K | 96.8 tok/s | 24.3 tok/s | 59.3 tok/s | 1,320 tok/s | 1,572 tok/s | 1,691 tok/s |
+
+mlx-vlm and llama.cpp use the M5 GPU's matrix accelerators (Metal 4 tensor ops) for prefill; eryth's kernels do
+not yet, which is why it prefills slower here and faster on the M4 chips. Some 2K and 256K rows here had Spotlight
+running and are marked contended in `results.jsonl`; they are being rerun.
 
 With 8-bit weights the engine picks the same token as mlx-vlm at 124 of 128 teacher-forced steps at 16K, and every
 disagreement is within 0.375 nats.
