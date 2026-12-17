@@ -1685,6 +1685,22 @@ struct Engine {
     wait_ok(cb, "mtp");
     mtp_pend = 0;
   }
+  // The end of a generate with pend MTP rows waiting (hkeep rows [0, pend), the last of them at position pos_end - 1;
+  // toks[r] follows row r): enter all but the last, which moves to hkeep row 0 and waits for the next token. Between
+  // calls at most one row waits: the callers hold only that row's token (mtp_flush_pending, the generate loops).
+  int mtp_settle(int pend, const std::vector<int>& toks, int pos_end) {
+    if (pend <= 1) return pend;
+    if (pend > NTMAX || (int)toks.size() < pend - 1) die("mtp: %d pending rows, %zu tokens", pend, toks.size());
+    for (int r = 0; r < pend - 1; ++r) ((int*)mtp_tok.contents)[r] = toks[r];
+    id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+    begin(cb);
+    encode_mtp(pend - 1, pos_end - pend, hkeep, 0, mtp_tok, 0);
+    copy_buf(hkeep, (size_t)(pend - 1) * HCD * 2, hkeep, 0, HCD * 2);
+    end();
+    [cb commit];
+    wait_ok(cb, "mtp");
+    return 1;
+  }
 
   // ------------------------------------------------------------ DFlash 2 passes (into the open encoder)
   void df_bytes(const DFP& p, int i) { bytes(&p, sizeof(p), i); }
@@ -2557,7 +2573,7 @@ struct Engine {
       fprintf(stderr, "[eryth] dflash auto: MTP state is stale (an earlier run chose DFlash); DFlash only\n");
       aut = mk = false;
     }
-    int pend = mk ? mtp_pend : 0;
+    int pend = mk ? mtp_pend : 0;  // <= 1 here (mtp_settle)
     std::vector<int> ptok;
     if (pend) ptok = {out[0]};
     int* pt = mk ? (int*)mtp_tok.contents : nullptr;
@@ -2646,7 +2662,7 @@ struct Engine {
           mtp_pend = pend;
           SampleP g;
           std::mt19937_64 rng0(0);
-          spec_loop(out, stop_at, maxn, g, rng0, 1, true, feed_final, is_stop, fed);
+          spec_loop(out, stop_at, maxn, g, rng0, 1, true, feed_final, is_stop, fed, &ptok);
           return;
         }
         mk = false; pend = 0; mtp_pend = 0;  // DFlash: MTP state is now stale
@@ -2827,7 +2843,7 @@ struct Engine {
       if (mk) ptok.push_back(next);
       if (stream_out(out, stop_at)) maxn = (int)out.size();
     }
-    if (mk) mtp_pend = pend;
+    if (mk) mtp_pend = feed_final ? mtp_settle(pend, ptok, pos + fed) : 0;  // not fed to the end: no state to continue
     if (inj_n) {  // keep the drafter's context complete for a later request
       id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
       begin(cb); encode_df_inject(inj_n, inj_pos, dfCapP, 0); end();
@@ -2857,7 +2873,7 @@ struct Engine {
   // Invariant at the top of the loop: every emitted token but the last is fed, none of them is a stop.
   template <typename StopF>
   void spec_loop(std::vector<int>& out, int& stop_at, int maxn, const SampleP& sp_, std::mt19937_64& rng, int K,
-                 bool use_mtp, bool feed_final, StopF is_stop, int fed0 = 0) {
+                 bool use_mtp, bool feed_final, StopF is_stop, int fed0 = 0, const std::vector<int>* ptok0 = nullptr) {
     const bool greedy = sp_.temperature <= 0.f;
     const int pos = n_tokens;  // fed0 > 0: a continued dflash_loop (auto mode) has fed out[0..fed0) already
     K = std::min(K, NSLOT - 2);  // smode 0 writes slot (cur+1+t)%NSLOT: a pass may hold at most NSLOT-1 tokens
@@ -2865,11 +2881,14 @@ struct Engine {
     if (!use_mtp) { h = live_toks; h.insert(h.end(), out.begin(), out.end()); }
     int fed = fed0;
     // pending MTP rows: hkeep rows [0, pend) hold the target states of positions pos+fed-pend.., each followed by
-    // ptok[r]; the last of them is out.back(), the next token to feed
+    // ptok[r]; the last of them is out.back(), the next token to feed. A fresh call has at most one such row; a continued
+    // dflash_loop hands over the tokens of all of its rows (ptok0): up to NTMAX after a round that kept its drafts
     int pend = has_mtp ? mtp_pend : 0;
     if (use_mtp && pend == 0) die("MTP state missing (no pending row)");
     std::vector<int> ptok;
-    if (pend) ptok = {out.back()};
+    if (ptok0) ptok = *ptok0;
+    else if (pend) ptok = {out.back()};
+    if ((int)ptok.size() < pend) die("mtp: %d pending rows, %zu tokens", pend, ptok.size());
     int* ti = (int*)tok_in.contents;
     int* pt = has_mtp ? (int*)mtp_tok.contents : nullptr;
     const size_t SCRATCH = 4 * 504;  // mtp_tok bytes for the argmax of sampled drafts (unused)
@@ -2994,17 +3013,6 @@ struct Engine {
       if (stopped || (int)out.size() >= maxn) {
         if (stopped) stop_at = (int)out.size() - 1;
         nextlog.assign(lg + (size_t)(m - 1) * VOCAB, lg + (size_t)m * VOCAB);
-        if (has_mtp && feed_final && m > 1) {  // enter all but the last fed row, which waits for the next token
-          for (int r = 0; r < m - 1; ++r) pt[r] = ptok[r];
-          id<MTLCommandBuffer> cb2 = [queue commandBufferWithUnretainedReferences];
-          begin(cb2);
-          encode_mtp(m - 1, pos + fed - m, hkeep, 0, mtp_tok, 0);
-          copy_buf(hkeep, (size_t)(m - 1) * HCD * 2, hkeep, 0, HCD * 2);
-          end();
-          [cb2 commit];
-          wait(cb2, "mtp");
-          pend = 1;
-        }
         break;
       }
       out.push_back(next);
@@ -3013,7 +3021,7 @@ struct Engine {
       gs.tok_t.push_back(tnow);
       if (stream_out(out, stop_at)) maxn = (int)out.size();
     }
-    if (has_mtp) mtp_pend = pend;
+    if (has_mtp) mtp_pend = feed_final ? mtp_settle(pend, ptok, pos + fed) : 0;
   }
 
 
