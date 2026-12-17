@@ -205,6 +205,11 @@ read `df_slot_of[-1]`, outside the array, and could overwrite the DFlash drafter
 never affected, because drafts only decide what the verify pass checks. DFlash acceptance with `--mtp-weights` loaded
 was lower than it should have been, at 8 bits on code most of all.
 
+Fixed in 0.2.2: DFlash's adaptive width no longer counts the first drafting round in its cost model. That round
+carries the drafter's first-use cost (up to twice a steady round). As the only sample of the widest width, it could
+make every width look worse than plain decode for the rest of a run. 8-bit DFlash on code then ran at 1.1-2.3 tokens
+per round instead of 2.65, varying from run to run.
+
 Measurement tools:
 - `--tf IDS --tf-out FILE` teacher-forces IDS after the prompt and writes every row's logits (FVK1 format).
   `tools/fvk_kl.py` turns that into full-vocabulary KL and top-1 agreement against a reference.

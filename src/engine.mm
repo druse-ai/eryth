@@ -2778,7 +2778,10 @@ struct Engine {
         ++pld_rounds; pld_drafted += nd; pld_accepted += n;
       } else {
         idle = nd ? 0 : idle + 1;
-        csum[nd] += (now_s() - tr0) * 1e3; ccnt[nd]++;  // wall ms of the round: GPU time plus the CPU sync gap
+        // wall ms of the round: GPU time plus the CPU sync gap. Not the first round (rnd 1 here): it carries the
+        // drafter's first-use cost (up to 2x a steady round on M5 Max), and as the only sample of width K it set dr
+        // and kept 8-bit DFlash on plain decode for most of a run (1.09 vs 2.65 tokens per round, code 2K)
+        if (rnd > 1) { csum[nd] += (now_s() - tr0) * 1e3; ccnt[nd]++; }
         if (probing && rnd > 3) { pd_ms += (now_s() - tr0) * 1e3; pd_tok += 1 + n; }  // not the first rounds
       }
       for (int k = 0; k < 7; ++k) {
