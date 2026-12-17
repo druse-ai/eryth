@@ -81,6 +81,10 @@ sudo sysctl iogpu.wired_limit_mb=40960      # 48 GB Mac
 - One model so far, one request at a time, text only (no vision encoder).
 - The multi-token-prediction head is not used yet.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md).
+
 ## License
 
 MIT. Not affiliated with Qwen or Alibaba.
