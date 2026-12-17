@@ -64,6 +64,8 @@ greedy, 128 tokens, 2026-12-16.
 | 524,286 (64 tokens) | 87.1 tok/s | 89.8 tok/s | 1,164 tok/s | 1,240 tok/s |
 | 1,039,996 | 74.6 tok/s | | 868 tok/s | |
 
+![Decode and prefill tok/s on the M5 Max, 8-bit weights](perf-m5max.svg)
+
 Against mlx-vlm 0.8.5 (8-bit mlx-community weights, same prompt ids) and llama.cpp c4b6890 (Q8_0 GGUF,
 `llama-bench -fa on -ngl 99 -ctk f16 -ctv f16 -r 3`, synthetic tokens), 16-bit KV for all three:
 
