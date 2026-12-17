@@ -69,6 +69,46 @@ Measured on the M4 Pro (M4 Pro, 20 GPU cores, 48 GB, macOS 26.7.3) on 2026-12-16
   80-180 GB/s, and they are what remains.
 - The bandwidth probe (`--bw`) reads 242 GB/s.
 
+## Checks of the 0.2.0 engine (canonical prompt)
+
+Run on 2026-12-17 on the 0.2.0 source, 4-bit mlx-community weights (snapshot 8f55c01), the 2K prompt of the canonical
+set `eryth-prompts-v1` (1,792 tokens, `ids_2048.txt`). M4 Pro: MacBook Pro Mac16,7 (10P + 4E CPU, 20-core GPU),
+48 GB, macOS 26.7.3. M5 Max: Mac Studio Mac17,14 (6 Super + 12 Performance CPU cores, 40-core GPU), 128 GB, macOS
+27.2. These are pass/fail and agreement checks; no speed from these runs is published.
+
+| check | tool | machine | result |
+|---|---|---|---|
+| greedy tokens teacher-forced through mlx-vlm 0.8.5 | `tools/check.sh` | M4 Pro | 123/128 agree, max logprob gap 0.75 (one of the 5 disagreements an exact tie) |
+| MTP drafts K = 1, 2, 3, forced-wrong drafts (every draft, a fixed pattern), head loaded but unused | `tools/mtp_check.sh`, 64 tokens | M4 Pro | all 7 runs: tokens identical to plain greedy |
+| serve mode: restore, split prefill, copy-on-write, seeded sampling, stops, truncate, `spec`, streaming (greedy, `spec`, sampled, stops, cancel), MTP (greedy K = 1-3, after restore and split prefill, stops, seeded sampling, streamed) | `tools/serve_test.py --mtp-weights` | M4 Pro | 35/35 pass; split prefill max \|dlogprob\| 0; MTP sampling TV against the exact distribution 0.013 (plain sampling 0.020) |
+| prompt cache: batched splits 1791+1, 1784+8, 1+1791, 15+1, restore + 8 vs one batched prefill | `tools/cache_exact_test.py` | M4 Pro | next-token logits byte-identical in all 5 |
+| request validation, snapshot budget and eviction | `tools/cache_exact_test.py` | M4 Pro | pass |
+| CLI: `selftest-bk8` (q8_0 block keys, even and odd rows), `selftest-spec`, speculation limits, logit dumps, input and tuning-knob validation | `tools/cli_check.sh` | M4 Pro | 18/18 pass |
+| `eryth server` on the real engine: streamed text, reasoning and tool calls equal the non-streamed ones; a disconnect stops generation | `tools/stream_check.py` | M4 Pro | 6/6 pass (generation stopped 13 tokens after the disconnect) |
+| `eryth server` on the real engine: tool-call round trip and cached follow-up turns; fixed greedy chats, streamed and not | `server/smoke.py`, `server/chat_check.py --stream` | M4 Pro | pass |
+| tensor-op prefill vs simdgroup-matrix prefill (`--no-nax`), each teacher-forced through mlx-vlm, 64 tokens | `tools/ref.py logits` | M5 Max | both 61/64 agree; max logprob gap 0.5 (tensor ops) and 0.375 (`--no-nax`) |
+
+The two M5 Max runs part ways at the 10th generated token: the tensor ops change the matmul summation order, which on
+this model moves the logits by O(1) nats at depth (see "Prefill exactness" below), and mlx-vlm agrees with each of
+them equally often.
+
+## Tensor-op prefill
+
+The tensor-op matmuls (M5 and later, `docs/design.md`) accumulate in fp32 with `relaxed_precision` off, from the
+same half-precision weight and activation tiles as the simdgroup-matrix kernel; only the summation order inside a
+tile differs. So the tensor-op path is exact in the same sense as the batched prefill: chunking does not change its
+result, but it is not bit-identical to the 8-token path or to `--no-nax`. Against mlx-vlm it agrees as often as the
+simdgroup-matrix path does (table above).
+
+## Speculative decoding
+
+A verify pass runs the same per-token arithmetic as a decode pass (`MTLMathModeSafe`, no reassociation, the same
+kernels for every number of tokens per pass), so greedy output with drafts is the plain greedy output bit for bit,
+whatever the drafts are: right, wrong, or from prompt lookup or the MTP head (table above). Sampled MTP uses
+speculative sampling (accept a draft with probability min(1, p/q), otherwise draw from max(0, p - q) renormalized),
+whose output is distributed as the model's own; `eryth selftest-spec` checks that step on synthetic distributions
+and `tools/serve_test.py` on the model.
+
 ## Prefill exactness
 
 The batched path does not reproduce the 8-token path bit for bit, and no faster path can. On this model any change

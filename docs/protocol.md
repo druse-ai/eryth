@@ -1,44 +1,83 @@
-# eryth serve protocol (engine <-> server), v0
+# eryth serve protocol (engine <-> server), v1
 
-`eryth serve --model <dir> [--ctx N]` loads the model once and reads commands from stdin, one JSON object per
-line, answering each with one JSON line on stdout (logs go to stderr). The OpenAI-compatible server
-(`eryth server`, `server-rs/`) owns tokenization, the chat template, tool-call and reasoning parsing and the prompt cache;
-the engine only sees token ids.
+v1 (eryth 0.2.0) adds token streaming: `generate` with `"stream": true`, and the `cancel` command. Without
+`stream` every command behaves and replies as in v0 (eryth 0.1). `info` says `"protocol": 1` and `"stream": true`.
+
+`eryth serve --model <dir> [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE] [--no-nax] [--tune FILE|off]`
+loads the model once and reads commands from stdin, one JSON object per line, answering each with one JSON line on
+stdout (logs go to stderr). The OpenAI-compatible server (`eryth server`, `server-rs/`) owns tokenization, the chat
+template, tool-call and reasoning parsing and the prompt cache; the engine only sees token ids.
 
 All replies carry `"ok": true|false` and, on error, `"error": "<text>"`. Times are milliseconds, measured on the
 engine side around GPU work (command buffer completion), not including the pipe.
 
 | cmd | request fields | reply fields |
 |---|---|---|
-| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names) |
+| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes` |
 | `reset` | | clears the live state (`n_tokens` 0) |
-| `prefill` | `ids` (list of int) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
-| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (draft len) | `ids` (generated, the stop id included if hit), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens` |
-| `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position. Reply: `n_tokens`, `bytes` |
+| `prefill` | `ids` (list of int), optional `path` (`batched` or `chunk8`; default by length: under 16 tokens `chunk8`) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
+| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 1-3; needs `--mtp-weights`), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
+| `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
 | `truncate` | `n` | only if `n` equals the position of a snapshot or `n_tokens`; otherwise `ok: false` (the delta-net state cannot be rewound arbitrarily) |
-| `drop` | `name` | frees a snapshot |
+| `drop` | `name` | frees a snapshot (`ok: false`, "no such snapshot", if there is none) |
+| `cancel` | | `{"ok": true}`; stops a streaming `generate` (see below), otherwise a no-op |
+
+**Snapshot sizes and the memory budget.** The replies of `info`, `reset`, `prefill`, `generate`, `snapshot`,
+`restore`, `truncate` and `drop` carry `snapshot_bytes` (`{"name": bytes, ...}`, every snapshot the engine holds
+after the command, at its current size) and, when the command evicted any, `evicted` (names). A snapshot grows when
+the live state overwrites positions it still shares (copy-on-write). Before allocating such a copy, or a new
+snapshot, the engine checks the device's allocated bytes plus the new allocation against a budget (the GPU working
+set minus a reserve for activations; `QW_SNAP_BUDGET` / `QW_SNAP_HEADROOM` for tests) and evicts the least recently
+used snapshots (created or restored) first; it never allocates past the budget for snapshots. A name missing from
+`snapshot_bytes` is gone.
+
+**Request validation.** A line that is not one JSON object, an `ids` / `stop_ids` that is not a list of integers, an
+id outside the vocabulary, a non-integer or out-of-range `max_tokens`, `seed`, `top_k`, `spec`, `mtp` or `n`, or
+`temperature` < 0, `top_p` outside (0, 1], `min_p` outside [0, 1] give `ok: false` with an error and leave the
+state unchanged. `seed` absent or null: random. A GPU command buffer that fails stops the engine (exit 1) before any
+state is published; the server restarts it.
 
 Generated tokens are part of the live state after `generate` (their KV and recurrent state are in), so a follow-up
 `prefill` continues from them.
 
-Prompt cache (server side): keep the token ids of the live state. For a new request, find the longest common prefix
-with (a) the live state and (b) each snapshot; restore the best one at or below the prefix and prefill the rest.
-Take a snapshot at the end of every request's prompt (before generation) and keep the newest K (memory bound: report
-`bytes`). Attention KV snapshots may share storage with the live KV (copy-on-write by position) so a snapshot of a
-long context is cheap; the recurrent states are small (fixed size per delta layer).
+**Prompt cache (server side).** Keep the token ids of the live state. For a new request, find the longest common
+prefix with (a) the live state and (b) each snapshot; restore the best one at or below the prefix and prefill the
+rest. Exact caching (`eryth server`'s default) sends `"path": "batched"` on every prefill and never reuses a live
+state whose tail was generated: batched prefill is split-invariant, but the 8-token path and decode use different
+arithmetic (`tools/cache_exact_test.py`, [correctness](correctness.md#prompt-caching)). Take a snapshot at the end
+of every request's prompt (before generation) and keep the newest K. Attention KV snapshots share storage with the
+live KV (copy-on-write by position), so a snapshot of a long context is cheap; the recurrent states are small (fixed
+size per delta layer).
 
-Streaming is out of scope for v0. One request at a time (the server queues). `eryth server` already sends
-`generate` with `"stream": true` (one `{"event": "token", "ids": [...]}` line per decoded batch before the reply,
-and a `{"cmd": "cancel"}` line to stop early, answered `{"ok": true}`: protocol v1); an engine that does not stream
-replies once, and the server then sends the whole answer as the stream's deltas when it arrives.
+## Streaming (v1)
+
+`generate` with `"stream": true` writes event lines before its reply: `{"event": "token", "ids": [...]}`, one per
+batch of tokens as they are decoded: one token per decode step (plain greedy or sampled), the accepted run plus the
+model's next token per verify pass with `spec` or `mtp`. The first token (sampled from the prompt's logits) comes
+before any decode pass. Events are written after the pass that produced their tokens has completed (the same wait
+the non-streaming loop does; greedy keeps its second pass in flight meanwhile), so streaming adds no GPU sync. They
+never go past the first stop token (which is included, as in `ids`). Then the usual reply follows; its `ids` equal
+the concatenation of the events' ids. Event lines have no `ok` field; the reply does.
+
+Cancel: a line written to stdin while a streaming `generate` runs (the server sends `{"cmd": "cancel"}`) stops it at
+the next token boundary. The reply then looks as if `max_tokens` had been reached (`finish: "length"`, `ids` = the
+tokens generated so far, all fed: the live state is the prompt plus exactly those ids, `n_tokens` says so). The
+cancel line is then read as an ordinary command and answered `{"ok": true}`, so the client always reads exactly one
+reply per line it wrote, also when the cancel arrives after generation had already ended. The engine checks with a
+non-blocking `poll` on stdin after each event, so a cancel needs streaming on.
+
+A v0 engine (eryth 0.1) ignores `stream` and replies once; `eryth server` then sends the whole answer as the
+stream's deltas when it arrives.
+
+One request at a time (the server queues).
 
 
 ## Serve mode
 
-Works (2026-12-16, the M4 Pro, 4-bit): `build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N]` implements
-PROTOCOL.md v0: `info`, `reset`, `prefill`, `generate`, `snapshot`, `restore`, `truncate`, `drop`, plus a debug
-`logits` command (`k`, optional `dump` path for the raw fp32 next-token row).
+`build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE]` implements the
+protocol above (v1): `info`, `reset`, `prefill`, `generate` (streaming or not), `snapshot`, `restore`, `truncate`,
+`drop`, `cancel`, plus a debug `logits` command (`k`, optional `dump` path for the raw fp32 next-token row).
 
 - **Ready signal.** Loading and paging in the weights takes ~10-20 s; the first reply comes after that. Send
   `info` first and wait for it.
@@ -72,7 +111,11 @@ PROTOCOL.md v0: `info`, `reset`, `prefill`, `generate`, `snapshot`, `restore`, `
   - seeded sampling is reproducible;
   - stop_ids, and continuing after a stop;
   - truncate, and drop;
-  - `generate` with `spec: 3` (prompt lookup) gives the plain greedy tokens, stops, and continues exactly.
+  - `generate` with `spec: 3` (prompt lookup) gives the plain greedy tokens, stops, and continues exactly;
+  - streaming: the events add up to the reply's ids, which equal the non-streamed ones (greedy, `spec`, seeded
+    sampling, `stop_ids`), and a cancel leaves exactly the streamed tokens in the live state;
+  - with `--mtp-weights`: MTP drafts (`mtp` 1-3) give the plain greedy tokens, also after a restore, a split prefill
+    and a stop; seeded MTP sampling is reproducible and follows the model's distribution.
 
   It also reports, without asserting, the batched prefill against the 8-token path (see "Prefill exactness").
 
@@ -88,6 +131,11 @@ PROTOCOL.md v0: `info`, `reset`, `prefill`, `generate`, `snapshot`, `restore`, `
 - **`spec`.** `generate` takes an optional `spec` (0-3, capped at 3 because a verify pass may span at most 4 of
   the 5 delta-state slots). Greedy only; ignored when sampling. Replies add `spec_drafted`, `spec_accepted` and
   `passes`. On thinking-mode text it is about even with plain greedy (which keeps two passes in flight).
+- **`mtp`.** `generate` takes an optional `mtp` (1-3) when the engine was started with `--mtp-weights FILE` (the
+  model's multi-token-prediction head, `tools/mtp_extract.py`). Each pass verifies the next token plus up to `mtp`
+  drafts from the MTP head. Greedy keeps the longest prefix the model agrees with; sampled uses speculative sampling,
+  so the output follows the model's own distribution. Greedy output is the plain greedy output token for token
+  (see [correctness](correctness.md#speculative-decoding)). With both `spec` and `mtp`, `mtp` is used.
 - **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set instead
   (`tools/prompts.py`, `docs/benchmarks.md`).
 
