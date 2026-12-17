@@ -180,6 +180,8 @@ The rows record the hashes in `prompt_sha256` (added after the run).
 
 ### Machine state and contention
 
+See [benchmark-method.md](benchmark-method.md) for the full isolation checklist (GPU locking with `lockf -k`, PID-tree contention, CPU-seconds thresholds, daemon quieting, laptop thermal gating, preflight checks) and the counts of disturbed and redone rows from 2026-12-16 and 2026-12-17.
+
 Every row was run through `tools/bench.sh`, which samples the machine every 5 s with `tools/machine_state.py`
 (load, memory pressure, swap, GPU utilisation, disk MB/s, thermal warnings and the top processes) and merges a
 summary into the row as `machine_state`. A row is marked `"contended": true` when any process other than the
