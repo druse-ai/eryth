@@ -23,14 +23,22 @@
 #   WHAT       which rows ["mlxvlm eryth llamabench llamaids"]
 #   OUT        output directory [.scratch/compare-<date>]; rows go to OUT/results.jsonl, the table to OUT/table.md.
 #              Every row carries prompt_set, prompt_length, prompt_tokens and prompt_sha256 (tools/bench.sh).
-#   LOADMAX [1.5]  TRIES [3]  GATE_MAX [900 s]: before every row, wait (up to GATE_MAX) until the 1-minute load is
-#              below LOADMAX, no macOS media/knowledge analyser runs and no process uses >= 20% CPU; a row that
-#              tools/bench.sh marks contended is run again, up to TRIES times. Contended rows stay in the file.
+#   GPU_LOCK   lock file every row holds while it runs (lockf -k) [~/.cache/gpu.lock]; give every benchmark job on
+#              the machine the same file, so two never overlap. Empty: no lock.
+#   LOADMAX [1.5]  TRIES [3]  GATE_MAX [900 s]: every row is run up to TRIES times until one attempt is clean.
+#              Before each attempt: wait (up to GATE_MAX) until the 1-minute load is below LOADMAX, no macOS media/
+#              knowledge analyser runs, swap is <= SWAP_MAX_MB [2048] and memory pressure is normal (memgate.inc).
+#              Each attempt then runs through tools/rowguard.py inside the lock: it waits for an idle GPU and a
+#              nominal thermal state (refusing the attempt if they don't come), and judges contention by process id
+#              and measured CPU seconds and GPU time of every other process (tools/rowguard.py, tools/rowannotate.py).
+#              A refused or failed pre-check, a refusal by rowguard and a contended row all count as a try and are
+#              retried; contended rows stay in the file, marked. NO_ROWGUARD=1 runs without rowguard (rows then keep
+#              tools/bench.sh's name-based flag only).
 #
-# Exit status: 0 only when every expected row exists, has prefill_tps and decode_tps, and is uncontended. A gate
-# timeout skips that row (it is not run on a busy machine), a failed command or a row without speed counts as missing,
-# and a row still contended after TRIES tries counts as incomplete; each is listed in OUT/failed.txt and at the end,
-# and the script exits 1.
+# Exit status: 0 only when every expected row exists, has prefill_tps and decode_tps, and is uncontended. A row whose
+# pre-checks or rowguard refused it TRIES times is not run (not on a busy machine), a failed command or a row without
+# speed counts as missing, and a row still contended after TRIES tries counts as incomplete; each is listed in
+# OUT/failed.txt and at the end, and the script exits 1.
 set -euo pipefail
 : "${MLX:?set MLX to the MLX snapshot directory}"
 cd "$(dirname "$0")/.."
@@ -44,40 +52,54 @@ mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 export RESULTS=$OUT/results.jsonl
 export IGNORE='llama-bench|llama-server|llama_h2h|bench_compare'
 LOADMAX=${LOADMAX:-1.5}; TRIES=${TRIES:-3}; GATE_MAX=${GATE_MAX:-900}
+GPU_LOCK=${GPU_LOCK-$HOME/.cache/gpu.lock}
+LOCK=(); if [[ -n $GPU_LOCK ]]; then mkdir -p "$(dirname "$GPU_LOCK")"; touch "$GPU_LOCK"; LOCK=(lockf -k "$GPU_LOCK"); fi
 BITS=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]+"/config.json")); q=c.get("quantization") or c.get("text_config",{}).get("quantization") or {}; print(q.get("bits",4))' "$MLX")
 has() { [[ " $WHAT " == *" $1 "* ]]; }
 log() { echo "$(date '+%F %T') $*" | tee -a "$OUT/driver.log"; }
 FAILED=()
 fail() { FAILED+=("$*"); echo "$(date '+%F %T') $*" >> "$OUT/failed.txt"; log "$*"; }
+source tools/memgate.inc  # memgate, vmsnap, vmrow (tools/rowannotate.py)
+RG=tools/rowguard.py
 
 DAEMONS="spotlightknowledged mediaanalysisd photoanalysisd cloudphotod"
 gate() {
-  local t0=$SECONDS l d busy
+  local t0=$SECONDS l d
   while :; do
     l=$(sysctl -n vm.loadavg | awk '{print $2}')
     d=$(pgrep -lx $DAEMONS | tr '\n' ' ' || true)
-    busy=$(ps -Ao pcpu=,comm= | awk '$1 >= 20 {print}' | head -3 | tr '\n' ' ')
-    if awk -v l="$l" -v m="$LOADMAX" 'BEGIN {exit !(l < m)}' && [[ -z $d && -z $busy ]]; then return 0; fi
-    if (( SECONDS - t0 > GATE_MAX )); then log "gate timeout: load1 $l, analysers [$d], busy [$busy]"; return 1; fi
+    if awk -v l="$l" -v m="$LOADMAX" 'BEGIN {exit !(l < m)}' && [[ -z $d ]]; then return 0; fi
+    if (( SECONDS - t0 > GATE_MAX )); then log "gate timeout: load1 $l, analysers [$d]"; return 1; fi
     sleep 10
   done
 }
-row() {  # row LABEL CMD...: wait for an idle machine, run through bench.sh, redo while contended
-  local label=$1 try out; shift
+row() {  # row LABEL CMD...: pre-checks, then bench.sh under the lock and rowguard; redo while refused or contended
+  local label=$1 try out v0 gi rc ran=0; shift
+  mkdir -p "$OUT/rowguard"
   for (( try = 1; try <= TRIES; try++ )); do
-    gate || { fail "$label: not run, machine not idle within GATE_MAX ${GATE_MAX}s"; return 0; }
+    gate || { log "$label (try $try): not run, machine not idle within GATE_MAX ${GATE_MAX}s"; continue; }
+    memgate || { log "$label (try $try): not run, swap or memory pressure (memory gate)"; continue; }
     log "$label (try $try)"
-    out=$(tools/bench.sh "$label" "$@" | tail -1) || { fail "$label: command failed (see .scratch/state)"; return 0; }
+    v0=$(vmsnap); gi=$OUT/rowguard/$label.t$try.json; rc=0
+    if [[ ${NO_ROWGUARD:-0} == 1 ]]; then out=$(${LOCK[@]+"${LOCK[@]}"} tools/bench.sh "$label" "$@" | tail -1) || rc=$?; gi=
+    else out=$(${LOCK[@]+"${LOCK[@]}"} python3 "$RG" "$gi" tools/bench.sh "$label" "$@" | tail -1) || rc=$?; fi
+    if [[ $rc == 75 ]]; then log "$label (try $try): not run, rowguard refused it ($gi)"; continue; fi
+    [[ $rc == 0 && $out == "{"* ]] || { fail "$label: command failed rc $rc (see .scratch/state)"; return 0; }
+    ran=1
+    out=$(vmrow "$v0" "$(vmsnap)" "$gi") || { fail "$label: row annotation failed"; return 0; }
     if ! python3 -c 'import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r.get("prefill_tps") is not None and r.get("decode_tps") is not None else 1)' "$out" 2>/dev/null; then
       fail "$label: no row with prefill_tps and decode_tps"; return 0
     fi
     if python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("contended") else 1)' "$out"; then
-      log "$label contended: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(r["machine_state"].get("foreign_procs_cpu_ge20"), r.get("foreign_at_start"))' "$out")"
+      log "$label contended: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); g=r.get("rowguard") or {}
+print({k: g.get(k) for k in ("foreign_cpu", "foreign_gpu_ms", "foreign_gpu_clients_new_flagged", "thermal_start") if g.get(k)}
+      or [r["machine_state"].get("foreign_procs_cpu_ge20"), r.get("foreign_at_start")])' "$out")"
       continue
     fi
     return 0
   done
-  fail "$label: still contended after $TRIES tries (rows kept, marked contended)"
+  if (( ran )); then fail "$label: still contended after $TRIES tries (rows kept, marked contended)"
+  else fail "$label: not run, refused by the pre-checks or rowguard in all $TRIES tries"; fi
 }
 
 PROMPTS=${PROMPTS:-.scratch/prompts/eryth-prompts-v1}
