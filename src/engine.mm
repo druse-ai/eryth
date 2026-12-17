@@ -3891,8 +3891,12 @@ static int selftest_nan(const char* file) {
       id<MTLBuffer> re = buf(R * TOPK * 4), rsc = buf(R * TOPK * 4), rsh = buf(R * 4);
       run("route_p", {lg8, re, rsc, rsh}, {(uint32_t)R}, 1, 256);
       bool same = true;
-      for (int t = 0; t < R; ++t) for (int j = 0; j < TOPK; ++j) same &= ((int*)re.contents)[t * TOPK + j] == ids[t][j];
-      report(same, "route_p (prefill): the same ids" + tag);
+      for (int t = 0; t < R; ++t)
+        for (int j = 0; j < TOPK; ++j) {
+          const int i = ((int*)re.contents)[t * TOPK + j];
+          same &= i >= 0 && i < NE && i == ids[t][j];
+        }
+      report(same, "route_p (prefill): the same ids, in range" + tag);
       // token selection over a vocabulary of 70000: the argmax kernels and the drafter's top 16
       const int V = 70000;
       id<MTLBuffer> lv = buf((size_t)2 * V * 4), part = buf((size_t)2 * V * 8), o1 = buf(16), o2 = buf(16), cand = buf(2 * 16 * 4), un = buf(2 * 16 * 4);
