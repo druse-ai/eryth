@@ -195,7 +195,7 @@ def main():
     k = int(len(ids) * a.split)
     A, B = ids[:k], ids[k:]
     G = a.gen
-    tmp = tempfile.mkdtemp(prefix="serve_test_", dir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".scratch"))
+    tmp = tempfile.mkdtemp(prefix="serve_test_")
     e = Engine(a.exe, a.model, a.ctx, ["--dump-dir", tmp] + (["--mtp-weights", a.mtp_weights] if a.mtp_weights else []))
     info = e(cmd="info")
     print("info", info, file=sys.stderr)
@@ -257,13 +257,13 @@ def main():
     r1 = e(cmd="prefill", ids=A + B)
     res["prefill_AB"] = {"n": r1["prompt_n"], "ms": r1["prompt_ms"], "tps": r1["prompt_tps"]}
     f1 = os.path.join(tmp, "l1.bin")
-    e(cmd="logits", k=5, dump=f1)
+    e(cmd="logits", k=5, dump=os.path.basename(f1))
     e(cmd="snapshot", name="AB")
     h1 = e(cmd="generate", max_tokens=G, temperature=0)
     e(cmd="restore", name="A")
     e(cmd="prefill", ids=B)
     f2 = os.path.join(tmp, "l2.bin")
-    e(cmd="logits", k=5, dump=f2)
+    e(cmd="logits", k=5, dump=os.path.basename(f2))
     h2 = e(cmd="generate", max_tokens=G, temperature=0)
     l1, l2 = logsoftmax_file(f1), logsoftmax_file(f2)
     top = max(range(len(l1)), key=lambda i: l1[i])
