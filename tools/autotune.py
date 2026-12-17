@@ -119,6 +119,7 @@ class Runner:
     def __init__(self, a):
         self.a = a
         self.base_env = {k: v for k, v in os.environ.items() if not k.startswith("QW_")}
+        self.base_env["QW_PRESET"] = "none"  # the sweep times the plain decode kernels
         leaked = [k for k in os.environ if k.startswith("QW_")]
         if leaked:
             log(f"ignoring QW_* variables from the environment for the tune: {', '.join(leaked)}")

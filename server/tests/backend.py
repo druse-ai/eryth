@@ -184,13 +184,15 @@ class Server:
     def start_engine(self):
         a = self.a
         cmd = [*SERVER_CMD, "--model", a.model, "--engine", a.engine, "--ctx", str(a.ctx), "--port", str(self.port),
-               "--snapshots", str(a.snapshots), "--snapshot-gb", str(a.snapshot_gb), "--spec", str(a.spec),
+               "--snapshots", str(a.snapshots), "--snapshot-gb", str(a.snapshot_gb),
                "--max-queue", str(getattr(a, "max_queue", 64)), "--test-hooks", *getattr(a, "server_args", ())]
         if getattr(a, "cache_generated", False):
             cmd.append("--cache-generated")
         for flag, v in (("--model-id", a.model_id), ("--kv", a.kv), ("--engine-args", a.engine_args or None),
                         ("--engine-log", a.engine_log), ("--stats-log", a.stats_log),
-                        ("--mtp", getattr(a, "mtp", None)), ("--mtp-weights", getattr(a, "mtp_weights", None))):
+                        ("--spec", a.spec), ("--preset", getattr(a, "preset", None)),
+                        ("--dflash", getattr(a, "dflash", None)), ("--mtp", getattr(a, "mtp", None)),
+                        ("--mtp-weights", getattr(a, "mtp_weights", None))):
             if v is not None:
                 cmd += [flag, str(v)]
         self.proc = subprocess.Popen(cmd, env=dict(os.environ), stderr=getattr(a, "stderr", None) or (

@@ -20,8 +20,10 @@ The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
     eryth server --model DIR [--port 8104 ...]   OpenAI-compatible HTTP server (docs/server.md)
     eryth serve --model DIR [--ctx auto]         engine JSON-lines protocol on stdin/stdout (docs/protocol.md)
     eryth --model DIR --ids FILE [--gen N]       one-shot generation from token ids
+        [--preset balanced]                      or fastest, max-context, exact; each sets context, KV cache, drafts
         [--exact-plain]                          no drafting (default: fast exact decoding with the drafter
                                                  weights found, same tokens as plain greedy decoding)
+    eryth presets [--model DIR]                  what each preset means on this Mac, and why
     eryth drafters --model DIR [--with-dflash]   build the drafter weights from the upstream repos (~20% faster
                                                  decoding, identical output); eryth then finds them by itself
     eryth chip                                   this GPU's key for tune profiles

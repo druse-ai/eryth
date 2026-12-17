@@ -12,7 +12,8 @@ decode 12.6 ms/token, about the M4 Pro's measured speeds.
 
 Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when generation started) to generate replies;
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
-eryth, which feeds every generated token); MOCK_LOAD_S=<s> sleeps before the first reply (slow load);
+eryth, which feeds every generated token); MOCK_PRESETS=1 reports a preset, its settings and
+an MTP head in info (MOCK_PRESETS=nohead: no head); MOCK_LOAD_S=<s> sleeps before the first reply (slow load);
 MOCK_DIE_AFTER=<n> exits after n commands (crash test); MOCK_NO_STREAM=1 imitates a protocol v0 engine (no
 "protocol"/"stream" in info, generate never sends token events); MOCK_PREFILL_S=<s> sleeps per prefilled token;
 MOCK_NO_START=<path>: exits at once while that file exists (an engine that cannot come back);
@@ -84,6 +85,7 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--ctx", default="auto")
     ap.add_argument("--kv", type=int, default=16)
+    ap.add_argument("--preset", default="balanced")
     a, _ = ap.parse_known_args()
     a.ctx = 1048576 if a.ctx == "auto" else int(a.ctx)
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
@@ -153,6 +155,9 @@ def main():
                          snapshots=sorted(snaps))
                 if not no_stream:
                     r.update(protocol=1, stream=True)
+                if os.environ.get("MOCK_PRESETS", "0") != "0":
+                    r.update(preset=a.preset, mtp=os.environ["MOCK_PRESETS"] == "1", dflash=False,
+                             settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1, "exact": a.kv == 16})
                 if debug:
                     r["prefill_paths"] = paths
             elif cmd == "reset":
@@ -207,12 +212,16 @@ def main():
                 live = live + (ids if stop_in_state or finish != "stop" else ids[:-1])
                 r.update(ids=ids, finish=finish, predicted_n=len(ids), predicted_ms=round(12.6 * len(ids), 3),
                          predicted_tps=79.4, n_tokens=len(live))
-                if c.get("mtp") or c.get("spec"):  # as eryth: drafted and kept draft tokens
+                if "draft" in c:  # as eryth: what drafted this reply
+                    r["draft"] = "mtp" if c["draft"] == "preset" else "none"
+                if c.get("mtp") or c.get("spec") or r.get("draft") == "mtp":  # as eryth: drafted and kept draft tokens
                     r.update(spec_drafted=2 * len(ids), spec_accepted=len(ids) // 2)
                 if debug:
                     r["state"] = state
                     r["sampling"] = {k: c.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "seed")}
                     r["drafts"] = {k: c.get(k) for k in ("spec", "mtp")}
+                    if "draft" in c:
+                        r["drafts"]["draft"] = c["draft"]
             elif cmd == "snapshot":
                 snaps.pop(c["name"], None)
                 snaps[c["name"]] = list(live)

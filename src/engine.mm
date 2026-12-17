@@ -2831,6 +2831,7 @@ struct Engine {
         if (mk) { pend = 1; ptok = {out.back()}; }
         gs.passes += issued; gs.gpu_verify_s += gsum; gs.gpu_verify_at[1] += gsum; gs.verify_n[1] += issued;
         csum[0] += (now_s() - tr0) * 1e3; ccnt[0] += issued;  // wall ms per step
+        if (df_trace) fprintf(stderr, "[eryth] df round %d: %d plain steps, %.2f ms each\n", rnd, issued, (now_s() - tr0) * 1e3 / issued);
         rnd += issued;
         if (!forced) {  // a guard step is not a stretch without drafts: the width estimates stay as they are
           idle += issued;
@@ -2902,6 +2903,7 @@ struct Engine {
         // drafter's first-use cost (up to 2x a steady round on M5 Max), and as the only sample of width K it set dr
         // and kept 8-bit DFlash on plain decode for most of a run (1.09 vs 2.65 tokens per round, code 2K)
         if (rnd > 1) { csum[nd] += (now_s() - tr0) * 1e3; ccnt[nd]++; }
+        if (df_trace) fprintf(stderr, "[eryth] df round %d: %d drafts, %d kept, wall %.2f ms, gpu %.2f ms\n", rnd - 1, nd, n, (now_s() - tr0) * 1e3, (gv + gd) * 1e3);
         if (probing && rnd > 3) { pd_ms += (now_s() - tr0) * 1e3; pd_tok += 1 + n; }  // not the first rounds
       }
       for (int k = 0; k < 7; ++k) {
@@ -2956,6 +2958,7 @@ struct Engine {
     }
   }
   int df_wrong = getenv("QW_DF_WRONG") ? atoi(getenv("QW_DF_WRONG")) : 0;  // test: 1 every draft wrong, 2 some
+  const bool df_trace = getenv("QW_DFTRACE") != nullptr;  // print every DFlash round's width and time
   int df_adapt = getenv("QW_DFADAPT") ? atoi(getenv("QW_DFADAPT")) : 1;  // 0: always draft df_k
   int df_vocab = getenv("QW_DFVOCAB") ? atoi(getenv("QW_DFVOCAB")) : 65536;  // token ids the drafter scores
   double df_alpha = getenv("QW_DFALPHA") ? atof(getenv("QW_DFALPHA")) : 0.03;  // acceptance-rate EMA weight
@@ -3414,7 +3417,6 @@ static int tune_main(int argc, char** argv) {
   die("tune: cannot run python3: %s", strerror(errno));
   return 1;
 }
-
 #include "drafters.inc"
 
 // serve's `logits` command writes its raw row only into the directory given with --dump-dir, under a plain file name:
@@ -3447,20 +3449,26 @@ static int open_dump_dir(const std::string& dir) {
   return fd;
 }
 
+#include "presets.h"  // --preset, `presets` (after drafters.inc: drafter_cache())
+
 static int serve_main(int argc, char** argv) {
-  std::string model, mtpw, tune;
+  std::string model, tune;
+  PresetReq rq;  // --preset and the flags that override it (presets.h)
+  rq.serve = true;
   int dump_dir = -1;
-  int nsg = 0, ctx = 0, kv = 16, logreq = -1;
+  int nsg = 0, logreq = -1;
   bool nonax = false, plain = false, quiet = false;
   const double t_load = now_s();
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     auto nx = [&]() { if (i + 1 >= argc) die("missing value for %s", a.c_str()); return std::string(argv[++i]); };
     if (a == "--model") model = nx();
-    else if (a == "--ctx") { std::string v = nx(); ctx = v == "auto" ? 0 : atoi(v.c_str()); }
+    else if (a == "--preset") rq.preset = nx();
+    else if (a == "--ctx") { std::string v = nx(); rq.ctx = v == "auto" ? 0 : atoi(v.c_str()); }
     else if (a == "--nsg") nsg = atoi(nx().c_str());
-    else if (a == "--kv") kv = atoi(nx().c_str());
-    else if (a == "--mtp-weights") mtpw = nx();
+    else if (a == "--kv") rq.kv = atoi(nx().c_str());
+    else if (a == "--mtp-weights") rq.mtpw = nx();
+    else if (a == "--dflash") rq.dfdir = nx();
     else if (a == "--no-nax") nonax = true;
     else if (a == "--tune") tune = nx();
     else if (a == "--exact-plain" || a == "--no-fast-exact") plain = true;
@@ -3471,27 +3479,49 @@ static int serve_main(int argc, char** argv) {
     else if (a == "--dump-dir") dump_dir = open_dump_dir(nx());
     else die("unknown arg %s", a.c_str());
   }
-  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
+  if (model.empty()) die("usage: eryth serve --model DIR [--preset fastest|balanced|max-context|exact|none] [--ctx N|auto] [--nsg N] [--kv 8|16]\n"
+                           "  [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests]\n"
+                           "  [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
   g_status = status_wanted(logreq >= 0 ? logreq : quiet ? 0 : -1, getenv("ERYTH_LOG"), isatty(2));
-  status("loading %s (ctx %s, kv %d)", model.c_str(), ctx ? std::to_string(ctx).c_str() : "auto", kv);
-  // fast exact decoding (default): the MTP head found by find_drafters (src/drafters.inc) unless given, and MTP drafts
-  // for every generate that asks for neither `mtp` nor `spec`; --exact-plain: plain decoding unless asked
-  if (mtpw.empty() && !plain) mtpw = find_drafters(model).mtp;
+  rq.nonax = nonax; rq.plain = plain;
+  preset_env(rq);
+  const Preset ps = preset_for(model, rq);
+  if (ps.on()) status("loading %s (preset %s, ctx %s, kv %d)", model.c_str(), ps.name.c_str(), ps.ctx ? std::to_string(ps.ctx).c_str() : "auto", ps.kv);
+  else status("loading %s (ctx %s, kv %d)", model.c_str(), ps.ctx ? std::to_string(ps.ctx).c_str() : "auto", ps.kv);
+  // without presets (--preset none), fast exact decoding as the engine does it: the MTP head find_drafters
+  // (src/drafters.inc) finds, unless given, off or --exact-plain
+  std::string mtpw = ps.mtpw;
+  if (!ps.on() && mtpw.empty() && !plain && rq.mtpw != "off") mtpw = find_drafters(model).mtp;
   apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
   Engine e;
-  e.kvbits = kv;
+  e.kvbits = ps.kv;
   e.mtp_path = mtpw;
+  e.df_path = ps.dfdir;
+  e.rsplit = ps.rsplit; e.puniq = ps.puniq;
   if (nonax) e.nax_req = 0;
-  e.init(model, nsg, ctx);
-  // MTP drafts per pass by default: 2 at 4 bits on M5 (tensor ops), else 1 (docs/design.md, fast exact mode)
-  const int mtp_dflt = plain || !e.has_mtp ? 0 : e.bits < 8 && e.nax ? 2 : 1;
-  if (!plain && !e.has_mtp && !quiet) drafter_hint();
-  if (e.has_mtp && !quiet) fprintf(stderr, "[eryth] MTP head %s; default drafts per pass %d\n", mtpw.c_str(), mtp_dflt);
+  e.init(model, nsg, ps.ctx);
+  // the drafts of a generate that names no drafter (no spec > 0, mtp or dflash): the preset's (greedy: its drafter;
+  // sampled: MTP); without presets, MTP for both, 2 per pass at 4 bits on M5, else 1 (docs/design.md, fast exact)
+  int mtp_g = 0, df_g = 0, mtp_s = 0;
+  if (ps.on()) { mtp_g = ps.draft == "mtp" ? ps.k : 0; df_g = ps.draft == "dflash" ? ps.k : 0; mtp_s = ps.mtp_sampled; }
+  else mtp_g = mtp_s = plain ? 0 : e.bits < 8 && e.nax ? 2 : 1;
+  if (!e.has_mtp) mtp_g = mtp_s = 0;
+  if (!e.has_df) df_g = 0;
+  preset_log(ps, e.maxctx);
+  if (!quiet && !e.has_mtp && !e.has_df && (ps.on() ? ps.name != "exact" && !ps.found && !plain : !plain)) drafter_hint();
+  if (e.has_mtp && !quiet) fprintf(stderr, "[eryth] MTP head %s; default drafts per pass %d (sampled %d)\n", mtpw.empty() ? "in the model" : mtpw.c_str(), mtp_g, mtp_s);
   double tw = now_s();
   page_in(e);
   fprintf(stderr, "[eryth] weights paged in %.2fs; serving (ctx %d)\n", now_s() - tw, e.maxctx);
-  if (mtp_dflt) status("ready in %.1f s: %d-bit · ctx %d · kv %d · mtp%d", now_s() - t_load, e.bits, e.maxctx, e.kvbits, mtp_dflt);
-  else status("ready in %.1f s: %d-bit · ctx %d · kv %d · no drafter", now_s() - t_load, e.bits, e.maxctx, e.kvbits);
+  {
+    // the drafter a greedy generate that names none gets: the preset's, or (--preset none) the MTP default
+    char dr[32];
+    if (df_g) snprintf(dr, sizeof dr, "dflash%d", df_g);
+    else if (mtp_g) snprintf(dr, sizeof dr, "mtp%d", mtp_g);
+    else snprintf(dr, sizeof dr, "no drafter");
+    status("ready in %.1f s: %s%s%d-bit · ctx %d · kv %d · %s", now_s() - t_load, ps.on() ? ps.name.c_str() : "",
+           ps.on() ? " · " : "", e.bits, e.maxctx, e.kvbits, dr);
+  }
   std::string mname = model;
   while (!mname.empty() && mname.back() == '/') mname.pop_back();
   {
@@ -3557,8 +3587,10 @@ static int serve_main(int argc, char** argv) {
                  "\"kv_bits\": %d, \"bk_bits\": %d, \"kv_bytes_per_token\": %zu, \"nax\": %s, \"mtp\": %s, \"mtp_default\": %d, "
                  "\"protocol\": 1, \"stream\": true, \"gpu_alloc_bytes\": %zu, \"snapshot_budget_bytes\": %zu, \"snapshots\": ",
                  jstr(mname).c_str(), e.bits, VOCAB, e.maxctx, e.n_tokens, e.kvbits, e.bk8 ? 8 : 16, e.kv_bytes_per_token(),
-                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", mtp_dflt, (size_t)e.dev.currentAllocatedSize, e.snap_budget());
-        reply = buf + sn + "}";
+                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", mtp_g, (size_t)e.dev.currentAllocatedSize, e.snap_budget());
+        reply = buf + sn + ", \"dflash\": " + (e.has_df ? "true" : "false") + ", \"dflash_default\": " + std::to_string(df_g) +
+                ", \"mtp_default_sampled\": " + std::to_string(mtp_s) + ", \"preset\": " + jstr(ps.name) +
+                ", \"settings\": " + preset_json(ps, e.maxctx) + "}";
       } else if (cmd == "reset") {
         e.flush_commit();
         e.reset();
@@ -3610,8 +3642,17 @@ static int serve_main(int argc, char** argv) {
           p.seed = sd >= 0 ? (uint64_t)sd : (uint64_t)std::random_device{}();
           int maxn = (int)inum("max_tokens", 256, 0, INT32_MAX);
           bool hit = false;
-          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", -1, 0, 3);
-          if (mtp < 0) mtp = spec > 0 ? 0 : mtp_dflt;  // not asked: the default (fast exact) unless prompt lookup is
+          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", -1, 0, 3), df = (int)inum("dflash", -1, 0, NTMAX - 1);
+          // a request that names no drafter (spec > 0, mtp or dflash) gets the default drafts above; "draft": "none"
+          // decodes plainly, "draft": "preset" is the default
+          const std::string draft = str("draft");
+          if (!draft.empty() && draft != "preset" && draft != "none" && bad.empty()) bad = "draft must be \"preset\" or \"none\"";
+          if (!(spec > 0 || mtp >= 0 || df >= 0) && draft != "none") {
+            if (p.temperature > 0.f) mtp = mtp_s;
+            else { mtp = mtp_g; df = df_g; }
+          }
+          mtp = std::max(mtp, 0); df = std::max(df, 0);
+          e.df_k = e.has_df ? std::min(df, e.df_B - 1) : 0;
           p.top_k = (int)inum("top_k", 0, 0, INT32_MAX);
           std::vector<int> stop_ids = ints("stop_ids");
           if (!(p.temperature >= 0.f && p.temperature <= FLT_MAX) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p >= 0.f && p.min_p <= 1.f)) {
@@ -3622,6 +3663,8 @@ static int serve_main(int argc, char** argv) {
             reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
           } else if (mtp > 0 && !e.has_mtp) {
             reply = "{\"ok\": false, \"error\": \"mtp needs an MTP head: start the engine with --mtp-weights FILE\"}";
+          } else if (df > 0 && !e.has_df) {
+            reply = "{\"ok\": false, \"error\": \"dflash needs the DFlash drafter: start the engine with --dflash DIR\"}";
           } else {
             const int n0 = e.n_tokens;
             std::vector<int> out = e.live_generate(maxn, p, stop_ids, hit, spec, mtp);
@@ -3642,7 +3685,8 @@ static int serve_main(int argc, char** argv) {
                      e.n_tokens, g.drafted, g.accepted, g.passes, g.gpu_draft_s * 1e3, g.gpu_verify_s * 1e3);
             std::vector<int> dat(g.drafted_at, g.drafted_at + 3), aat(g.accepted_at, g.accepted_at + 3);
             reply = "{\"ok\": true, \"ids\": " + jints(out) + buf + ", \"drafted_at\": " + jints(dat) +
-                    ", \"accepted_at\": " + jints(aat) + "}";
+                    ", \"accepted_at\": " + jints(aat) +
+                    ", \"draft\": \"" + (mtp > 0 ? "mtp" : df > 0 && p.temperature <= 0.f ? "dflash" : spec > 0 ? "lookup" : "none") + "\"}";
           }
         }
       } else if (cmd == "snapshot") {
@@ -4084,6 +4128,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "tune") return tune_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "drafters") return drafters_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-drafters") return selftest_drafters(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "presets") return presets_main(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "selftest-presets") return selftest_presets();
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;
@@ -4091,8 +4137,9 @@ int main(int argc, char** argv) {
     std::string mtpw, tune, dfdir;
     int dfk = -1, dfauto = 0;
     int fast = 0, fastx = 1, fastvp = -1, tfw = 8, fastecap = -1, fastrs = -1, fastpu = -1, fasthead = -1, fastmvh = -1, fastpld = -1; double fastacc = -1, fastguard = -1;
+    PresetReq rq;  // --preset and the flags that override it (presets.h)
     std::string tf_path, tf_out;  // --tf: teacher-force these ids after the prompt, logits of every row to --tf-out
-    int gen = 128, spec = 0, nsg = 0, ctx = 32768, warmup = 1024, kv = 16, mtpk = 0, vbench = 0;
+    int gen = 128, spec = 0, nsg = 0, warmup = 1024, mtpk = 0, vbench = 0;
     bool bw = false, quiet = false, prof = false, nonax = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -4100,8 +4147,9 @@ int main(int argc, char** argv) {
       if (a == "--model") model = nx();
       else if (a == "--ids") ids_path = nx();
       else if (a == "--gen") gen = atoi(nx().c_str());
-      else if (a == "--spec") spec = atoi(nx().c_str());
-      else if (a == "--mtp") mtpk = atoi(nx().c_str());
+      else if (a == "--preset") rq.preset = nx();
+      else if (a == "--spec") { rq.spec = atoi(nx().c_str()); if (rq.spec < 0) die("--spec and --mtp must be >= 0"); }
+      else if (a == "--mtp") { rq.mtp = atoi(nx().c_str()); if (rq.mtp < 0) die("--spec and --mtp must be >= 0"); }
       else if (a == "--mtp-weights") mtpw = nx();
       else if (a == "--dflash") dfdir = nx();
       else if (a == "--df") {
@@ -4131,8 +4179,8 @@ int main(int argc, char** argv) {
       else if (a == "--results") results_path = nx();
       else if (a == "--tag") tag = nx();
       else if (a == "--nsg") nsg = atoi(nx().c_str());
-      else if (a == "--ctx") { std::string v = nx(); ctx = v == "auto" ? 0 : atoi(v.c_str()); if (ctx < 0 || (ctx == 0 && v != "auto")) die("--ctx must be a positive integer or auto"); }
-      else if (a == "--kv") kv = atoi(nx().c_str());
+      else if (a == "--ctx") { std::string v = nx(); rq.ctx = v == "auto" ? 0 : atoi(v.c_str()); if (rq.ctx < 0 || (rq.ctx == 0 && v != "auto")) die("--ctx must be a positive integer or auto"); }
+      else if (a == "--kv") rq.kv = atoi(nx().c_str());
       else if (a == "--out") out_path = nx();
       else if (a == "--dump-logits") dump_logits = nx();
       else if (a == "--dump-layers") dump_layers = nx();
@@ -4146,11 +4194,26 @@ int main(int argc, char** argv) {
       else if (a == "--tune") tune = nx();
       else die("unknown arg %s", a.c_str());
     }
-    if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--ctx N] [--spec K] [--mtp K --mtp-weights FILE]\n"
-                           "  [--dflash DIR [--df K] [--draft auto]] [--nsg N] [--kv 8|16] [--out FILE] [--dump-logits FILE]\n"
+    if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--preset fastest|balanced|max-context|exact|none]\n"
+                           "  flags that override the preset: [--ctx N|auto] [--kv 8|16] [--spec K] [--mtp K] [--mtp-weights FILE|off]\n"
+                           "  [--dflash DIR|off [--df K] [--draft auto]] [--nsg N] [--out FILE] [--dump-logits FILE]\n"
                            "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--exact-plain] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
-                           "  eryth serve ... | eryth chip | eryth tune --model DIR [autotune.py args] | eryth drafters --model DIR");
-    if (mtpk > 0 && mtpw.empty()) die("--mtp K needs --mtp-weights FILE (tools/mtp_extract.py)");
+                           "  eryth presets [--model DIR] [--json] | eryth drafters --model DIR | eryth serve ... | eryth chip\n"
+                           "  eryth tune --model DIR [autotune.py args]");
+    rq.mtpw = mtpw; rq.dfdir = dfdir; rq.df = dfk; rq.draft_auto = dfauto; rq.draft_test = !draft_test.empty();
+    rq.plain = !fastx; rq.rsplit = fastrs; rq.puniq = fastpu; rq.nonax = nonax;
+    rq.diag = prof || bw || vbench > 0 || probe >= 0 || !dump_logits.empty() || !dump_layers.empty() || !tf_path.empty();
+    preset_env(rq);
+    Preset ps = preset_for(model, rq);
+    ps.lossy = fastacc > 0 || fastecap > 0 || fastvp > 0 || fasthead == 1;
+    const int ctx = ps.ctx, kv = ps.kv;
+    spec = std::max(rq.spec, 0); mtpk = std::max(rq.mtp, 0);
+    mtpw = ps.mtpw; dfdir = ps.dfdir;
+    if (ps.draft == "mtp") { mtpk = ps.k; if (dfk < 0) dfk = 0; }
+    if (ps.draft == "dflash") { dfk = ps.k; if (dfdir.empty()) die("--df K needs --dflash DIR (eryth drafters --model DIR --with-dflash)"); }
+    if (ps.on()) fastx = ps.fast_exact;  // the exact preset decodes plainly
+    fastrs = ps.rsplit; fastpu = ps.puniq;
+    if (mtpk > 0 && mtpw.empty() && !ps.mtp_builtin) die("--mtp K needs --mtp-weights FILE (eryth drafters --model DIR)");
     if (mtpk > 3) die("--mtp max 3 (verify passes of up to 4 tokens)");
     if (mtpk > 0 && spec > 0) die("--mtp and --spec are exclusive");
     if (gen < 1) die("--gen must be >= 1 (it counts the first token, which comes from the prefill)");
@@ -4185,7 +4248,7 @@ int main(int argc, char** argv) {
     const bool diag = !dump_logits.empty() || !dump_layers.empty() || prof || vbench > 0 || !tf_path.empty() || probe >= 0 ||
                       !draft_test.empty() || bw;
     bool df_found = false;
-    if (fastx && spec == 0 && !diag && (mtpw.empty() || dfdir.empty())) {
+    if (!ps.on() && fastx && spec == 0 && !diag && (mtpw.empty() || dfdir.empty())) {  // presets found them already
       DrafterPaths d = find_drafters(model);
       const int mb = model_bits(model, false);
       if (mtpw.empty() && dfk < 0 && !(mb == 8 && dfdir.empty() && !d.dflash.empty() && mtpk == 0)) mtpw = d.mtp;
@@ -4203,6 +4266,7 @@ int main(int argc, char** argv) {
     }
     if (e.fhead) e.fhead_build();
     if (bw) { bw_test(e); if (ids_path.empty()) return 0; }
+    preset_log(ps, e.maxctx);
     std::vector<int> prompt = read_ids(ids_path);
     if ((long)prompt.size() + gen + 8 > e.maxctx) die("prompt %zu + gen %d exceeds the context %d", prompt.size(), gen, e.maxctx);
     if (spec > 3) die("--spec max 3 (verify passes of up to 4 tokens)");
@@ -4255,18 +4319,18 @@ int main(int argc, char** argv) {
     // which was faster (M4 Max, canon 2K: 165 vs 150 tok/s with DFlash; presets record)
     if (df_found && dfk < 0 && e.bits < 8 && !e.nax && !e.has_mtp) e.df_k = 0;
     if (e.has_df && dfk < 0 && (fast || e.fast_vp)) e.df_k = std::max(0, std::min(getenv("QW_FASTK") ? atoi(getenv("QW_FASTK")) : (e.fast_vp ? 7 : 3), e.df_B - 1));
-    if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet) drafter_hint();
+    if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet && (!ps.on() || !ps.found)) drafter_hint();
     if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
     e.df_auto = dfauto;
     // Both drafters loaded, no width or mode asked for: 8-bit drafts with DFlash (adaptive), 4-bit with MTP, 1 token.
     // On M5 Max that rule was within 3% of the better of the two in 14 of 18 cells and above --draft auto's probe
     // (geomean 137.7 vs 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4; docs/design.md).
-    const char* draft_choice = dfauto ? "auto" : "explicit";
+    const char* draft_choice = dfauto ? "auto" : ps.on() && ps.draft != "none" && ps.why_draft != "set on the command line" ? "preset" : "explicit";
     if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
       // --fast / --fast-exact at 4 bits on M5 (tensor ops): a chain of 2 MTP drafts (cheaper verify rows made 2 pay:
       // 228 vs 221 tok/s for 1, 204 for 3, M5 Max canon 2K); on M4 Pro a chain of 2 lost (106 vs 116 tok/s, 2K)
       // (docs/design.md, fast exact mode)
-      const bool m2 = (fast || fastx) && e.nax;
+      const bool m2 = (fast || fastx) && e.nax;  // the same rule as preset_resolve's, for raw flags (--preset none)
       if (e.bits < 8) { mtpk = m2 ? 2 : 1; e.df_k = 0; draft_choice = m2 ? "rule-mtp2" : "rule-mtp1"; }
       else draft_choice = "rule-dflash";
     } else if (fastx && e.has_mtp && !e.has_df && mtpk == 0 && spec == 0) {  // MTP head only: the same chain lengths
@@ -4275,6 +4339,9 @@ int main(int argc, char** argv) {
     } else if (fastx && e.has_df && !e.has_mtp && dfk < 0 && !dfauto && spec == 0) {  // DFlash only, width not asked for
       draft_choice = e.df_k > 0 ? "rule-dflash" : "rule-plain";
     }
+    // raw flags and diagnostic runs choose their drafter here, not in the preset: report what really drafts
+    ps.draft = dfauto ? "auto" : mtpk > 0 ? "mtp" : e.df_k > 0 ? "dflash" : spec > 0 ? "lookup" : "none";
+    ps.k = mtpk > 0 ? mtpk : e.df_k > 0 ? e.df_k : spec;
     int first = e.prefill(prompt, 0, fl != nullptr || mtpk > 0 || vbench > 0 || e.df_k > 0 || !tf_path.empty());
     double t1 = now_s();
     e.dump_layers = false;

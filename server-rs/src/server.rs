@@ -1,6 +1,6 @@
 //! OpenAI-compatible chat server for the eryth Metal engine (it replaced the Python server of eryth 0.1).
 //!
-//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /health (503 until
+//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /props, GET /health (503 until
 //! the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
 //! (protocol v1; its `info` says "stream": true or "protocol" >= 1); with a protocol v0 engine the whole answer is
 //! sent as deltas at the end and the stream metrics (`ttft_ms`, `stream_per_second`) are null, `engine_streamed`
@@ -35,17 +35,20 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 pub const USAGE: &str = "\
-usage: eryth server --model DIR [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--ctx N|auto]
-                    [--kv {8,16}] [--host HOST] [--port PORT] [--model-id ID] [--snapshots K]
-                    [--snapshot-gb GB] [--spec N] [--mtp K] [--mtp-weights FILE] [--exact-plain]
-                    [--stats-log FILE] [--cache-generated] [--max-queue N] [--max-connections N]
-                    [--http-timeout S] [--keep-alive S] [--log-requests | --no-log-requests]
+usage: eryth server --model DIR [--preset fastest|balanced|max-context|exact|none] [--host HOST] [--port PORT]
+                    [--ctx N|auto] [--kv {8,16}] [--spec N | --mtp K] [--mtp-weights FILE|off] [--dflash DIR|off]
+                    [--exact-plain] [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--model-id ID]
+                    [--snapshots K] [--snapshot-gb GB] [--stats-log FILE] [--cache-generated] [--max-queue N]
+                    [--max-connections N] [--http-timeout S] [--keep-alive S] [--log-requests | --no-log-requests]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
-POST /v1/chat/completions, GET /v1/models, GET /health (503 until the engine has loaded).
+POST /v1/chat/completions, GET /v1/models, GET /props (the preset and its settings), GET /health (503 until the
+engine has loaded).
 
 options:
   --model DIR         model snapshot dir (chat_template.jinja, tokenizer.json, weights)
+  --preset NAME       engine settings in one word (README, Presets; `eryth presets` shows what each means on this
+                      Mac); default: the engine's, balanced. --ctx, --kv and the draft flags below override it
   --engine CMD        engine command (shell words); 'serve --model M --ctx N' is appended.
                       Default: this eryth binary
   --engine-args ARGS  extra engine args after --ctx (shell words)
@@ -57,12 +60,14 @@ options:
   --model-id ID       id reported by /v1/models (default: the model dir name)
   --snapshots K       prompt snapshots kept (newest K, default 4)
   --snapshot-gb GB    also evict snapshots beyond this many GB (0 = off, default)
-  --spec N            prompt-lookup draft length passed to generate, up to 3 (0 = off, default)
-  --mtp K             MTP drafts per pass (1-3) for every request. Default: the engine's fast exact choice (2 at
-                      4 bits on M5, else 1) when it has an MTP head; greedy output is the plain greedy output,
-                      sampled output follows the model's distribution
-  --mtp-weights FILE  the MTP head; default: the one `eryth drafters --model DIR` made, found by the engine
-  --exact-plain       no drafting unless --mtp K (the engine loads no MTP head it was not given)
+  --spec N            prompt-lookup draft length passed to generate, up to 3 (0 = no drafts); replaces the preset's
+                      drafts
+  --mtp K             MTP speculative decoding: up to K (1-3) drafts per pass from the model's MTP head (0 = no
+                      drafts); replaces the preset's drafts. Greedy output is the plain greedy output, sampled
+                      output follows the model's distribution
+  --mtp-weights FILE  the MTP head for the engine, or off (default: found by the preset; `eryth drafters --model DIR`)
+  --dflash DIR        the DFlash drafter for the engine, or off (default: found by the preset)
+  --exact-plain       no drafting unless --mtp K (the exact preset, or no drafter loaded with another preset)
   --stats-log FILE    append one JSON line per request (timings, cache) here
   --cache-generated   also reuse the engine state holding a reply's generated tokens for the next turn
                       (faster agent turns, but NOT exact: decode and prefill arithmetic differ, so the next
@@ -103,9 +108,13 @@ pub struct Args {
     pub model_id: Option<String>,
     pub snapshots: usize,
     pub snapshot_gb: f64,
-    pub spec: i64,
-    pub mtp: i64,
+    /// None: the engine's default (balanced)
+    pub preset: Option<String>,
+    /// drafts for every request; with neither set, the engine's preset picks the drafter
+    pub spec: Option<i64>,
+    pub mtp: Option<i64>,
     pub mtp_weights: Option<String>,
+    pub dflash: Option<String>,
     pub stats_log: Option<String>,
     pub cache_generated: bool,
     /// --exact-plain: the engine drafts only when asked (--mtp K)
@@ -122,6 +131,40 @@ pub struct Args {
     /// JSON-lines access to the chat formatting for server/tests, no HTTP, no engine
     pub harness: bool,
 }
+
+impl Args {
+    /// --spec or --mtp was given (0 included): the preset's drafter is not used
+    fn draft_flags(&self) -> bool {
+        self.spec.is_some() || self.mtp.is_some()
+    }
+
+    /// what the engine gets after --ctx
+    fn engine_flags(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        let mut add = |f: &str, x: String| v.extend([f.to_string(), x]);
+        if let Some(p) = &self.preset {
+            add("--preset", p.clone());
+        }
+        // with draft flags, weights no request would use are not loaded
+        let off = |unused: bool| (self.draft_flags() && unused).then(|| "off".to_string());
+        if let Some(d) = self.dflash.clone().or_else(|| off(true)) {
+            add("--dflash", d);
+        }
+        if let Some(w) = self.mtp_weights.clone().or_else(|| off(self.mtp.unwrap_or(0) == 0)) {
+            add("--mtp-weights", w);
+        }
+        if let Some(k) = self.kv {
+            add("--kv", k.to_string());
+        }
+        if self.exact_plain {
+            v.push("--exact-plain".into());
+        }
+        v.extend(shlex::split(&self.engine_args).unwrap_or_default());
+        v
+    }
+}
+
+pub const PRESETS: [&str; 5] = ["fastest", "balanced", "max-context", "exact", "none"];
 
 pub enum Parsed {
     Run(Box<Args>),
@@ -141,9 +184,11 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         model_id: None,
         snapshots: 4,
         snapshot_gb: 0.0,
-        spec: 0,
-        mtp: 0,
+        preset: None,
+        spec: None,
+        mtp: None,
         mtp_weights: None,
+        dflash: None,
         stats_log: None,
         cache_generated: false,
         exact_plain: false,
@@ -202,15 +247,23 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 let v = val()?;
                 a.snapshot_gb = v.parse().map_err(|_| bad("--snapshot-gb", &v))?;
             }
+            "--preset" => {
+                let v = val()?;
+                if !PRESETS.contains(&v.as_str()) {
+                    return Err(format!("argument --preset: {v:?} is not one of {}", PRESETS.join(", ")));
+                }
+                a.preset = Some(v);
+            }
             "--spec" => {
                 let v = val()?;
                 // the engine takes up to 3 and refuses every request with more
-                a.spec = v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--spec", &v))?;
+                a.spec = Some(v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--spec", &v))?);
             }
             "--mtp" => {
                 let v = val()?;
-                a.mtp = v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--mtp", &v))?;
+                a.mtp = Some(v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--mtp", &v))?);
             }
+            "--dflash" => a.dflash = Some(val()?),
             "--mtp-weights" => a.mtp_weights = Some(val()?),
             "--stats-log" => a.stats_log = Some(val()?),
             "--cache-generated" => a.cache_generated = true,
@@ -245,10 +298,14 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
     if !have_model && !a.harness {
         return Err("the following arguments are required: --model".into());
     }
-    if a.mtp > 0 && a.mtp_weights.is_none() && a.exact_plain {
+    let (spec, mtp) = (a.spec.unwrap_or(0), a.mtp.unwrap_or(0));
+    if mtp > 0 && a.mtp_weights.is_none() && a.exact_plain {
         return Err("argument --mtp: with --exact-plain, needs --mtp-weights FILE (eryth drafters --model DIR)".into());
     }
-    if a.mtp > 0 && a.spec != 0 {
+    if mtp > 0 && a.mtp_weights.as_deref() == Some("off") {
+        return Err("argument --mtp: needs the MTP head, and --mtp-weights is off".into());
+    }
+    if mtp > 0 && spec != 0 {
         return Err("arguments --mtp and --spec are exclusive".into());
     }
     Ok(Parsed::Run(Box::new(a)))
@@ -505,6 +562,12 @@ impl Worker {
         self.shared.engine_pid.store(self.engine.pid().map(|p| p as i32).unwrap_or(0), Ordering::SeqCst);
         self.cache.clear(None);
         self.info = self.engine.call("info", Map::new())?; // answers once the model is loaded
+        if self.a.mtp.unwrap_or(0) > 0 && self.info.get("mtp") == Some(&Value::Bool(false)) {
+            return Err(EngineErr::Error(
+                "--mtp: the engine found no MTP head; make it with `eryth drafters --model DIR` or pass --mtp-weights FILE"
+                    .into(),
+            ));
+        }
         self.ctx = self
             .info
             .get("ctx")
@@ -530,9 +593,13 @@ impl Worker {
             let i = |k: &str| self.info.get(k).map(|v| v.to_string()).unwrap_or_else(|| "?".into());
             let d = self.drafter();
             log(&format!(
-                "engine ready in {:.1} s: {} {}-bit · ctx {} · kv {} · {}",
+                "engine ready in {:.1} s: {}{} {}-bit · ctx {} · kv {} · {}",
                 t0.elapsed().as_secs_f64(),
                 self.info.get("model").and_then(|v| v.as_str()).unwrap_or("?"),
+                match self.info.get("preset").and_then(|v| v.as_str()) {
+                    Some(p) if p != "none" => format!(" ({p})"),
+                    _ => String::new(),
+                },
                 i("bits"),
                 self.ctx,
                 i("kv_bits"),
@@ -544,16 +611,16 @@ impl Worker {
         Ok(())
     }
 
-    /// The drafting every request gets ("spec3", "mtp2"; empty: none): --spec, else --mtp, else the engine's default.
+    /// The drafting every request gets ("spec3", "mtp2", "dflash3"; empty: none): --spec, else --mtp, else the
+    /// engine's default (the preset's drafter, or with --preset none its MTP default).
     fn drafter(&self) -> String {
-        let mtp = if self.a.mtp > 0 {
-            self.a.mtp
-        } else {
-            self.info.get("mtp_default").and_then(|v| v.as_i64()).unwrap_or(0)
-        };
-        match (self.a.spec, mtp) {
+        let dflt = |k: &str| self.info.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+        match (self.a.spec.unwrap_or(0), self.a.mtp.unwrap_or(0)) {
             (s, _) if s > 0 => format!("spec{s}"),
             (_, m) if m > 0 => format!("mtp{m}"),
+            _ if self.a.spec.is_some() || self.a.mtp.is_some() => String::new(),
+            _ if dflt("dflash_default") > 0 => format!("dflash{}", dflt("dflash_default")),
+            _ if dflt("mtp_default") > 0 => format!("mtp{}", dflt("mtp_default")),
             _ => String::new(),
         }
     }
@@ -661,7 +728,8 @@ impl Worker {
             Some(Value::Array(m)) if !m.is_empty() => m,
             _ => return Err(ReqErr::bad("messages must be a non-empty list")),
         };
-        let Checked { samp, req_max, stops } = check(body, &self.fmt.gen_config, self.a.spec, self.a.mtp)?;
+        let Checked { samp, req_max, stops } =
+            check(body, &self.fmt.gen_config, self.a.spec.unwrap_or(0), self.a.mtp.unwrap_or(0))?;
         let mut tools = body.get("tools").filter(|t| py::truthy(t));
         if body.get("tool_choice") == Some(&json!("none")) {
             tools = None; // the model sees no tools and no output becomes a tool call
@@ -688,6 +756,13 @@ impl Worker {
         let max_tokens = req_max.map(|m| m.min(room)).unwrap_or(room);
         let mut gen_fields = obj(json!({"max_tokens": max_tokens, "stop_ids": self.fmt.stop_ids}));
         gen_fields.extend(samp);
+        // the preset's drafter; an engine without presets (no settings in its info) decodes plainly
+        if !self.a.draft_flags()
+            && self.info.get("settings").is_some_and(|v| v.is_object())
+            && self.info.get("preset") != Some(&json!("none"))
+        {
+            gen_fields.insert("draft".into(), json!("preset"));
+        }
 
         let thinking = chat::thinking_on(&kw);
         let is_stream = stream.is_some();
@@ -833,9 +908,16 @@ impl Worker {
         });
         let mut timings = timings;
         let t = timings.as_object_mut().unwrap();
-        if self.a.spec != 0 || self.a.mtp != 0 || gen.get("spec_drafted").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
-            // speculative decoding (llama-server's names): drafted tokens and how many of them were kept (also when
-            // the engine drafted by default: fast exact decoding)
+        let draft = gen.get("draft").and_then(|v| v.as_str()); // what drafted: mtp, dflash, lookup or none
+        if let Some(d) = draft {
+            t.insert("draft".into(), json!(d));
+        }
+        if self.a.spec.unwrap_or(0) != 0
+            || self.a.mtp.unwrap_or(0) != 0
+            || draft.is_some_and(|d| d != "none")
+            || gen.get("spec_drafted").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+        {
+            // speculative decoding (llama-server's names): drafted tokens and how many of them were kept
             t.insert("draft_n".into(), json!(gen.get("spec_drafted").and_then(|v| v.as_i64()).unwrap_or(0)));
             t.insert("draft_n_accepted".into(), json!(gen.get("spec_accepted").and_then(|v| v.as_i64()).unwrap_or(0)));
         }
@@ -887,7 +969,8 @@ impl Worker {
         }
         if let Some(f) = self.stats_log.as_mut() {
             let mut row = obj(json!({"t": (now_s() * 100.0).round() / 100.0, "prompt_tokens": prompt.len(),
-                                     "completion_tokens": n_emitted, "finish": finish, "tool_calls": n_calls}));
+                                     "completion_tokens": n_emitted, "finish": finish, "tool_calls": n_calls,
+                                     "preset": self.info.get("preset")}));
             row.extend(obj(timings.clone()));
             let _ = writeln!(f, "{}", Value::Object(row));
             let _ = f.flush();
@@ -1386,6 +1469,7 @@ struct Http {
     gen_config: Map<String, Value>,
     spec: i64,
     mtp: i64,
+    draft_flags: bool,
     max_queue: usize,
     timeout: Duration,
     keep_alive: Duration,
@@ -1527,7 +1611,27 @@ impl Http {
                         200,
                         &json!({"object": "list", "data": [{
                         "id": self.shared.model_id, "object": "model", "created": now_s() as i64, "owned_by": "eryth",
-                        "meta": {"n_ctx": s.ctx, "bits": info("bits"), "kv_bits": info("kv_bits"), "vocab": info("vocab")}}]}),
+                        "meta": {"n_ctx": s.ctx, "bits": info("bits"), "kv_bits": info("kv_bits"), "vocab": info("vocab"),
+                                 "preset": info("preset"), "settings": info("settings")}}]}),
+                    )
+                }
+                "/props" => {
+                    // what this server runs with, for apps: preset and settings as in the engine's info (protocol.md)
+                    let s = self.shared.status.lock().unwrap();
+                    if !s.ready {
+                        let e = ReqErr { code: 503, message: "Loading model".into(), etype: "unavailable_error" };
+                        return send_error(&e);
+                    }
+                    let info = |k: &str| s.info.get(k).cloned().unwrap_or(Value::Null);
+                    let draft =
+                        if self.draft_flags { json!({"spec": self.spec, "mtp": self.mtp}) } else { json!("preset") };
+                    send_json(
+                        200,
+                        &json!({"model_alias": self.shared.model_id, "total_slots": 1,
+                                "default_generation_settings": {"n_ctx": s.ctx},
+                                "preset": info("preset"), "settings": info("settings"), "bits": info("bits"),
+                                "kv_bits": info("kv_bits"), "mtp": info("mtp"), "dflash": info("dflash"),
+                                "draft_default": draft}),
                     )
                 }
                 "/test/last" | "/test/state" if self.test_hooks => {
@@ -1656,15 +1760,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         },
         None => default_engine(self_is_engine),
     };
-    let mut extra: Vec<String> = a.kv.map(|k| vec!["--kv".into(), k.to_string()]).unwrap_or_default();
-    if let Some(w) = &a.mtp_weights {
-        extra.extend(["--mtp-weights".into(), w.clone()]);
-    }
-    if a.exact_plain {
-        extra.push("--exact-plain".into());
-    }
-    extra.extend(shlex::split(&a.engine_args).unwrap_or_default());
-    let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), extra);
+    let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), a.engine_flags());
     let stats_log = match &a.stats_log {
         Some(p) => match std::fs::OpenOptions::new().create(true).append(true).open(p) {
             Ok(f) => Some(f),
@@ -1731,8 +1827,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
             jobs: jobs_tx,
             test_hooks: a.test_hooks,
             gen_config,
-            spec: a.spec,
-            mtp: a.mtp,
+            spec: a.spec.unwrap_or(0),
+            mtp: a.mtp.unwrap_or(0),
+            draft_flags: a.draft_flags(),
             max_queue: a.max_queue,
             timeout: Duration::from_secs_f64(a.http_timeout),
             keep_alive: Duration::from_secs_f64(a.keep_alive),

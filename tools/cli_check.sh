@@ -2,7 +2,10 @@
 # CLI regression checks (code review 2026-12-16: KV8 block keys, speculation limits, logit-dump indices, input and
 # tuning validation, result-row JSON). Short GPU runs; set LOCK to serialize with other GPU work.
 # usage: tools/cli_check.sh MODEL_DIR IDS_FILE [NEW_EXE] [OLD_EXE]   (old exe optional: prints its behaviour for contrast)
+# The checks up to "presets" run the raw engine (QW_PRESET=none). With ERYTH_CACHE (or ~/.cache/eryth) holding the MTP
+# head the preset checks cover drafting too. ONLY=presets runs just those (and the greedy reference).
 set -uo pipefail
+export QW_PRESET=none
 M=$1; I=$2; FIX=${3:-build/eryth}; BASE=${4:-}
 T=$(mktemp -d -t cli_check)
 L=${LOCK:+lockf -k $LOCK}
@@ -13,7 +16,9 @@ ok "selftest-bk8" "$L $FIX selftest-bk8 > $T/bk8.txt; r=\$?; cat $T/bk8.txt; [ \
 ok "selftest-spec" "$L $FIX selftest-spec > /dev/null"
 ok "selftest-dist" "$L $FIX selftest-dist > /dev/null"
 ok "selftest-nan" "$L $FIX selftest-nan > /dev/null"
+ok "selftest-presets" "$FIX selftest-presets > $T/ps.txt; r=\$?; cat $T/ps.txt; [ \$r = 0 ]"
 run $FIX --ids $I --gen 16 --ctx 4096 --out $T/g_fix.txt --dump-logits $T/d_fix.txt
+if [ "${ONLY:-}" != presets ]; then
 if [ -n "$BASE" ]; then  # same tokens and top-5 logit values as the old build
   run $BASE --ids $I --gen 16 --ctx 4096 --out $T/g_base.txt --dump-logits $T/d_base.txt
   # values only: the old build broke ties in the top 5 arbitrarily, the new one by lowest id
@@ -67,6 +72,30 @@ if [ -n "${MTP:-}" ]; then
   fi
 fi
 grep -h "note:" $T/last.err | head -1
+fi
+# presets: exact, balanced and fastest = plain greedy, max-context = plain greedy with kv 8; flags win; rows say what ran
+unset QW_PRESET
+f() {  # fields of the last row: f preset settings.ctx ... (no quotes or brackets, so it also works inside ok's eval)
+  tail -1 $T/last.out | python3 -c '
+import functools, json, sys
+r = json.loads(sys.stdin.read())
+print(*[json.dumps(functools.reduce(lambda o, k: o[k], a.split("."), r)).strip("\"") for a in sys.argv[1:]])' "$@"
+}
+for p in exact balanced fastest; do
+  run $FIX --ids $I --gen 16 --preset $p --out $T/p_$p.txt
+  ok "--preset $p = plain greedy (draft $(f settings.draft settings.draft_max), ctx $(f ctx))" "cmp -s $T/p_$p.txt $T/g_fix.txt && [ \"\$(f preset settings.exact settings.kv_bits settings.ctx)\" = \"$p true 16 \$(f ctx)\" ]"
+done
+run $FIX --ids $I --gen 16 --preset none --kv 8 --ctx 4096 --out $T/g_kv8.txt
+run $FIX --ids $I --gen 16 --preset max-context --out $T/p_max.txt
+ok "--preset max-context = plain greedy with kv 8 (draft $(f settings.draft), ctx $(f ctx))" "cmp -s $T/p_max.txt $T/g_kv8.txt && [ \"\$(f settings.kv_bits settings.exact)\" = '8 false' ]"
+run $FIX --ids $I --gen 16 --out $T/p_def.txt
+ok "no --preset: balanced, named at startup" "[ \"\$(f preset)\" = balanced ] && grep -q 'preset balanced: drafts' $T/last.err && cmp -s $T/p_def.txt $T/g_fix.txt"
+run $FIX --ids $I --gen 4 --preset balanced --mtp 0 --ctx 4096 --fast-rsplit 0
+ok "explicit flags win over the preset" "[ \"\$(f settings.draft settings.ctx settings.rsplit settings.puniq)\" = 'none 4096 0 1' ] && [ \$(f settings.overrides | tr ',' '\\n' | wc -l) = 3 ]"
+run $FIX --ids $I --gen 4 --dump-logits $T/d_def.txt
+ok "a logit dump decodes plainly under the default preset" "[ \"\$(f settings.draft)\" = none ] && cmp -s $T/d_def.txt <(head -4 $T/d_fix.txt)"
+ok "unknown preset rejected" "! run $FIX --ids $I --gen 2 --preset turbo && grep -q 'use fastest' $T/last.err"
+ok "presets lists all four" "$FIX presets --model $M --json | python3 -c 'import json,sys; m=json.load(sys.stdin)[\"models\"][0]; assert m[\"bits\"] in (4,8) and set(m[\"presets\"]) == {\"fastest\",\"balanced\",\"max-context\",\"exact\"}'"
 echo "cli tests: $pass pass, $fail fail"
 rm -rf $T
 [ $fail = 0 ]
