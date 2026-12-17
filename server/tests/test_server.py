@@ -30,7 +30,7 @@ CALL_LS_LOOSE = ("\nLook first.\n</think>\n\n<tool_call>\n<function=list_dir>\n<
 
 
 def make_server(script=(), ctx=32768, snapshots=4, kv=None, cache_generated=False, snapshot_gb=0, max_queue=64,
-                **env):
+                mtp=None, mtp_weights=None, **env):
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(list(script), f)
     f.close()
@@ -39,7 +39,8 @@ def make_server(script=(), ctx=32768, snapshots=4, kv=None, cache_generated=Fals
                        "MOCK_NO_SNAPSHOT_BYTES": "0", **{k: str(v) for k, v in env.items()}})
     a = argparse.Namespace(model=str(MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
                            model_id="mock", snapshots=snapshots, snapshot_gb=snapshot_gb, spec=0, stats_log=None,
-                           kv=kv, cache_generated=cache_generated, max_queue=max_queue)
+                           kv=kv, cache_generated=cache_generated, max_queue=max_queue, mtp=mtp,
+                           mtp_weights=mtp_weights)
     srv = Server(a)
     srv.script_path = f.name
     srv.start_engine()
@@ -183,6 +184,15 @@ class TestCache(unittest.TestCase):
         self.srv = make_server(kv=8)
         self.assertEqual(self.srv.engine.cmd[-2:], ["--kv", "8"])
         self.assertEqual(self.srv.info["kv_bits"], 8)
+
+    def test_mtp_flags(self):
+        # --mtp-weights goes to the engine, --mtp K into every generate; the reply's timings report the drafts
+        self.srv = make_server(mtp=2, mtp_weights="/nonexistent/mtp.safetensors")
+        self.assertEqual(self.srv.engine.cmd[-2:], ["--mtp-weights", "/nonexistent/mtp.safetensors"])
+        r = self.srv.complete(body([{"role": "user", "content": "Hi"}]))
+        self.assertEqual(self.srv.last["gen"]["drafts"], {"spec": None, "mtp": 2})
+        n = r["timings"]["predicted_n"]
+        self.assertEqual((r["timings"]["draft_n"], r["timings"]["draft_n_accepted"]), (2 * n, n // 2))
 
     def test_engine_crash_restarts(self):
         # info, drop/reset at start = 2 commands; reset+prefill+snapshot+generate = 4 more; the 2nd request dies

@@ -33,8 +33,8 @@ use tokio::sync::oneshot;
 pub const USAGE: &str = "\
 usage: eryth server --model DIR [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--ctx N|auto]
                     [--kv {8,16}] [--host HOST] [--port PORT] [--model-id ID] [--snapshots K]
-                    [--snapshot-gb GB] [--spec N] [--stats-log FILE] [--cache-generated]
-                    [--max-queue N]
+                    [--snapshot-gb GB] [--spec N] [--mtp K --mtp-weights FILE] [--stats-log FILE]
+                    [--cache-generated] [--max-queue N]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
 POST /v1/chat/completions, GET /v1/models, GET /health (503 until the engine has loaded).
@@ -53,6 +53,9 @@ options:
   --snapshots K       prompt snapshots kept (newest K, default 4)
   --snapshot-gb GB    also evict snapshots beyond this many GB (0 = off, default)
   --spec N            prompt-lookup draft length passed to generate (0 = off, default)
+  --mtp K             MTP speculative decoding: up to K (1-3) drafts per pass from the model's MTP head; greedy
+                      output is the plain greedy output, sampled output follows the model's distribution
+  --mtp-weights FILE  the MTP head (tools/mtp_extract.py), loaded by the engine; needed for --mtp
   --stats-log FILE    append one JSON line per request (timings, cache) here
   --cache-generated   also reuse the engine state holding a reply's generated tokens for the next turn
                       (faster agent turns, but NOT exact: decode and prefill arithmetic differ, so the next
@@ -78,6 +81,8 @@ pub struct Args {
     pub snapshots: usize,
     pub snapshot_gb: f64,
     pub spec: i64,
+    pub mtp: i64,
+    pub mtp_weights: Option<String>,
     pub stats_log: Option<String>,
     pub cache_generated: bool,
     pub max_queue: usize,
@@ -106,6 +111,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         snapshots: 4,
         snapshot_gb: 0.0,
         spec: 0,
+        mtp: 0,
+        mtp_weights: None,
         stats_log: None,
         cache_generated: false,
         max_queue: 64,
@@ -163,6 +170,11 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 let v = val()?;
                 a.spec = v.parse().map_err(|_| bad("--spec", &v))?;
             }
+            "--mtp" => {
+                let v = val()?;
+                a.mtp = v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--mtp", &v))?;
+            }
+            "--mtp-weights" => a.mtp_weights = Some(val()?),
             "--stats-log" => a.stats_log = Some(val()?),
             "--cache-generated" => a.cache_generated = true,
             "--max-queue" => {
@@ -177,6 +189,12 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
     }
     if !have_model && !a.harness {
         return Err("the following arguments are required: --model".into());
+    }
+    if a.mtp > 0 && a.mtp_weights.is_none() {
+        return Err("argument --mtp: needs --mtp-weights FILE (tools/mtp_extract.py)".into());
+    }
+    if a.mtp > 0 && a.spec != 0 {
+        return Err("arguments --mtp and --spec are exclusive".into());
     }
     Ok(Parsed::Run(Box::new(a)))
 }
@@ -418,7 +436,7 @@ impl Worker {
             Some(Value::Array(m)) if !m.is_empty() => m,
             _ => return Err(ReqErr::bad("messages must be a non-empty list")),
         };
-        let Checked { samp, req_max, stops } = check(body, &self.fmt.gen_config, self.a.spec)?;
+        let Checked { samp, req_max, stops } = check(body, &self.fmt.gen_config, self.a.spec, self.a.mtp)?;
         let mut tools = body.get("tools").filter(|t| py::truthy(t));
         if body.get("tool_choice") == Some(&json!("none")) {
             tools = None; // the model sees no tools and no output becomes a tool call
@@ -583,6 +601,11 @@ impl Worker {
         });
         let mut timings = timings;
         let t = timings.as_object_mut().unwrap();
+        if self.a.spec != 0 || self.a.mtp != 0 {
+            // speculative decoding (llama-server's names): drafted tokens and how many of them were kept
+            t.insert("draft_n".into(), json!(gen.get("spec_drafted").and_then(|v| v.as_i64()).unwrap_or(0)));
+            t.insert("draft_n_accepted".into(), json!(gen.get("spec_accepted").and_then(|v| v.as_i64()).unwrap_or(0)));
+        }
         if let (true, Some(st)) = (is_stream, &st) {
             // time to the first generated token (request arrival -> its event), and decode speed as the client saw
             // it: tokens after the first over the time since the first. Only from real token events: an engine that
@@ -684,7 +707,7 @@ fn number(
 
 /// Everything about a request that can be checked without the engine (HTTP 400): run before queueing and again in
 /// complete(). Sampling: null = not set (the model's generation_config default, a random seed).
-fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64) -> Result<Checked, ReqErr> {
+fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64, mtp: i64) -> Result<Checked, ReqErr> {
     let dflt = |k: &str, d: f64| g.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
     let mut s = Map::new();
     let temp = number(body, "temperature", Some(0.0), None, false)?.unwrap_or(dflt("temperature", 1.0));
@@ -710,6 +733,9 @@ fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64) -> Result
     s.insert("seed".into(), json!(seed));
     if spec != 0 {
         s.insert("spec".into(), json!(spec));
+    }
+    if mtp != 0 {
+        s.insert("mtp".into(), json!(mtp));
     }
     let key = if body.get("max_completion_tokens").is_some_and(|v| !v.is_null()) {
         "max_completion_tokens"
@@ -1083,6 +1109,7 @@ struct Http {
     /// for checking requests before queueing
     gen_config: Map<String, Value>,
     spec: i64,
+    mtp: i64,
     max_queue: usize,
 }
 
@@ -1215,7 +1242,7 @@ impl Http {
         }
         if self.shared.status.lock().unwrap().ready {
             // malformed fields: 400 now, not after waiting in the queue
-            if let Err(e) = check(&body, &self.gen_config, self.spec) {
+            if let Err(e) = check(&body, &self.gen_config, self.spec, self.mtp) {
                 return send_error(&e);
             }
         }
@@ -1308,6 +1335,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         None => default_engine(self_is_engine),
     };
     let mut extra: Vec<String> = a.kv.map(|k| vec!["--kv".into(), k.to_string()]).unwrap_or_default();
+    if let Some(w) = &a.mtp_weights {
+        extra.extend(["--mtp-weights".into(), w.clone()]);
+    }
     extra.extend(shlex::split(&a.engine_args).unwrap_or_default());
     let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), extra);
     let stats_log = match &a.stats_log {
@@ -1376,6 +1406,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
             test_hooks: a.test_hooks,
             gen_config,
             spec: a.spec,
+            mtp: a.mtp,
             max_queue: a.max_queue,
         });
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
