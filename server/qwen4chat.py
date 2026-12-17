@@ -237,3 +237,157 @@ def parse_output(text, thinking, tools=None, finished=True):
         else:
             calls = []
     return reasoning, text.strip(), calls
+
+
+# ---- streaming ----
+class IncrementalDecoder:
+    """Token ids -> text pieces as they arrive, never splitting a UTF-8 character: a byte-level token can end in the
+    middle of one (emoji, CJK), which decodes to U+FFFD until the rest arrives, so such text is held back. Decodes a
+    small window (from the last emitted boundary), not the whole output, per token (vLLM's detokenize_incrementally).
+    The pieces concatenate to decode(all ids) (checked by the server at the end)."""
+
+    def __init__(self, fmt):
+        self.fmt = fmt
+        self.ids = []
+        self.prefix = 0     # window start: a character boundary
+        self.read = 0       # ids[:read] are emitted
+
+    def add(self, ids):
+        self.ids.extend(ids)
+        if self.read == len(self.ids):
+            return ""
+        prev = self.fmt.decode(self.ids[self.prefix:self.read])
+        new = self.fmt.decode(self.ids[self.prefix:])
+        if len(new) > len(prev) and not new.endswith("�"):
+            self.prefix, self.read = self.read, len(self.ids)
+            return new[len(prev):]
+        return ""
+
+    def flush(self):
+        """End of output: whatever is held back (an incomplete character stays U+FFFD, as in a full decode)."""
+        prev = self.fmt.decode(self.ids[self.prefix:self.read])
+        new = self.fmt.decode(self.ids[self.prefix:])
+        self.prefix = self.read = len(self.ids)
+        return new[len(prev):]
+
+
+def _partial(text, tag):
+    """Length of the longest suffix of text that is a proper prefix of tag (text that may still become tag)."""
+    for n in range(min(len(tag) - 1, len(text)), 0, -1):
+        if text.endswith(tag[:n]):
+            return n
+    return 0
+
+
+class StreamParser:
+    """parse_output() for text that arrives in pieces: feed() returns OpenAI delta dicts (reasoning_content, content,
+    tool_calls) that never need taking back, and the deltas of a whole stream add up to what parse_output() returns
+    for the whole text. Text that might still turn into a tag (`</think>`, `<tool_call>`, a stop string) or be
+    stripped (trailing whitespace) is held back; tool-call markup is never sent as content, each call is sent once
+    its `</tool_call>` arrives (or at the end, as parse_output does for a call cut off by the stop token).
+
+    Stop strings: the text is cut at the first occurrence of any of them (as the non-streaming path does) and
+    `stopped` turns true; the caller then stops generation and calls finish(True).
+
+    One deliberate difference: if a later tool call is malformed after earlier ones were already sent, parse_output
+    would turn every call into content; here the sent calls stay and only the malformed block becomes content."""
+
+    def __init__(self, thinking, tools=None, stop=None):
+        self.thinking = thinking
+        self.types = _param_types(tools)
+        stop = [stop] if isinstance(stop, str) else (stop or [])
+        self.stops = [s for s in stop if isinstance(s, str) and s]
+        self.raw = ""             # decoded text, cut at a stop string once one is seen
+        self.stopped = False
+        self.searched = 0         # raw[:searched] holds no stop string
+        self.think_end = -1       # index of "</think>" in raw
+        self.think_searched = 0
+        self.reasoning = ""       # sent so far
+        self.content = ""
+        self.calls = []
+        self.call_end = 0         # in the tool-call tail: end of the last sent call
+        self.broken = None        # in the tool-call tail: start of a malformed call (content from there on)
+        self.done = False
+
+    def feed(self, piece):
+        if self.stopped or self.done or not piece:
+            return []
+        self.raw += piece
+        if self.stops:
+            start = max(0, self.searched - max(len(s) for s in self.stops) + 1)
+            hits = [j for j in (self.raw.find(s, start) for s in self.stops) if j >= 0]
+            if hits:
+                self.raw = self.raw[:min(hits)]
+                self.stopped = True
+            self.searched = len(self.raw)
+        return self._emit(final=False, finished=False)
+
+    def finish(self, finished):
+        """End of output. finished: it ended on a stop token or stop string (not max_tokens / a cut-off)."""
+        if self.done:
+            return []
+        d = self._emit(final=True, finished=finished or self.stopped)
+        self.done = True
+        return d
+
+    def _emit(self, final, finished):
+        # Targets are strip()ped like parse_output's; strip(prefix) is always a prefix of strip(longer text), so
+        # trailing whitespace is held back until something follows it, and each delta is target minus what was sent.
+        text = self.raw
+        if not final and not self.stopped and self.stops:
+            text = text[:len(text) - max(_partial(text, s) for s in self.stops)]
+        out = []
+        rest = text
+        if self.thinking:
+            if self.think_end < 0:
+                self.think_end = text.find("</think>", max(0, self.think_searched - 7))
+                self.think_searched = len(text)
+            if self.think_end >= 0:
+                r, rest, closed = text[:self.think_end], text[self.think_end + 8:], True
+            elif final:
+                r, rest, closed = text, "", True
+            else:
+                r, rest, closed = text[:len(text) - _partial(text, "</think>")], None, False
+            r = r.lstrip()
+            if not closed and "<think>".startswith(r):
+                r = ""                                    # may still become the <think> parse_output drops
+            elif r.startswith("<think>"):
+                r = r[7:]
+            out += self._delta("reasoning_content", "reasoning", r.strip())
+        if rest is None:
+            return out
+        i = rest.find("<tool_call>")
+        if i < 0:
+            src = rest if final else rest[:len(rest) - _partial(rest, "<tool_call>")]
+            return out + self._delta("content", "content", src.strip())
+        head, tail = rest[:i], rest[i:]
+        new_calls = []
+        if self.broken is None and (final or tail.find("</tool_call>", self.call_end) >= 0):
+            for m in _CALL.finditer(tail, self.call_end):
+                closed = m.group(0).endswith("</tool_call>")
+                if not closed and not final:
+                    break                                 # still arriving
+                parsed = _parse_call(m.group(1), self.types) if (closed or finished) else None
+                if parsed is None:
+                    self.broken = m.start()
+                    break
+                name, args = parsed
+                call = {"id": "call_" + secrets.token_hex(12), "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+                new_calls.append({"index": len(self.calls), **call})
+                self.calls.append(call)
+                self.call_end = m.end()
+        src = head if self.broken is None else head + tail[self.broken:]
+        out += self._delta("content", "content", src.strip())
+        if new_calls:
+            out.append({"tool_calls": new_calls})
+        return out
+
+    def _delta(self, key, attr, target):
+        sent = getattr(self, attr)
+        if len(target) <= len(sent):
+            return []
+        if not target.startswith(sent):  # cannot happen for monotone targets; never resend, never drop silently
+            raise AssertionError(f"stream {attr} diverged: sent {sent[-40:]!r}, now {target[:len(sent)][-40:]!r}")
+        setattr(self, attr, target)
+        return [{key: target[len(sent):]}]

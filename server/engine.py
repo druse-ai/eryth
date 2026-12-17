@@ -63,6 +63,56 @@ class Engine:
             raise EngineError(f"{cmd}: {r.get('error', 'ok false')}")
         return r
 
+    def call_stream(self, cmd, on_event, **fields):
+        """A command that streams (`generate` with stream=true): every line without "ok" is an event, passed to
+        on_event(event); the line with "ok" is the reply, returned as call() does. on_event returning True (or
+        raising) sends {"cmd":"cancel"}: the engine stops at the next token boundary and replies as usual, then
+        answers the cancel line itself, which is read here too so the pipe stays in step. An exception from
+        on_event is returned in the reply as "event_error" (not raised: the caller must still account for the
+        tokens the engine generated). An engine without streaming just replies once (no events)."""
+        line = json.dumps({"cmd": cmd, **fields}, separators=(",", ":")).encode() + b"\n"
+        cancel = b'{"cmd":"cancel"}\n'
+        err = None
+        with self.lock:
+            if not self.alive():
+                raise EngineDied(f"engine is not running (exit {self.proc.poll() if self.proc else None})")
+            try:
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
+                cancelled = False
+                while True:
+                    raw = self.proc.stdout.readline()
+                    if not raw:
+                        break
+                    try:
+                        r = json.loads(raw)
+                    except json.JSONDecodeError as e:
+                        raise EngineDied(f"engine sent a non-JSON line: {raw[:200]!r}") from e  # pipe out of step
+                    if "ok" in r:
+                        break
+                    if cancelled:
+                        continue
+                    try:
+                        stop = on_event(r)
+                    except Exception as e:  # noqa: BLE001 - finish the command, return it
+                        err, stop = e, True
+                    if stop:
+                        self.proc.stdin.write(cancel)
+                        self.proc.stdin.flush()
+                        cancelled = True
+                if raw and cancelled and not self.proc.stdout.readline():
+                    raw = b""
+            except (BrokenPipeError, OSError) as e:
+                raise EngineDied(f"engine pipe: {e}") from e
+        if not raw:
+            raise EngineDied(f"engine closed stdout (exit {self.proc.wait(5) if self.proc else None})")
+        if not r.get("ok"):
+            raise EngineError(f"{cmd}: {r.get('error', 'ok false')}")
+        if err is not None:
+            r["event_error"] = err
+        r["cancelled"] = cancelled  # the engine replies as if max_tokens were reached (finish "length")
+        return r
+
     def stop(self):
         if self.proc and self.proc.poll() is None:
             try:
