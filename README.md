@@ -11,6 +11,7 @@ per model, one command buffer per token.
 
 - **Lossless speculative decoding.** MTP (`--mtp K --mtp-weights FILE`) or DFlash 2 (`--dflash DIR`); greedy output
   is identical to plain decoding ([design](docs/design.md#dflash-speculative-decoding)).
+- **Presets.** One word instead of flags; every setting is picked for your Mac ([below](#presets)).
 - **Fast exact decoding, by default.** With drafter weights on disk (`eryth drafters --model DIR` makes them), eryth
   drafts with the faster drafter for the machine and bit width, and the output equals plain greedy decoding;
   `--exact-plain` turns drafting off ([design](docs/design.md#fast-exact-decoding-the-default)).
@@ -20,6 +21,24 @@ per model, one command buffer per token.
 - **Exact prompt cache.** Cached prompts give the same logits as a fresh prefill
   ([correctness](docs/correctness.md#prompt-caching)).
 - **8-bit KV cache.** `--kv 8` cuts cache memory 42%, for longer context on memory-constrained machines.
+
+## Presets
+
+No flags are needed: `--preset` picks the context, the KV cache width and the drafter from this Mac, the weights and the
+draft models it finds. `eryth presets` prints what each one means on your machine, and why.
+
+| `--preset` | drafts | KV cache | greedy output |
+|---|---|---|---|
+| `balanced` (default) | the fastest drafter found | 16-bit | plain greedy decoding |
+| `fastest` | `balanced`, plus any new exact lever first (the same today) | 16-bit | plain greedy decoding |
+| `exact` | none (`--exact-plain`) | 16-bit | plain greedy decoding |
+| `max-context` | only if 1M tokens still fit | 8-bit | plain greedy decoding with `--kv 8` |
+
+The context is the native 1M, capped by GPU memory. Any flag you give replaces the preset's value; `--preset none` is the
+engine without presets. `eryth server` reports the preset and its settings at `GET /props`. The drafters are the ones
+`eryth drafters --model DIR [--with-dflash]` makes (see Install).
+
+Rules and measurements: [design](docs/design.md#presets).
 
 ## Performance
 
@@ -79,7 +98,7 @@ Needs Xcode Command Line Tools and Rust's cargo.
 
 ```
 ./build.sh
-build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 [--exact-plain] [--mtp K] [--df K]
+build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 [--preset balanced] [--exact-plain] [--mtp K] [--df K]
 build/eryth tune --model <snapshot dir>      # per-chip tuning
 build/eryth serve --model <snapshot dir>     # engine protocol, JSON lines (docs/protocol.md)
 server/setup.sh                              # server tests, no GPU
@@ -103,7 +122,7 @@ How it measures, what counts as exact, and the profile format: [docs/design.md](
 ## Limits
 
 - One model, one request at a time, text only.
-- DFlash is CLI only; the server drafts with MTP.
+- DFlash drafts greedy requests only; sampled ones draft with MTP.
 
 ## Roadmap and license
 

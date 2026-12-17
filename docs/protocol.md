@@ -3,16 +3,17 @@
 v1 (eryth 0.2.0) adds token streaming: `generate` with `"stream": true`, and the `cancel` command. Without
 `stream` every command behaves and replies as in v0 (eryth 0.1). `info` says `"protocol": 1` and `"stream": true`.
 
-`eryth serve --model <dir> [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE] [--exact-plain] [--quiet]
-[--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off]` loads the model once and reads commands from stdin, one JSON object per line, answering each with one JSON line on
-stdout (logs go to stderr). Without `--mtp-weights` it loads the MTP head `eryth drafters` made, if it finds one
-(docs/design.md, fast exact decoding), unless `--exact-plain`; without any it prints one hint line to stderr
-(`--quiet` silences it).
+`eryth serve --model <dir> [--preset NAME] [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE|off]
+[--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off]
+[--dump-dir DIR]` loads the model once and reads commands from stdin, one JSON object per line, answering each with
+one JSON line on stdout (logs go to stderr). The preset (default balanced, see Presets below) loads the drafters
+`eryth drafters` made, if it finds them (docs/design.md, fast exact decoding), unless `--exact-plain`; without any it
+prints one hint line to stderr (`--quiet` silences it).
 
-Status lines on stderr, for a person watching: one when loading starts, one when ready (load time, bits, context,
-KV bits, drafter), one per `generate` (a counter, the tokens in the state, how many of them came from a restored
-snapshot or the state before rather than from `prefill` since then, prefill and decode speed, MTP or prompt-lookup
-acceptance when it drafted, `stop`/`length`/`cancelled`) and one per refused command, e.g.
+Status lines on stderr, for a person watching: one when loading starts (with the preset), one when ready (load time,
+preset, bits, context, KV bits, the default drafter), one per `generate` (a counter, the tokens in the state, how many
+of them came from a restored snapshot or the state before rather than from `prefill` since then, prefill and decode
+speed, MTP or prompt-lookup acceptance when it drafted, `stop`/`length`/`cancelled`) and one per refused command, e.g.
 `[20:51:07] #12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop`.
 On when stderr is a terminal, else off; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1|0`;
 `--quiet` turns them off too. Never on stdout. `eryth server` runs its engine with `ERYTH_LOG=0` and writes its
@@ -24,10 +25,10 @@ engine side around GPU work (command buffer completion), not including the pipe.
 
 | cmd | request fields | reply fields |
 |---|---|---|
-| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `mtp_default` (MTP drafts per pass of a `generate` that asks for neither `mtp` nor `spec`; 0 = plain), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes` |
+| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `mtp_default` (MTP drafts per pass of a greedy `generate` that names no drafter; 0 = none), `mtp_default_sampled` (the same for sampled requests), `dflash` (DFlash drafter loaded), `dflash_default` (DFlash drafts per pass at most of a greedy `generate` that names no drafter), `preset` and `settings` (see Presets below), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes` |
 | `reset` | | clears the live state (`n_tokens` 0) |
 | `prefill` | `ids` (list of int), optional `path` (`batched` or `chunk8`; default by length: under 16 tokens `chunk8`) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
-| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head; absent: `mtp_default`, so `"mtp": 0` asks for plain decoding), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
+| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most, 0-7; greedy only; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
 | `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
 | `truncate` | `n` | only if `n` equals the position of a snapshot or `n_tokens`; otherwise `ok: false` (the delta-net state cannot be rewound arbitrarily) |
@@ -60,6 +61,30 @@ arithmetic (`tools/cache_exact_test.py`, [correctness](correctness.md#prompt-cac
 of every request's prompt (before generation) and keep the newest K. Attention KV snapshots share storage with the
 live KV (copy-on-write by position), so a snapshot of a long context is cheap; the recurrent states are small (fixed
 size per delta layer).
+
+## Presets
+
+`serve --preset fastest|balanced|max-context|exact|none` (default balanced, or `$QW_PRESET`) picks the KV width, the
+context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--dflash` override it. The rules are in
+[design](design.md#presets). `info` reports `preset` (the name) and `settings`, the values it resolved to on this Mac:
+
+| field | meaning |
+|---|---|
+| `kv_bits`, `ctx`, `ctx_auto` | KV width, the real context, whether the engine picked it |
+| `draft`, `draft_max` | what drafts greedy requests (`none`, `mtp`, `dflash`, `lookup`, `auto`) and tokens per pass at most |
+| `draft_sampled_mtp` | MTP drafts per pass for sampled requests (0: none) |
+| `mtp_weights`, `dflash` | file and directory names of the loaded draft weights, or null |
+| `rsplit`, `puniq`, `fast_exact` | exact kernel levers, and whether fast exact decoding is on (false: `exact`, `--exact-plain`) |
+| `exact` | greedy tokens equal plain greedy decoding with the 16-bit KV cache |
+| `fits` | false: the weights do not fit the GPU working set |
+| `overrides` | flags that replaced a preset value |
+| `why` | one sentence each for `draft`, `kv`, `ctx`, `kernels` |
+
+A `generate` that names no drafter (no `spec` above 0, no `mtp`, no `dflash`) drafts as the preset chose: `info`'s
+`mtp_default` or `dflash_default` for greedy requests, `mtp_default_sampled` for sampled ones. `"draft": "none"` decodes
+plainly, as does `"mtp": 0`; `"draft": "preset"` is the default. Every reply says what drafted (`draft`). Greedy tokens
+are the same in every case. Sampled tokens follow the same distribution, but a given `seed` gives different tokens with
+and without MTP drafts.
 
 ## Streaming (v1)
 
@@ -144,8 +169,8 @@ next-token row is written inside `--dump-dir`; without that flag, or with a path
 - **`spec`.** `generate` takes an optional `spec` (0-3, capped at 3 because a verify pass may span at most 4 of
   the 5 delta-state slots). Greedy only; ignored when sampling. Replies add `spec_drafted`, `spec_accepted` and
   `passes`. On thinking-mode text it is about even with plain greedy (which keeps two passes in flight).
-- **`mtp`.** `generate` takes an optional `mtp` (1-3) when the engine was started with `--mtp-weights FILE` (the
-  model's multi-token-prediction head, `tools/mtp_extract.py`). Each pass verifies the next token plus up to `mtp`
+- **`mtp`.** `generate` takes an optional `mtp` (1-3) when the engine has an MTP head (the
+  model's multi-token-prediction head: found by the preset, or `--mtp-weights FILE`). Each pass verifies the next token plus up to `mtp`
   drafts from the MTP head. Greedy keeps the longest prefix the model agrees with; sampled uses speculative sampling,
   so the output follows the model's own distribution. Greedy output is the plain greedy output token for token
   (see [correctness](correctness.md#speculative-decoding)). With both `spec` and `mtp`, `mtp` is used.
