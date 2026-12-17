@@ -9,29 +9,15 @@ hand-written kernels, and a token's whole forward pass runs in one command buffe
 
 ## Features
 
-- **Token streaming.** `eryth server` streams OpenAI server-sent events token by token (reasoning, content, tool
-  calls); a client that disconnects or a stop string stops generation at the next token. Underneath, the engine's
-  serve protocol v1 sends each decoded token as it completes and takes a `cancel` ([docs/protocol.md](docs/protocol.md)).
-- **M5 neural accelerators.** On GPUs with neural accelerators (M5 and later, macOS 26.2+) the prefill matmuls run as
-  Metal 4 tensor ops, on by default; `--no-nax` turns them off. Earlier GPUs keep the simdgroup-matrix kernels
-  unchanged ([docs/design.md](docs/design.md#tensor-op-prefill-m5-and-later)).
-- **MTP speculative decoding.** `--mtp K --mtp-weights FILE` drafts up to 3 tokens per pass with the model's own
-  multi-token-prediction head and verifies them in one pass; greedy output is the plain greedy output token for
-  token, sampled output follows the model's distribution. `tools/mtp_extract.py` makes the head's weights file
-  (the common MLX conversions drop it). Also in serve mode (`"mtp": K`) and in `eryth server`
-  (`--mtp K --mtp-weights FILE`).
-- **DFlash speculative decoding.** `--dflash DIR` drafts with a DFlash 2 block drafter
-  ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), downloaded separately)
-  and verifies the drafts in one pass. The number of drafts adapts every round to what is accepted and what a round
-  costs, down to none; the output is the plain greedy output token for token. With both drafters loaded, 8-bit
-  weights draft with DFlash and 4-bit weights with MTP; `--draft auto` measures both and picks one
-  ([docs/design.md](docs/design.md#dflash-speculative-decoding)).
-- **Exact prompt cache.** The server reuses earlier prompts through engine snapshots, and a cached prompt gives the
-  same logits as a fresh prefill ([docs/correctness.md](docs/correctness.md#prompt-caching)).
-- **8-bit KV cache.** `--kv 8` stores the cache in q8_0, 13,780 bytes per token instead of 23,680.
-- **Per-chip tuning.** `eryth tune --model DIR` (from a source checkout) searches the kernel launch geometry for the
-  GPU it runs on, keeps only knobs that are exact and faster end to end, and writes a profile the engine loads at
-  start; `eryth chip` prints the GPU's key ([docs/design.md](docs/design.md#per-chip-tuning-eryth-tune)).
+- **Lossless speculative decoding.** MTP (`--mtp K --mtp-weights FILE`) or DFlash 2 (`--dflash DIR`); greedy output
+  is identical to plain decoding ([design](docs/design.md#dflash-speculative-decoding)).
+- **Streaming server.** OpenAI-compatible SSE with reasoning and tool calls; disconnect cancels
+  ([protocol](docs/protocol.md)).
+- **M5 neural accelerators.** Prefill runs on Metal 4 tensor ops (M5+, macOS 26.2+); `--no-nax` turns them off.
+- **Exact prompt cache.** Cached prompts give the same logits as a fresh prefill
+  ([correctness](docs/correctness.md#prompt-caching)).
+- **8-bit KV cache.** `--kv 8` cuts cache memory 42%, for longer context.
+- **Per-chip tuning.** `eryth tune` keeps only kernel settings that are exact and faster on your GPU.
 
 ## Performance
 
