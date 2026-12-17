@@ -7,7 +7,7 @@ from pathlib import Path
 from util import MODEL_DIR, needs_model
 
 from cases import CASES
-from qwen4chat import ChatFormat, TemplateError, normalize_messages, template_kwargs
+from backend import ChatFormat, TemplateError, normalize_messages, template_kwargs
 
 REF = json.loads((Path(__file__).parent / "ref.json").read_text())
 

@@ -1,0 +1,8 @@
+[21:10:03] listening on http://127.0.0.1:8197 (loading engine: ~/qwen4-engine/engine/build/qwen4e serve --model ~/qwen4-engine/hf/models--mlx-community--Qwen4-35B-A3B-4bit/snapshots/8f55c0174eea7d6ee46ccaefdc1b59b219800209 --ctx auto)
+[21:10:10] engine ready: {"ok":true,"model":"mlx-community/Qwen4-35B-A3B-4bit","bits":4,"vocab":248320,"ctx":285696,"n_tokens":0,"kv_bits":16,"bk_bits":16,"kv_bytes_per_token":23680,"snapshots":[]}
+[21:10:26] req prompt=1210 cache=0(none) prefill=1210 81t/s gen=43 82.2t/s finish=tool_calls wall=15.5s
+[21:10:27] req prompt=1275 cache=1253(live) prefill=22 128t/s gen=53 82.2t/s finish=stop wall=0.8s
+[21:10:28] req prompt=1350 cache=1328(live) prefill=22 125t/s gen=48 82.0t/s finish=stop wall=0.8s
+[21:10:28] req prompt=39 cache=0(none) prefill=39 197t/s gen=4 82.0t/s finish=stop wall=0.3s
+[21:10:28] req prompt=39 cache=39(p4) prefill=0 0t/s gen=4 82.1t/s finish=stop wall=0.0s
+[21:10:28] req prompt=1210 cache=1210(p1) prefill=0 0t/s gen=43 82.4t/s finish=tool_calls wall=0.5s stream ttft=524.6ms

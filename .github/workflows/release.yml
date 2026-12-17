@@ -12,13 +12,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable  # the server (server-rs) is Rust, linked into the eryth binary
+      - name: versions agree
+        run: |
+          py=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          rs=$(sed -n 's/^version = "\(.*\)"/\1/p' server-rs/Cargo.toml)
+          [ "$py" = "$rs" ] || { echo "pyproject.toml $py != server-rs/Cargo.toml $rs"; exit 1; }
       - run: uv build
       - name: smoke test the wheel
         run: |
           uv venv -q .venv-check
           uv pip install -q --python .venv-check/bin/python dist/*.whl
-          .venv-check/bin/eryth --version
-          .venv-check/bin/eryth server --help >/dev/null
+          .venv-check/bin/eryth --version | grep -F "$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
+          .venv-check/bin/eryth server --help | grep -q -- --model
+          .venv-check/bin/python -m eryth --version
+      - name: server tests against the wheel's binary (mock engine, no GPU)
+        run: |
+          server/setup.sh --no-test
+          cd server/tests && ERYTH_RUST="$GITHUB_WORKSPACE/.venv-check/bin/eryth" \
+            ../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream
       - uses: actions/upload-artifact@v4
         with:
           name: dist

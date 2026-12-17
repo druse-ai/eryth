@@ -1,0 +1,42 @@
+machine: Mac16,7 Apple M4 Pro 10P+4E CPU, 48 GB, macOS 26.7.3, iogpu.wired_limit_mb=40960
+      Chipset Model: Apple M4 Pro
+      Total Number of Cores: 20
+== start 2026-12-16 21:14:37
+21:14  up 21 days, 38 mins, 1 user, load averages: 0.95 0.99 1.05
+System-wide memory free percentage: 88%
+total = 26624.00M  used = 25146.31M  free = 1477.69M  (encrypted)
+PID    COMMAND          %CPU MEM  
+99159  XProtectBridgeSe 0.0  4384K
+99158  CloudTelemetrySe 0.0  4160K
+97866  PerfPowerService 0.0  14M  
+96446  MTLCompilerServi 0.0  12M  
+96441  MTLCompilerServi 0.0  13M  
+96281  CloudTelemetrySe 0.0  5664K
+96280  trustd           0.0  8160K
+96279  sysmond          0.0  1776K
+== between 2026-12-16 21:14:58
+21:14  up 21 days, 38 mins, 1 user, load averages: 1.75 1.17 1.11
+System-wide memory free percentage: 10%
+total = 26624.00M  used = 25362.88M  free = 1261.12M  (encrypted)
+PID    COMMAND          %CPU MEM  
+99159  XProtectBridgeSe 0.0  4384K
+99158  CloudTelemetrySe 0.0  4160K
+97866  PerfPowerService 0.0  14M  
+96446  MTLCompilerServi 0.0  12M  
+96441  MTLCompilerServi 0.0  13M  
+96281  CloudTelemetrySe 0.0  5664K
+96280  trustd           0.0  8192K
+96279  sysmond          0.0  1760K
+== end 2026-12-16 21:15:22
+21:15  up 21 days, 38 mins, 1 user, load averages: 1.64 1.20 1.12
+System-wide memory free percentage: 9%
+total = 26624.00M  used = 25165.62M  free = 1458.38M  (encrypted)
+PID    COMMAND          %CPU MEM  
+99159  XProtectBridgeSe 0.0  4384K
+99158  CloudTelemetrySe 0.0  4208K
+97866  PerfPowerService 0.0  14M  
+96446  MTLCompilerServi 0.0  12M  
+96441  MTLCompilerServi 0.0  13M  
+96281  CloudTelemetrySe 0.0  5648K
+96280  trustd           0.0  8176K
+96279  sysmond          0.0  1728K

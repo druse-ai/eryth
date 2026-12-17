@@ -1,0 +1,8 @@
+[21:14:37] listening on http://127.0.0.1:8197 (loading engine: ~/qwen4-engine/eryth-rust-check/qwen4e-stream serve --model ~/qwen4-engine/hf/models--mlx-community--Qwen4-35B-A3B-4bit/snapshots/8f55c0174eea7d6ee46ccaefdc1b59b219800209 --ctx auto)
+[21:14:44] engine ready: {"ok": true, "model": "mlx-community/Qwen4-35B-A3B-4bit", "bits": 4, "vocab": 248320, "ctx": 285696, "n_tokens": 0, "kv_bits": 16, "bk_bits": 16, "kv_bytes_per_token": 23680, "nax": false, "snapshots": []}
+[21:14:55] req prompt=1210 cache=0(none) prefill=1210 112t/s gen=43 79.6t/s finish=tool_calls wall=11.3s
+[21:14:56] req prompt=1275 cache=1253(live) prefill=22 127t/s gen=53 79.7t/s finish=stop wall=0.8s
+[21:14:57] req prompt=1350 cache=1328(live) prefill=22 124t/s gen=48 80.8t/s finish=stop wall=0.8s
+[21:14:57] req prompt=39 cache=0(none) prefill=39 195t/s gen=4 81.7t/s finish=stop wall=0.3s
+[21:14:57] req prompt=39 cache=39(p4) prefill=0 0t/s gen=4 81.2t/s finish=stop wall=0.1s
+[21:14:58] req prompt=1210 cache=1210(p1) prefill=0 0t/s gen=43 79.8t/s finish=tool_calls wall=0.5s stream ttft=3.9ms

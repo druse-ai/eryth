@@ -5,7 +5,7 @@ import unittest
 from util import MODEL_DIR, needs_model
 
 from cases import TOOLS
-from qwen4chat import ChatFormat, normalize_messages, parse_output
+from backend import ChatFormat, normalize_messages, parse_output
 
 TWO_CALLS = ("I need the listing and the file.</think><tool_call>\n<function=list_dir>\n<parameter=path>\n.\n"
              "</parameter>\n<parameter=recursive>\ntrue\n</parameter>\n<parameter=limit>\n50\n</parameter>\n"
