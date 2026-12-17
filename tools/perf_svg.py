@@ -13,11 +13,13 @@ CHARTS = {
     "docs/perf.svg": {
         "title": "Qwen4-35B-A3B · MacBook Pro, M4 Pro (14-core CPU, 20-core GPU), 48 GB, 4-bit weights",
         "series": [("eryth", "s0"), ("mlx-vlm", "s1"), ("llama.cpp", "s2")],
-        "prompts": ["2K", "16K", "64K"],
+        "prompts": ["2K", "16K", "64K", "128K"],
         "note": "greedy, 128 tokens; llama.cpp: UD-Q4_K_M GGUF, llama-bench",
-        "data": {  # tok/s; None = not measured. llama.cpp: pp2048/16384/65536 and tg128 at those depths
-            "Decode": {"eryth": [79.8, 79.1, 77.1], "mlx-vlm": [57.7, 47.9, 30.9], "llama.cpp": [43.6, 42.4, 38.1]},
-            "Prefill": {"eryth": [740, 674, 648], "mlx-vlm": [386, 586, 619], "llama.cpp": [693, 632, 597]},
+        "data": {  # tok/s; None = not measured. llama.cpp: pp2048/16384/65536/131072 and tg128 at those depths
+            "Decode": {"eryth": [79.8, 79.1, 77.1, 75.0], "mlx-vlm": [57.7, 47.9, 30.9, 20.9],
+                       "llama.cpp": [43.6, 42.4, 38.1, 33.7]},
+            "Prefill": {"eryth": [740, 674, 648, 625], "mlx-vlm": [386, 586, 619, 579],
+                        "llama.cpp": [693, 632, 597, 575]},
         },
     },
     "docs/perf-m4max.svg": {
