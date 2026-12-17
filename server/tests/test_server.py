@@ -243,9 +243,9 @@ class TestHTTP(unittest.TestCase):
         st, models = self.get("/v1/models")
         self.assertEqual(models["data"][0]["id"], MODEL_DIR.name)  # default id: the model dir name
 
-        ts = Path(__file__).resolve().parents[4] / "agent-harness"
-        if not (ts / "agent.py").is_file():
-            self.skipTest("agent harness not found")
+        ts = Path(os.environ.get("AGENT_HARNESS_DIR", ""))  # a directory with an agent.py exposing run_agent
+        if not os.environ.get("AGENT_HARNESS_DIR") or not (ts / "agent.py").is_file():
+            self.skipTest("set AGENT_HARNESS_DIR to a directory with agent.py")
         sys.path.insert(0, str(ts))
         import agent  # noqa: E402
 

@@ -2,7 +2,7 @@
 
 `eryth serve --model <dir> [--ctx N]` loads the model once and reads commands from stdin, one JSON object per
 line, answering each with one JSON line on stdout (logs go to stderr). The OpenAI-compatible server
-(`qwen4/engine/server/`) owns tokenization, the chat template, tool-call and reasoning parsing and the prompt cache;
+(`server/`) owns tokenization, the chat template, tool-call and reasoning parsing and the prompt cache;
 the engine only sees token ids.
 
 All replies carry `"ok": true|false` and, on error, `"error": "<text>"`. Times are milliseconds, measured on the
