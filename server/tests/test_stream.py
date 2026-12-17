@@ -176,9 +176,12 @@ class TestStream(unittest.TestCase):
         for word in ("STOP", "ST", "four"):                       # nothing past the stop, not even part of it
             self.assertNotIn(f'"{word}', raw.replace('"STOP"', ""))
         self.assertNotIn("four", raw)
-        # generation was stopped early (the non-stream path decodes to the end of the script)
-        self.assertLess(last["timings"]["predicted_n"], p["timings"]["predicted_n"])
+        # generation was stopped early at the stop string, streamed or not (the script goes on for 6 more words)
+        n_all = len(ChatFormat(MODEL_DIR).encode(STOPPY))
+        self.assertLess(last["timings"]["predicted_n"], n_all - 2)   # how much less depends on when cancel lands
+        self.assertLess(p["timings"]["predicted_n"], n_all - 2)
         self.assertEqual(last["timings"]["cancelled"], "stop_string")
+        self.assertEqual(p["timings"]["cancelled"], "stop_string")
         self.check_state()
 
     def test_stop_string_split_across_tokens(self):
@@ -255,6 +258,67 @@ class TestStream(unittest.TestCase):
                                                          max_tokens=20))[0])
         self.assertEqual(finish, "length")
         self.assertEqual(last["timings"]["predicted_n"], 20)
+
+    def test_engine_without_streaming(self):
+        # a protocol v0 engine sends no token events: the answer goes out whole at the end, and the stream metrics
+        # that would only measure the server's own parsing are null
+        self.start([THINK, THINK], MOCK_NO_STREAM=1)
+        b = body([{"role": "user", "content": "2+2?"}], tools=None)
+        p = self.plain(b)
+        msg, finish, last = self.merged(self.stream(b)[0])
+        self.same(msg, p["choices"][0]["message"])
+        t = last["timings"]
+        self.assertEqual((t["engine_streamed"], t["ttft_ms"], t["stream_per_second"]), (False, None, None))
+        self.assertGreater(t["predicted_n"], 5)
+
+    def test_engine_streamed_flag(self):
+        self.start([THINK])
+        _, _, last = self.merged(self.stream(body([{"role": "user", "content": "2+2?"}], tools=None))[0])
+        self.assertIs(last["timings"]["engine_streamed"], True)
+        self.assertIsNotNone(last["timings"]["stream_per_second"])
+
+    def test_error_before_first_token_is_plain_json(self):
+        # the engine dies at generate, again after the restart: nothing was streamed, so no 200 went out
+        self.start([], MOCK_DIE_AFTER=5)              # info, reset; reset, prefill, snapshot; generate dies
+        c, r = self.post({**body([{"role": "user", "content": "Hi"}], tools=None), "stream": True})
+        self.assertEqual(r.status, 500)
+        self.assertEqual(r.getheader("Content-Type"), "application/json")
+        self.assertIn("error", json.load(r))
+        c.close()
+
+    def test_invalid_request_is_400_before_streaming(self):
+        self.start([])
+        c, r = self.post({**body([{"role": "user", "content": "Hi"}]), "temperature": "warm", "stream": True})
+        self.assertEqual(r.status, 400)
+        self.assertIn("temperature", json.load(r)["error"]["message"])
+        c.close()
+
+    def test_queue_full_is_503(self):
+        self.start([], max_queue=0)
+        c, r = self.post(body([{"role": "user", "content": "Hi"}]))
+        self.assertEqual(r.status, 503)
+        self.assertIn("busy", json.load(r)["error"]["message"])
+        c.close()
+
+    def test_body_too_large(self):
+        self.start([])
+        s = socket.create_connection(("127.0.0.1", self.port))
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: %d\r\n\r\n{" % (1 << 30))
+        head = s.recv(4096)
+        s.close()
+        self.assertTrue(head.startswith(b"HTTP/1.1 413"), head[:40])
+
+    def test_stop_strings_same_streamed_or_not(self):
+        reply = "x</think>abcdef" + " more" * 40 + "<|im_end|>"
+        self.start([reply] * 6, MOCK_TOKEN_S=0.002, MOCK_STREAM_CHUNKS="1,3,2")
+        for stop in (["bc", "abc"], ["abcdef", "cd"], "f m"):
+            b = body([{"role": "user", "content": "Go."}], tools=None, stop=stop)
+            p = self.plain(b)
+            msg, finish, last = self.merged(self.stream(b)[0])
+            self.same(msg, p["choices"][0]["message"])
+            self.assertEqual(finish, "stop")
+            self.assertEqual(last["timings"]["cancelled"], "stop_string")
 
 
 @needs_model

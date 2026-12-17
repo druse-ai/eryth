@@ -148,9 +148,31 @@ def normalize_messages(messages):
     return out
 
 
+# ---- stop strings ----
+def stop_list(stop):
+    """The request's `stop` (a string, a list of strings, or null) -> the non-empty stop strings."""
+    stop = [stop] if isinstance(stop, str) else (stop or [])
+    return [s for s in stop if isinstance(s, str) and s]
+
+
+def find_stop(text, stops, start=0):
+    """Where `text` is cut for the stop strings: the start of the match that is completed first (earliest end), ties
+    going to the earliest start; -1 if none. That is what token-by-token generation sees, so the streaming parser
+    (which calls this on the growing text) and the non-streaming path (on the whole text) cut at the same place for
+    any chunking. Only matches starting at or after `start` count. Output "abc", stops ["bc", "abc"]: both end at 3,
+    "abc" starts first -> "". Output "abcd", stops ["abcd", "bc"]: "bc" ends first -> "a"."""
+    best = None
+    for s in stops:
+        j = text.find(s, start)
+        if j >= 0 and (best is None or (j + len(s), j) < best):
+            best = (j + len(s), j)
+    return best[1] if best else -1
+
+
 # ---- output parsing ----
-_CALL = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
-_FUNC = re.compile(r"\s*<function=(.*?)>(.*?)(?:</function>|$)", re.S)
+_CALL = re.compile(r"<tool_call>(.*?)(</tool_call>|$)", re.S)
+# a complete function block: <function=NAME> ... </function>, nothing but whitespace around it
+_FUNC = re.compile(r"\s*<function=(.*?)>(.*?)</function>\s*", re.S)
 _PARAM = re.compile(r"<parameter=(.*?)>\r?\n?(.*?)\r?\n?</parameter>", re.S)
 
 
@@ -185,20 +207,25 @@ def _convert(value, typ):
 
 
 def _parse_call(body, types):
-    """One <tool_call> body -> (name, args) or None. XML (the template's format), or the older JSON form."""
-    m = _FUNC.match(body)
+    """One <tool_call> body -> (name, args) or None: left as content. A call must be complete (a closed
+    `<function=...>` holding only closed parameters, or the JSON form), name a tool the request declared (`types`,
+    from _param_types), and have object arguments. XML (the template's format), or the older JSON form."""
+    m = _FUNC.fullmatch(body)
     if m:
         name = m.group(1).strip()
-        ptypes = types.get(name, {})
+        if name not in types or _PARAM.sub("", m.group(2)).strip():
+            return None                                  # undeclared tool, or text that is not a parameter
+        ptypes = types[name]
         args = {k.strip(): _convert(v, ptypes.get(k.strip())) for k, v in _PARAM.findall(m.group(2))}
         return name, args
     try:
         obj = json.loads(body.strip())
-        if isinstance(obj, dict) and "name" in obj:
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"] in types:
             args = obj.get("arguments", obj.get("parameters", {}))
             if isinstance(args, str):
                 args = json.loads(args)
-            return obj["name"], args
+            if isinstance(args, dict):
+                return obj["name"], args
     except (json.JSONDecodeError, ValueError):
         pass
     return None
@@ -207,8 +234,10 @@ def _parse_call(body, types):
 def parse_output(text, thinking, tools=None, finished=True):
     """Generated text (stop token removed) -> (reasoning or None, content, tool_calls list). `thinking`: the
     prompt ended in an open `<think>`, so everything before `</think>` is reasoning (all of it if the model never
-    closed the block). `finished`: the reply ended on a stop token; a cut-off tool call is then left in content
-    rather than returned as a call with broken arguments."""
+    closed the block). `tools`: the request's tools; without them (none sent, or tool_choice "none") no output is
+    a tool call. `finished`: the reply ended on a stop token or stop string; only then may the last call lack its
+    `</tool_call>` (its function block must still be complete). If any call is malformed, undeclared or cut off,
+    every call stays in content as text; otherwise the text around the calls (before, between, after) is content."""
     reasoning = None
     if thinking:
         if "</think>" in text:
@@ -219,12 +248,12 @@ def parse_output(text, thinking, tools=None, finished=True):
         reasoning = reasoning.strip()
     calls = []
     i = text.find("<tool_call>")
-    if i >= 0:
+    if i >= 0 and tools:
         types = _param_types(tools)
         head, rest = text[:i], text[i:]
-        ok = True
+        ok, around, pos = True, [head], 0
         for m in _CALL.finditer(rest):
-            closed = m.group(0).endswith("</tool_call>")
+            closed = bool(m.group(2))
             parsed = _parse_call(m.group(1), types) if (closed or finished) else None
             if parsed is None:
                 ok = False
@@ -232,8 +261,10 @@ def parse_output(text, thinking, tools=None, finished=True):
             name, args = parsed
             calls.append({"id": "call_" + secrets.token_hex(12), "type": "function",
                           "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+            around.append(rest[pos:m.start()])
+            pos = m.end()
         if ok and calls:
-            text = head
+            text = "".join(around) + rest[pos:]
         else:
             calls = []
     return reasoning, text.strip(), calls
@@ -286,17 +317,19 @@ class StreamParser:
     stripped (trailing whitespace) is held back; tool-call markup is never sent as content, each call is sent once
     its `</tool_call>` arrives (or at the end, as parse_output does for a call cut off by the stop token).
 
-    Stop strings: the text is cut at the first occurrence of any of them (as the non-streaming path does) and
+    Stop strings: the text is cut where find_stop() says (the same matcher the non-streaming path uses) and
     `stopped` turns true; the caller then stops generation and calls finish(True).
 
-    One deliberate difference: if a later tool call is malformed after earlier ones were already sent, parse_output
-    would turn every call into content; here the sent calls stay and only the malformed block becomes content."""
+    Tool calls follow parse_output's rules (declared tools only, complete markup, object arguments); text before,
+    between and after the sent calls is content. One deliberate difference: if a later tool call is malformed
+    after earlier ones were already sent, parse_output would turn every call into content; here the sent calls stay
+    and only the malformed block (and what follows it) becomes content."""
 
     def __init__(self, thinking, tools=None, stop=None):
         self.thinking = thinking
         self.types = _param_types(tools)
-        stop = [stop] if isinstance(stop, str) else (stop or [])
-        self.stops = [s for s in stop if isinstance(s, str) and s]
+        self.tools_on = bool(tools)   # as parse_output: without tools no text is a tool call
+        self.stops = stop_list(stop)
         self.raw = ""             # decoded text, cut at a stop string once one is seen
         self.stopped = False
         self.searched = 0         # raw[:searched] holds no stop string
@@ -306,6 +339,7 @@ class StreamParser:
         self.content = ""
         self.calls = []
         self.call_end = 0         # in the tool-call tail: end of the last sent call
+        self.between = ""         # in the tool-call tail: the text between the sent calls (content)
         self.broken = None        # in the tool-call tail: start of a malformed call (content from there on)
         self.done = False
 
@@ -314,10 +348,9 @@ class StreamParser:
             return []
         self.raw += piece
         if self.stops:
-            start = max(0, self.searched - max(len(s) for s in self.stops) + 1)
-            hits = [j for j in (self.raw.find(s, start) for s in self.stops) if j >= 0]
-            if hits:
-                self.raw = self.raw[:min(hits)]
+            j = find_stop(self.raw, self.stops, max(0, self.searched - max(len(s) for s in self.stops) + 1))
+            if j >= 0:
+                self.raw = self.raw[:j]
                 self.stopped = True
             self.searched = len(self.raw)
         return self._emit(final=False, finished=False)
@@ -356,15 +389,15 @@ class StreamParser:
             out += self._delta("reasoning_content", "reasoning", r.strip())
         if rest is None:
             return out
-        i = rest.find("<tool_call>")
+        i = rest.find("<tool_call>") if self.tools_on else -1
         if i < 0:
-            src = rest if final else rest[:len(rest) - _partial(rest, "<tool_call>")]
+            src = rest if final or not self.tools_on else rest[:len(rest) - _partial(rest, "<tool_call>")]
             return out + self._delta("content", "content", src.strip())
         head, tail = rest[:i], rest[i:]
         new_calls = []
         if self.broken is None and (final or tail.find("</tool_call>", self.call_end) >= 0):
             for m in _CALL.finditer(tail, self.call_end):
-                closed = m.group(0).endswith("</tool_call>")
+                closed = bool(m.group(2))
                 if not closed and not final:
                     break                                 # still arriving
                 parsed = _parse_call(m.group(1), self.types) if (closed or finished) else None
@@ -376,8 +409,13 @@ class StreamParser:
                         "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
                 new_calls.append({"index": len(self.calls), **call})
                 self.calls.append(call)
+                self.between += tail[self.call_end:m.start()]
                 self.call_end = m.end()
-        src = head if self.broken is None else head + tail[self.broken:]
+        after = tail[self.call_end:]                      # after the last sent call (all of it once one is broken)
+        if self.broken is None and not final:             # held back from a next call on (or what may become one)
+            j = after.find("<tool_call>")
+            after = after[:j] if j >= 0 else after[:len(after) - _partial(after, "<tool_call>")]
+        src = head + self.between + after
         out += self._delta("content", "content", src.strip())
         if new_calls:
             out.append({"tool_calls": new_calls})

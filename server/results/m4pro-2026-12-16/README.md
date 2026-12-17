@@ -7,9 +7,11 @@ other under the GPU lock. `../../chat_check.py --stream` drove both: a greedy th
 thinking-off question and its retry, and turn 1 again streamed.
 
 - `engine-v0/`: the engine without streaming (the existing engine build) and the v0 Python server; the Rust server
-  falls back to one catch-up at the end of a streamed request.
-- `engine-v1/`: an engine with protocol v1 (token events, cancel) built from the upstream tree, and this branch's
-  Python server (`run.sh` is that run's driver).
+  falls back to one catch-up at the end of a streamed request. In that run the streamed row's `ttft_ms` and
+  `stream_per_second` (e.g. 827,586 tok/s in `rust.jsonl`) time the server's own catch-up at the end, not the
+  engine; the server now reports both as null with `engine_streamed: false` when the engine sends no token events.
+- `engine-v1/`: an engine with protocol v1 (token events, cancel) built from a newer development tree, not the
+  engine in this branch (which is v0), and this branch's Python server (`run.sh` is that run's driver).
 
 Result: identical greedy answers (reasoning, content, tool calls, finish) for all 6 requests in both runs, the same
 cache sources and cached-token counts, timings on every reply; streamed turn 1 equals the plain one (v1: 20 SSE

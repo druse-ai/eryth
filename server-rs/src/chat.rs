@@ -215,12 +215,12 @@ impl ChatFormat {
         })
     }
 
-    pub fn encode(&self, text: &str) -> Vec<u32> {
-        self.tok.encode(text, false).map(|e| e.get_ids().to_vec()).unwrap_or_default()
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        self.tok.encode(text, false).map(|e| e.get_ids().to_vec()).map_err(|e| format!("tokenizer: encode: {e}"))
     }
 
-    pub fn decode(&self, ids: &[u32]) -> String {
-        self.tok.decode(ids, false).unwrap_or_default()
+    pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
+        self.tok.decode(ids, false).map_err(|e| format!("tokenizer: decode: {e}"))
     }
 }
 
@@ -320,6 +320,32 @@ pub fn normalize_messages(messages: &[Value]) -> Result<Vec<Value>, TemplateErro
     Ok(out)
 }
 
+// ---- stop strings ----
+
+/// The request's `stop` (a string, a list of strings, or null) -> the non-empty stop strings.
+pub fn stop_list(stop: Option<&Value>) -> Vec<String> {
+    let v: Vec<String> = match stop {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => vec![],
+    };
+    v.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+/// Where `text` is cut for the stop strings: the start (byte offset) of the match that is completed first (earliest
+/// end), ties going to the earliest start; None if none. That is what token-by-token generation sees, so the
+/// streaming parser (on the growing text) and the non-streaming path (on the whole text) cut at the same place for
+/// any chunking. Only matches starting at or after byte `start` count. Output "abc", stops ["bc", "abc"]: both end
+/// at 3, "abc" starts first -> "". Output "abcd", stops ["abcd", "bc"]: "bc" ends first -> "a".
+pub fn find_stop(text: &str, stops: &[String], start: usize) -> Option<usize> {
+    let start = floor_boundary(text, start);
+    stops
+        .iter()
+        .filter_map(|s| text[start..].find(s.as_str()).map(|j| (j + start + s.len(), j + start)))
+        .min()
+        .map(|(_, j)| j)
+}
+
 // ---- output parsing ----
 
 struct Patterns {
@@ -334,7 +360,8 @@ fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| Patterns {
         call: Regex::new(r"(?s)<tool_call>(.*?)(</tool_call>|\n?\z)").unwrap(),
-        func: Regex::new(r"(?s)\A[\s\x1c-\x1f]*<function=(.*?)>(.*?)(?:</function>|\n?\z)").unwrap(),
+        // a complete function block, nothing but whitespace around it (Python: _FUNC.fullmatch)
+        func: Regex::new(r"(?s)\A[\s\x1c-\x1f]*<function=(.*?)>(.*?)</function>[\s\x1c-\x1f]*\z").unwrap(),
         param: Regex::new(r"(?s)<parameter=(.*?)>\r?\n?(.*?)\r?\n?</parameter>").unwrap(),
     })
 }
@@ -388,13 +415,17 @@ fn convert(value: &str, typ: &Value) -> Value {
     .unwrap_or_else(|| Value::String(value.into()))
 }
 
-/// One <tool_call> body -> (name, args) or None. XML (the template's format), or the older JSON form.
+/// One <tool_call> body -> (name, args) or None: left as content. A call must be complete (a closed
+/// `<function=...>` holding only closed parameters, or the JSON form), name a tool the request declared (`types`),
+/// and have object arguments. XML (the template's format), or the older JSON form.
 fn parse_call(body: &str, types: &ParamTypes) -> Option<(Value, Value)> {
     let p = patterns();
     if let Some(m) = p.func.captures(body) {
         let name = py::strip(&m[1]).to_string();
-        let empty = Map::new();
-        let ptypes = types.get(&name).unwrap_or(&empty);
+        let ptypes = types.get(&name)?; // undeclared tool
+        if !py::strip(&p.param.replace_all(&m[2], "")).is_empty() {
+            return None; // text in the function block that is not a parameter
+        }
         let mut args = Map::new();
         for pm in p.param.captures_iter(&m[2]) {
             let k = py::strip(&pm[1]).to_string();
@@ -405,12 +436,12 @@ fn parse_call(body: &str, types: &ParamTypes) -> Option<(Value, Value)> {
     }
     let obj: Value = serde_json::from_str(py::strip(body)).ok()?;
     let o = obj.as_object()?;
-    let name = o.get("name")?.clone();
+    let name = o.get("name")?.as_str().filter(|n| types.contains_key(*n))?.to_string();
     let mut args = o.get("arguments").or_else(|| o.get("parameters")).cloned().unwrap_or_else(|| json!({}));
     if let Value::String(s) = &args {
         args = serde_json::from_str(s).ok()?;
     }
-    Some((name, args))
+    args.is_object().then_some((Value::String(name), args))
 }
 
 pub struct Parsed {
@@ -428,8 +459,10 @@ pub fn random_hex(n_bytes: usize) -> String {
 
 /// Generated text (stop token removed) -> (reasoning or None, content, tool_calls). `thinking`: the prompt ended
 /// in an open `<think>`, so everything before `</think>` is reasoning (all of it if the model never closed the
-/// block). `finished`: the reply ended on a stop token; a cut-off tool call is then left in content rather than
-/// returned as a call with broken arguments.
+/// block). `tools`: the request's tools; without them (none sent, or tool_choice "none") no output is a tool call.
+/// `finished`: the reply ended on a stop token or stop string; only then may the last call lack its `</tool_call>`
+/// (its function block must still be complete). If any call is malformed, undeclared or cut off, every call stays in
+/// content as text; otherwise the text around the calls (before, between, after) is content.
 pub fn parse_output(text: &str, thinking: bool, tools: Option<&Value>, finished: bool) -> Parsed {
     let mut reasoning = None;
     let mut text = text.to_string();
@@ -444,10 +477,13 @@ pub fn parse_output(text: &str, thinking: bool, tools: Option<&Value>, finished:
         text = rest;
     }
     let mut calls = Vec::new();
-    if let Some(i) = text.find("<tool_call>") {
+    let tools_on = tools.map(py::truthy).unwrap_or(false);
+    if let Some(i) = text.find("<tool_call>").filter(|_| tools_on) {
         let types = param_types(tools);
         let (head, rest) = text.split_at(i);
         let mut ok = true;
+        let mut around = head.to_string();
+        let mut pos = 0;
         for m in patterns().call.captures_iter(rest) {
             let closed = &m[2] == "</tool_call>";
             let parsed = if closed || finished { parse_call(&m[1], &types) } else { None };
@@ -457,9 +493,13 @@ pub fn parse_output(text: &str, thinking: bool, tools: Option<&Value>, finished:
             };
             calls.push(json!({"id": format!("call_{}", random_hex(12)), "type": "function",
                               "function": {"name": name, "arguments": py::dumps(&args)}}));
+            let whole = m.get(0).unwrap();
+            around.push_str(&rest[pos..whole.start()]);
+            pos = whole.end();
         }
         if ok && !calls.is_empty() {
-            text = head.to_string();
+            around.push_str(&rest[pos..]);
+            text = around;
         } else {
             calls.clear();
         }
@@ -489,28 +529,28 @@ fn tail_after(new: &str, prev: &str) -> String {
 }
 
 impl IncrementalDecoder {
-    pub fn add(&mut self, fmt: &ChatFormat, ids: &[u32]) -> String {
+    pub fn add(&mut self, fmt: &ChatFormat, ids: &[u32]) -> Result<String, String> {
         self.ids.extend_from_slice(ids);
         if self.read == self.ids.len() {
-            return String::new();
+            return Ok(String::new());
         }
-        let prev = fmt.decode(&self.ids[self.prefix..self.read]);
-        let new = fmt.decode(&self.ids[self.prefix..]);
+        let prev = fmt.decode(&self.ids[self.prefix..self.read])?;
+        let new = fmt.decode(&self.ids[self.prefix..])?;
         if new.chars().count() > prev.chars().count() && !new.ends_with('\u{FFFD}') {
             self.prefix = self.read;
             self.read = self.ids.len();
-            return tail_after(&new, &prev);
+            return Ok(tail_after(&new, &prev));
         }
-        String::new()
+        Ok(String::new())
     }
 
     /// End of output: whatever is held back (an incomplete character stays U+FFFD, as in a full decode).
-    pub fn flush(&mut self, fmt: &ChatFormat) -> String {
-        let prev = fmt.decode(&self.ids[self.prefix..self.read]);
-        let new = fmt.decode(&self.ids[self.prefix..]);
+    pub fn flush(&mut self, fmt: &ChatFormat) -> Result<String, String> {
+        let prev = fmt.decode(&self.ids[self.prefix..self.read])?;
+        let new = fmt.decode(&self.ids[self.prefix..])?;
         self.prefix = self.ids.len();
         self.read = self.ids.len();
-        tail_after(&new, &prev)
+        Ok(tail_after(&new, &prev))
     }
 }
 
@@ -540,15 +580,21 @@ fn floor_boundary(s: &str, mut i: usize) -> usize {
 /// call is sent once its `</tool_call>` arrives (or at the end, as parse_output does for a call cut off by the stop
 /// token).
 ///
-/// Stop strings: the text is cut at the first occurrence of any of them (as the non-streaming path does) and
+/// Stop strings: the text is cut where find_stop() says (the same matcher the non-streaming path uses) and
 /// `stopped` turns true; the caller then stops generation and calls finish(true).
 ///
-/// One deliberate difference: if a later tool call is malformed after earlier ones were already sent,
-/// parse_output would turn every call into content; here the sent calls stay and only the malformed block
-/// becomes content.
+/// Tool calls follow parse_output's rules (declared tools only, complete markup, object arguments); text before,
+/// between and after the sent calls is content. One deliberate difference: if a later tool call is malformed after
+/// earlier ones were already sent, parse_output would turn every call into content; here the sent calls stay and
+/// only the malformed block (and what follows it) becomes content.
+///
+/// Cost: every feed() re-derives the targets from the whole text so far (strip, tag search, prefix compare), so a
+/// stream is quadratic in its length in memory traffic (a few copies of the output per token); fine at agent
+/// reply lengths, not optimized.
 pub struct StreamParser {
     pub thinking: bool,
     types: ParamTypes,
+    tools_on: bool, // as parse_output: without tools no text is a tool call
     stops: Vec<String>,
     pub raw: String, // decoded text, cut at a stop string once one is seen
     pub stopped: bool,
@@ -559,6 +605,7 @@ pub struct StreamParser {
     pub content: String,
     pub calls: Vec<Value>,
     call_end: usize,       // in the tool-call tail: end of the last sent call
+    between: String,       // in the tool-call tail: the text between the sent calls (content)
     broken: Option<usize>, // in the tool-call tail: start of a malformed call (content from there on)
     done: bool,
 }
@@ -567,15 +614,11 @@ pub type Deltas = Vec<Value>;
 
 impl StreamParser {
     pub fn new(thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> StreamParser {
-        let stops = match stop {
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-            _ => vec![],
-        };
         StreamParser {
             thinking,
             types: param_types(tools),
-            stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
+            tools_on: tools.map(py::truthy).unwrap_or(false),
+            stops: stop_list(stop),
             raw: String::new(),
             stopped: false,
             searched: 0,
@@ -585,6 +628,7 @@ impl StreamParser {
             content: String::new(),
             calls: vec![],
             call_end: 0,
+            between: String::new(),
             broken: None,
             done: false,
         }
@@ -597,9 +641,7 @@ impl StreamParser {
         self.raw.push_str(piece);
         if !self.stops.is_empty() {
             let maxlen = self.stops.iter().map(|s| s.len()).max().unwrap_or(0);
-            let start = floor_boundary(&self.raw, (self.searched + 1).saturating_sub(maxlen));
-            let hit = self.stops.iter().filter_map(|s| self.raw[start..].find(s.as_str()).map(|j| j + start)).min();
-            if let Some(j) = hit {
+            if let Some(j) = find_stop(&self.raw, &self.stops, (self.searched + 1).saturating_sub(maxlen)) {
                 self.raw.truncate(j);
                 self.stopped = true;
             }
@@ -665,8 +707,8 @@ impl StreamParser {
             out.extend(delta("reasoning_content", &mut self.reasoning, target)?);
         }
         let Some(rest) = rest else { return Ok(out) };
-        let Some(i) = rest.find("<tool_call>") else {
-            let src = if fin { rest } else { &rest[..rest.len() - partial(rest, "<tool_call>")] };
+        let Some(i) = rest.find("<tool_call>").filter(|_| self.tools_on) else {
+            let src = if fin || !self.tools_on { rest } else { &rest[..rest.len() - partial(rest, "<tool_call>")] };
             out.extend(delta("content", &mut self.content, py::strip(src).to_string())?);
             return Ok(out);
         };
@@ -694,14 +736,21 @@ impl StreamParser {
                 indexed.extend(call.as_object().unwrap().clone());
                 new_calls.push(Value::Object(indexed));
                 self.calls.push(call);
+                self.between.push_str(&tail[self.call_end..whole.start()]);
                 self.call_end = whole.end();
                 pos = whole.end();
             }
         }
-        let src = match self.broken {
-            None => head.to_string(),
-            Some(b) => format!("{head}{}", &tail[b..]),
-        };
+        // after the last sent call (all of it once one is broken); held back from a next call on (or what may
+        // become one) while the output is still arriving
+        let mut after = &tail[self.call_end.min(tail.len())..];
+        if self.broken.is_none() && !fin {
+            after = match after.find("<tool_call>") {
+                Some(j) => &after[..j],
+                None => &after[..after.len() - partial(after, "<tool_call>")],
+            };
+        }
+        let src = format!("{head}{}{after}", self.between);
         out.extend(delta("content", &mut self.content, py::strip(&src).to_string())?);
         if !new_calls.is_empty() {
             out.push(json!({"tool_calls": new_calls}));
@@ -724,4 +773,34 @@ fn delta(key: &str, sent: &mut String, target: String) -> Result<Option<Value>, 
     }
     // cannot happen for monotone targets; never resend, never drop silently
     Err(format!("AssertionError: stream {key} diverged"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stops(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn find_stop_earliest_completed_match() {
+        assert_eq!(find_stop("abc", &stops(&["bc", "abc"]), 0), Some(0));
+        assert_eq!(find_stop("abcd", &stops(&["abcd", "bc"]), 0), Some(1));
+        assert_eq!(find_stop("abc", &stops(&["zz"]), 0), None);
+    }
+
+    #[test]
+    fn tool_calls_need_declared_tools_and_complete_markup() {
+        let tools = json!([{"type": "function", "function": {"name": "ls", "parameters": {"properties": {}}}}]);
+        let call = "<tool_call>\n<function=ls>\n</function>\n</tool_call>";
+        assert_eq!(parse_output(call, false, Some(&tools), true).calls.len(), 1);
+        assert!(parse_output(call, false, None, true).calls.is_empty()); // no tools / tool_choice none
+        let other = call.replace("=ls", "=rm");
+        assert!(parse_output(&other, false, Some(&tools), true).calls.is_empty()); // undeclared
+        let cut = "<tool_call>\n<function=ls>\n<parameter=a>\nx";
+        assert!(parse_output(cut, false, Some(&tools), true).calls.is_empty()); // incomplete at the stop token
+        let p = parse_output(&format!("{call} after"), false, Some(&tools), true);
+        assert_eq!(p.content, "after"); // text after a call is kept
+    }
 }

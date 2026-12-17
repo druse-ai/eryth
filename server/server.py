@@ -12,7 +12,21 @@ never sent as content); then a chunk with finish_reason, with stream_options.inc
 choices and `usage`, llama-server-style `timings` on the last chunk, and `data: [DONE]`. Text is detokenized
 incrementally without splitting UTF-8 characters and held back while it could still become a stop string or a tag;
 the deltas add up to the non-streaming answer. A client that disconnects stops generation at the next token (the
-engine's `cancel`); the engine keeps every token it generated, so the prompt cache stays exact.
+engine's `cancel`); the engine keeps every token it generated and the server knows them, so its cache bookkeeping
+stays in step. The HTTP 200 and SSE headers go out with the first generated token (or the final reply), so any error
+before that is a plain JSON error with its status. Token-by-token streaming needs an engine with protocol v1 (token
+events); with an older engine the whole answer is sent at the end and `ttft_ms`/`stream_per_second` are null
+(`engine_streamed` false).
+
+Stop strings cut the text at the match that completes first (qwen4chat.find_stop, the same in both modes) and stop
+the engine there (a streamed generate and `cancel`, also for non-streaming requests). usage.completion_tokens counts
+the tokens up to the one that completed the stop string; timings.predicted_n counts what the engine computed.
+
+Tool calls are only parsed when the request has tools (and tool_choice is not "none"), name a declared tool, are
+complete and have object arguments; anything else stays content.
+
+Sampling fields are checked before queueing: a malformed value is HTTP 400. null means "not set" (the default; a
+random seed for seed).
 
 The server owns the chat template, tokenization, reasoning/tool-call parsing and the prompt cache; the engine
 (PROTOCOL.md) only sees token ids. Requests run one at a time, in arrival order.
@@ -22,6 +36,7 @@ cache_ms, wall_ms, cache source).
 """
 import argparse
 import json
+import math
 import queue
 import random
 import select
@@ -35,8 +50,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from engine import Engine, EngineDied, EngineError, PromptCache
-from qwen4chat import (ChatFormat, IncrementalDecoder, StreamParser, TemplateError, normalize_messages, parse_output,
-                       template_kwargs, thinking_on)
+from qwen4chat import (ChatFormat, IncrementalDecoder, StreamParser, TemplateError, find_stop, normalize_messages,
+                       parse_output, stop_list, template_kwargs, thinking_on)
+
+MAX_BODY = 64 << 20       # request body bytes (a 1M-token prompt is ~4-8 MB of JSON)
+MAX_BACKLOG = 1 << 16     # SSE deltas waiting for a client that does not read: beyond this, generation stops
 
 
 class HTTPError(Exception):
@@ -52,7 +70,9 @@ class ClientGone(Exception):
 class Stream:
     """One streaming request on the worker side: engine token events -> text pieces -> OpenAI deltas, put on `q`
     for the HTTP handler as ("start", info), ("delta", delta) items (the worker then puts ("end", resp) or
-    ("error", exc)). `cancel` is set by the handler when the client goes away."""
+    ("error", exc)). "start" goes out with the first generated token (or before the final reply), so the handler
+    commits the 200 only then. `cancel` is set by the handler when the client goes away. With q None it only
+    watches for stop strings (a non-streaming request with `stop`): nothing is sent."""
 
     def __init__(self, fmt, q, cancel, thinking, tools, stop):
         self.fmt, self.q, self.cancel = fmt, q, cancel
@@ -62,46 +82,63 @@ class Stream:
         self.id = "chatcmpl-" + uuid.uuid4().hex[:24]
         self.created = int(time.time())
         self.text = ""            # everything decoded (before any stop-string cut)
-        self.n_ids = 0            # generated ids seen in events, the stop token included
+        self.n_ids = 0            # generated ids seen (events and catch-up), the stop token included
+        self.n_emitted = 0        # ids up to the stop token or the one that completed a stop string
+        self.n_events = 0         # token events from the engine (0: it does not stream)
+        self.n_event_ids = 0      # ids that came in token events
         self.ended = False        # a stop token arrived: nothing after it is text
         self.started = False
+        self.backlog = False      # the client stopped reading: generation was stopped
         self.t_first = None       # first token event (time.time())
         self.n_deltas = 0
 
     def start(self):
-        self.started = True
-        self.q.put(("start", {"id": self.id, "created": self.created}))
+        if not self.started and self.q is not None:
+            self.started = True
+            self.q.put(("start", {"id": self.id, "created": self.created}))
 
     def put(self, deltas):
+        if self.q is None or not deltas:
+            return
+        self.start()
         for d in deltas:
             self.n_deltas += 1
             self.q.put(("delta", d))
+        if self.q.qsize() > MAX_BACKLOG and not self.backlog:
+            log(f"stream: client not reading ({self.q.qsize()} deltas waiting), stopping generation")
+            self.backlog = True
 
-    def add(self, ids):
+    def add(self, ids, event=True):
         self.n_ids += len(ids)
-        if self.t_first is None and ids:
-            self.t_first = time.time()
-        if self.ended or self.parser.stopped:
-            return
-        for k, t in enumerate(ids):
+        if event and ids:
+            self.n_events += 1
+            self.n_event_ids += len(ids)
+            if self.t_first is None:
+                self.t_first = time.time()
+                self.start()
+        for t in ids:                         # one id at a time: n_emitted knows which token completed a stop
+            if self.ended or self.parser.stopped:
+                return
+            self.n_emitted += 1
             if t in self.stop_ids:
-                ids, self.ended = ids[:k], True
-                break
-        piece = self.dec.add(ids)
-        self.text += piece
-        self.put(self.parser.feed(piece))
+                self.ended = True
+                return
+            piece = self.dec.add([t])
+            if piece:
+                self.text += piece
+                self.put(self.parser.feed(piece))
 
     def on_event(self, ev):
-        """Engine event -> True to stop generation (client gone, or a stop string was hit)."""
+        """Engine event -> True to stop generation (client gone or not reading, or a stop string was hit)."""
         if ev.get("event") == "token":
             self.add(ev.get("ids") or [])
-        return self.cancel.is_set() or self.parser.stopped
+        return (self.cancel is not None and self.cancel.is_set()) or self.backlog or self.parser.stopped
 
     def finish(self, gen_ids, out_ids, finished):
         """The engine's reply is in: catch up on ids no event carried (an engine without streaming), flush the held
         text and check it against a full decode. Returns (out_text, reasoning, content, calls, stopped_on_str)."""
         if self.n_ids < len(gen_ids):
-            self.add(list(gen_ids[self.n_ids:]))
+            self.add(list(gen_ids[self.n_ids:]), event=False)
         if not self.parser.stopped:
             piece = self.dec.flush()
             self.text += piece
@@ -117,6 +154,23 @@ class Stream:
         return p.raw, (p.reasoning if p.thinking else None), p.content, p.calls, p.stopped
 
 
+def _number(body, k, lo=None, hi=None, integer=False):
+    """body[k] checked: None when absent or null, else a finite number (an int if `integer`) in [lo, hi]."""
+    v = body.get(k)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise HTTPError(400, f"{k} must be {'an integer' if integer else 'a number'}, got {json.dumps(v)[:60]}")
+    if integer:
+        if isinstance(v, float) and not v.is_integer():
+            raise HTTPError(400, f"{k} must be an integer, got {v}")
+        v = int(v)
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        rng = f"between {lo} and {hi}" if hi is not None else f"at least {lo}"
+        raise HTTPError(400, f"{k} must be {rng}, got {v}")
+    return v
+
+
 class Server:
     def __init__(self, a):
         self.a = a
@@ -124,9 +178,12 @@ class Server:
         self.fmt = ChatFormat(a.model)
         extra = (["--kv", str(a.kv)] if getattr(a, "kv", None) else []) + (shlex.split(a.engine_args) if a.engine_args else [])
         self.engine = Engine(shlex.split(a.engine), a.model, a.ctx, log=a.engine_log, extra=extra)
-        self.cache = PromptCache(self.engine, keep=a.snapshots, max_bytes=int(a.snapshot_gb * 1e9))
+        self.cache = PromptCache(self.engine, keep=a.snapshots, max_bytes=int(a.snapshot_gb * 1e9),
+                                 cache_generated=getattr(a, "cache_generated", False))
+        self.max_queue = getattr(a, "max_queue", 64)
         self.ready = False
         self.info = {}
+        self.engine_streams = None          # protocol v1 token events: True/False from info, None = not known yet
         self.restarts = 0
         self.jobs = queue.Queue()
         self.stats_log = open(a.stats_log, "a") if a.stats_log else None
@@ -136,9 +193,15 @@ class Server:
     def start_engine(self):
         self.ready = False
         self.engine.start()
+        self.cache.clear()
         self.info = self.engine.call("info")          # answers once the model is loaded
         self.ctx = int(self.info["ctx"])
-        self.cache.clear()
+        # capabilities: "stream" (or "protocol" >= 1) says whether generate sends token events; an engine that says
+        # neither is found out at its first streamed generate
+        caps = self.info.get("stream")
+        if caps is None and self.info.get("protocol") is not None:
+            caps = int(self.info["protocol"]) >= 1
+        self.engine_streams = caps if caps is None else bool(caps)
         for name in self.info.get("snapshots") or []:  # a fresh engine has none; don't trust leftovers
             self.engine.call("drop", name=name)
         self.engine.call("reset")
@@ -186,19 +249,38 @@ class Server:
 
     # ---- one request ----
     def sampling(self, body):
+        """The request's sampling fields, checked (HTTPError 400). null = not set: the model's generation_config
+        default, a random seed."""
         g = self.fmt.gen_config
-        s = {"temperature": body.get("temperature", g.get("temperature", 1.0)),
-             "top_p": body.get("top_p", g.get("top_p", 1.0)),
-             "top_k": body.get("top_k", g.get("top_k", 0)),
-             "min_p": body.get("min_p", 0.0),
-             "seed": body.get("seed", random.randrange(2**31))}
-        for k in ("temperature", "top_p", "min_p"):
-            s[k] = float(s[k] if s[k] is not None else 0.0)
-        s["top_k"] = int(s["top_k"] or 0)
-        s["seed"] = int(s["seed"])
+
+        def pick(k, dflt, **kw):
+            v = _number(body, k, **kw)
+            return dflt if v is None else v
+        s = {"temperature": float(pick("temperature", g.get("temperature", 1.0), lo=0)),
+             "top_p": float(pick("top_p", g.get("top_p", 1.0), lo=0, hi=1)),
+             "top_k": max(0, pick("top_k", g.get("top_k", 0), lo=-1, integer=True)),   # 0 and -1: off
+             "min_p": float(pick("min_p", 0.0, lo=0, hi=1))}
+        seed = _number(body, "seed", integer=True)
+        s["seed"] = random.randrange(2**31) if seed is None else seed % (1 << 53)  # the engine reads a JSON double
         if self.a.spec:
             s["spec"] = self.a.spec
         return s
+
+    def check(self, body):
+        """Everything about a request that can be checked without the engine (HTTPError 400); run before queueing
+        and again in complete(). -> (sampling, requested max tokens or None, stop strings)."""
+        key = "max_completion_tokens" if body.get("max_completion_tokens") is not None else "max_tokens"
+        req_max = _number(body, key, lo=-1, integer=True)
+        if req_max == 0:
+            raise HTTPError(400, f"{key} must be at least 1 (or -1 for no limit), got 0")
+        stop = body.get("stop")
+        if stop is not None and not isinstance(stop, str) and not (
+                isinstance(stop, list) and all(isinstance(x, str) for x in stop)):
+            raise HTTPError(400, "stop must be a string or a list of strings")
+        kw = body.get("chat_template_kwargs")
+        if kw is not None and not isinstance(kw, dict):
+            raise HTTPError(400, "chat_template_kwargs must be an object")
+        return self.sampling(body), (None if req_max in (None, -1) else req_max), stop_list(stop)
 
     def complete(self, body, stream=None):
         """One chat completion. stream: (queue, cancel event) from submit_stream, or None."""
@@ -208,8 +290,9 @@ class Server:
         msgs = body.get("messages")
         if not isinstance(msgs, list) or not msgs:
             raise HTTPError(400, "messages must be a non-empty list")
+        samp, req_max, stops = self.check(body)
         tools = body.get("tools") or None
-        if body.get("tool_choice") == "none":
+        if body.get("tool_choice") == "none":  # the model sees no tools and no output becomes a tool call
             tools = None
         kw = template_kwargs(body)
         try:
@@ -224,22 +307,21 @@ class Server:
             raise HTTPError(400, f"the request exceeds the available context size ({len(prompt)} tokens, "
                                  f"n_ctx {self.ctx}), try increasing it", "exceed_context_size_error")
         room = self.ctx - len(prompt)
-        req_max = body.get("max_completion_tokens", body.get("max_tokens"))
-        max_tokens = room if req_max is None or int(req_max) < 0 else min(int(req_max), room)
-        samp = self.sampling(body)
+        max_tokens = room if req_max is None else min(req_max, room)
         st = None
         if stream is not None:
-            st = Stream(self.fmt, *stream, thinking_on(kw), tools, body.get("stop"))
+            st = Stream(self.fmt, *stream, thinking_on(kw), tools, stops)
+        elif stops and self.engine_streams is not False:
+            # non-streaming with stop strings: stream from the engine anyway, to stop it at the stop string
+            st = Stream(self.fmt, None, None, thinking_on(kw), tools, stops)
         for attempt in (0, 1):
             try:
                 load = self.cache.load(prompt)
                 if st is None:
                     gen = self.engine.call("generate", max_tokens=max_tokens, stop_ids=self.fmt.stop_ids, **samp)
                 else:
-                    if st.cancel.is_set():        # gone during prefill: the live state is the prompt, as cached
+                    if st.cancel is not None and st.cancel.is_set():  # gone during prefill: the state is the prompt
                         raise ClientGone()
-                    if not st.started:
-                        st.start()
                     gen = self.engine.call_stream("generate", st.on_event, max_tokens=max_tokens,
                                                   stop_ids=self.fmt.stop_ids, stream=True, **samp)
                 break
@@ -258,20 +340,27 @@ class Server:
         ids = list(gen["ids"])
         hit_stop = bool(ids) and ids[-1] in self.fmt.stop_ids
         out_ids = ids[:-1] if hit_stop else ids
-        if st is None:
+        if st is not None and ids and st.n_events == 0 and self.engine_streams is not False:
+            log("engine sent no token events: it does not stream (protocol v0); answers are sent whole")
+            self.engine_streams = False
+        n_emitted = len(ids)
+        if stream is None:
             out_text = self.fmt.decode(out_ids)
-            stops = body.get("stop")
-            stopped_on_str = False
-            for s in ([stops] if isinstance(stops, str) else stops or []):
-                j = out_text.find(s)
-                if s and j >= 0:
-                    out_text, stopped_on_str = out_text[:j], True
+            j = find_stop(out_text, stops)
+            stopped_on_str = j >= 0
+            if stopped_on_str:
+                out_text = out_text[:j]
+                if st is None:                    # find the token that completed the stop string
+                    st = Stream(self.fmt, None, None, thinking_on(kw), tools, stops)
+                st.add(ids[st.n_ids:], event=False)
+                n_emitted = st.n_emitted
             finished = gen.get("finish") == "stop" or hit_stop or stopped_on_str
             reasoning, content, calls = parse_output(out_text, thinking_on(kw), tools, finished=finished)
         else:
             out_text, reasoning, content, calls, stopped_on_str = st.finish(ids, out_ids, gen.get("finish") == "stop"
                                                                             or hit_stop)
             finished = gen.get("finish") == "stop" or hit_stop or stopped_on_str
+            n_emitted = st.n_emitted
         finish = "tool_calls" if calls else ("stop" if finished else "length")
         msg = {"role": "assistant", "content": content}
         if reasoning is not None:
@@ -290,26 +379,33 @@ class Server:
                    "cache_source": load["source"], "cache_ms": round(load["cache_ms"], 1),
                    "render_ms": round((t_render - t_start) * 1000, 1), "tokenize_ms": round((t_tok - t_render) * 1000, 1),
                    "snapshot_bytes": self.cache.snapshot_bytes(), "wall_ms": round(wall_ms, 1)}
-        if st is not None:
+        if stream is not None:
             # time to the first generated token (request arrival -> its event), and decode speed as the client
-            # saw it: tokens after the first over the time since the first
+            # saw it: tokens after the first over the time since the first. Only from real token events: an engine
+            # that does not stream sends everything at the end, which says nothing about either (null).
+            timings["engine_streamed"] = st.n_events > 0 or not ids
             timings["ttft_ms"] = round((st.t_first - t_start) * 1000, 1) if st.t_first else None
             t_end = time.time()
-            timings["stream_per_second"] = (round((len(ids) - 1) / (t_end - st.t_first), 2)
-                                            if st.t_first and len(ids) > 1 and t_end > st.t_first else None)
+            timings["stream_per_second"] = (round((st.n_event_ids - 1) / (t_end - st.t_first), 2)
+                                            if st.t_first and st.n_event_ids > 1 and t_end > st.t_first else None)
             timings["stream_deltas"] = st.n_deltas
-            if gen.get("cancelled"):
-                timings["cancelled"] = "stop_string" if stopped_on_str else "client"
+        if gen.get("cancelled"):
+            timings["cancelled"] = ("stop_string" if stopped_on_str else
+                                    "backlog" if st is not None and st.backlog else "client")
+        if n_emitted != len(ids):
+            timings["discarded_n"] = len(ids) - n_emitted   # computed after the stop string, not part of the answer
+        if st is not None:
+            st.start()                            # nothing streamed (no token): the 200 goes out with the reply
         resp = {"id": st.id if st else "chatcmpl-" + uuid.uuid4().hex[:24], "object": "chat.completion",
                 "created": st.created if st else int(time.time()),
                 "model": self.model_id, "system_fingerprint": "eryth",
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": len(prompt), "completion_tokens": len(ids),
-                          "total_tokens": len(prompt) + len(ids),
+                "usage": {"prompt_tokens": len(prompt), "completion_tokens": n_emitted,
+                          "total_tokens": len(prompt) + n_emitted,
                           "prompt_tokens_details": {"cached_tokens": load["cache_n"]}},
                 "timings": timings}
         self.last = {"prompt_ids": prompt, "prompt_text": text, "gen": gen, "load": load, "out_text": out_text}
-        row = {"t": round(time.time(), 2), "prompt_tokens": len(prompt), "completion_tokens": len(ids),
+        row = {"t": round(time.time(), 2), "prompt_tokens": len(prompt), "completion_tokens": n_emitted,
                "finish": finish, "tool_calls": len(calls), **{k: v for k, v in timings.items()}}
         if self.stats_log:
             self.stats_log.write(json.dumps(row) + "\n")
@@ -318,7 +414,7 @@ class Server:
             f"{timings['prompt_per_second']:.0f}t/s gen={dn} {timings['predicted_per_second']:.1f}t/s "
             f"finish={finish} wall={wall_ms / 1000:.1f}s"
             + (f" stream ttft={timings['ttft_ms']}ms{' cancelled=' + timings['cancelled'] if 'cancelled' in timings else ''}"
-               if st else ""))
+               if stream is not None else ""))
         return resp
 
 
@@ -365,10 +461,23 @@ def make_handler(srv):
             if self.path not in ("/v1/chat/completions", "/chat/completions"):
                 return self.send_error_json(404, "not found", "not_found_error")
             try:
-                n = int(self.headers.get("Content-Length") or 0)
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = -1
+                if n < 0:
+                    self.close_connection = True
+                    raise HTTPError(400, "bad Content-Length")
+                if n > MAX_BODY:
+                    self.close_connection = True     # the body is not read
+                    raise HTTPError(413, f"request body too large ({n} bytes, at most {MAX_BODY})")
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if not isinstance(body, dict):
                     raise HTTPError(400, "request body must be a JSON object")
+                if srv.ready:
+                    srv.check(body)                  # malformed fields: 400 now, not after waiting in the queue
+                if srv.jobs.qsize() >= srv.max_queue:
+                    raise HTTPError(503, f"server busy: {srv.jobs.qsize()} requests queued", "unavailable_error")
                 if body.get("stream"):
                     return self.send_stream(body)
                 resp = srv.submit(body)
@@ -479,6 +588,11 @@ def main(argv=None):
     ap.add_argument("--snapshot-gb", type=float, default=0, help="also evict snapshots beyond this many GB (0 = off)")
     ap.add_argument("--spec", type=int, default=0, help="prompt-lookup draft length passed to generate (0 = off)")
     ap.add_argument("--stats-log", help="append one JSON line per request (timings, cache) here")
+    ap.add_argument("--cache-generated", action="store_true",
+                    help="also reuse the engine state holding a reply's generated tokens for the next turn (faster "
+                         "agent turns, but NOT exact: decode and prefill arithmetic differ, so the next answer can "
+                         "differ from a fresh engine's); default: exact caching, prompts only")
+    ap.add_argument("--max-queue", type=int, default=64, help="requests waiting beyond this get HTTP 503")
     a = ap.parse_args(argv)
 
     srv = Server(a)

@@ -5,7 +5,7 @@ import unittest
 from util import MODEL_DIR, needs_model
 
 from cases import TOOLS
-from backend import ChatFormat, normalize_messages, parse_output
+from backend import ChatFormat, StreamParser, find_stop, normalize_messages, parse_output
 
 TWO_CALLS = ("I need the listing and the file.</think><tool_call>\n<function=list_dir>\n<parameter=path>\n.\n"
              "</parameter>\n<parameter=recursive>\ntrue\n</parameter>\n<parameter=limit>\n50\n</parameter>\n"
@@ -71,6 +71,99 @@ class TestParse(unittest.TestCase):
     def test_thinking_off(self):
         r, c, calls = parse_output("Plain answer.", thinking=False)
         self.assertEqual((r, c, calls), (None, "Plain answer.", []))
+
+
+LS_CALL = "<tool_call>\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>"
+
+
+def streamed(text, thinking, tools, finished, stop=None, seed=0):
+    """StreamParser over `text` in random pieces -> (reasoning, content, call functions, stopped)."""
+    import random
+    rng, p, ds, i = random.Random(seed), StreamParser(thinking, tools, stop), [], 0
+    while i < len(text):
+        n = rng.randint(1, 6)
+        ds += p.feed(text[i:i + n])
+        i += n
+    ds += p.finish(finished)
+    return ("".join(d.get("reasoning_content", "") for d in ds), "".join(d.get("content", "") for d in ds),
+            [x["function"] for d in ds for x in d.get("tool_calls", [])], p.stopped)
+
+
+class TestToolCallRules(unittest.TestCase):
+    """Only declared tools, complete markup, object arguments become calls; the text around calls is kept."""
+
+    def both(self, text, tools=TOOLS, finished=True, thinking=True):
+        """parse_output and the stream parser (every split) agree -> (content, calls)."""
+        r, c, calls = parse_output(text, thinking, tools, finished=finished)
+        for seed in range(15):
+            sr, sc, scalls, _ = streamed(text, thinking, tools, finished, seed=seed)
+            self.assertEqual((sr, sc, scalls), (r or "", c, [x["function"] for x in calls]), (text, seed))
+        return c, calls
+
+    def test_no_tools_means_no_calls(self):
+        # tool_choice "none" (the server drops the tools) or no tools at all: the markup is plain content
+        c, calls = self.both("ok</think>Here: " + LS_CALL, tools=None)
+        self.assertEqual(calls, [])
+        self.assertEqual(c, "Here: " + LS_CALL)
+
+    def test_undeclared_tool_is_content(self):
+        text = "ok</think>" + LS_CALL.replace("list_dir", "delete_everything")
+        c, calls = self.both(text)
+        self.assertEqual(calls, [])
+        self.assertIn("<function=delete_everything>", c)
+
+    def test_incomplete_call_at_eos_is_content(self):
+        # ended on the stop token (finished) in the middle of a parameter: not a call with partial arguments
+        text = "ok</think><tool_call>\n<function=read_file>\n<parameter=path>\ncalc"
+        c, calls = self.both(text, finished=True)
+        self.assertEqual(calls, [])
+        self.assertTrue(c.startswith("<tool_call>"))
+        # a closed function with only </tool_call> missing at the stop token is still a call
+        c, calls = self.both("ok</think>" + LS_CALL.replace("</tool_call>", ""), finished=True)
+        self.assertEqual([x["function"]["name"] for x in calls], ["list_dir"])
+        # ... but not when the output was cut off (max_tokens)
+        c, calls = self.both("ok</think>" + LS_CALL.replace("</tool_call>", ""), finished=False)
+        self.assertEqual(calls, [])
+
+    def test_stray_text_inside_function_is_content(self):
+        text = "ok</think><tool_call>\n<function=list_dir>\nI think path=.\n</function>\n</tool_call>"
+        c, calls = self.both(text)
+        self.assertEqual(calls, [])
+
+    def test_text_after_and_between_calls_is_kept(self):
+        rf = LS_CALL.replace("list_dir", "read_file").replace("\n.\n", "\ncalc.py\n")
+        c, calls = self.both("ok</think>First. " + LS_CALL + " then " + rf + "\nDone.")
+        self.assertEqual([x["function"]["name"] for x in calls], ["list_dir", "read_file"])
+        self.assertEqual(c, "First.  then \nDone.")
+
+    def test_json_call_needs_object_arguments(self):
+        for args in ('"a.txt"', '[1]', '"[1]"'):
+            text = '<tool_call>\n{"name": "read_file", "arguments": %s}\n</tool_call>' % args
+            c, calls = self.both(text, thinking=False)
+            self.assertEqual(calls, [], args)
+            self.assertTrue(c.startswith("<tool_call>"))
+
+
+class TestStopMatcher(unittest.TestCase):
+    """One stop-string matcher: the earliest completed match (ties: earliest start), the same in both modes."""
+
+    def test_find_stop(self):
+        self.assertEqual(find_stop("abc", ["bc", "abc"]), 0)
+        self.assertEqual(find_stop("abcd", ["abcd", "bc"]), 1)       # "bc" is complete one character earlier
+        self.assertEqual(find_stop("xabc", ["c", "ab"]), 1)
+        self.assertEqual(find_stop("abc", ["zz"]), -1)
+
+    def test_stream_cut_equals_whole_text_cut(self):
+        import random
+        rng = random.Random(1)
+        for _ in range(300):
+            text = "".join(rng.choice("abc ") for _ in range(rng.randint(1, 30)))
+            stops = ["".join(rng.choice("abc") for _ in range(rng.randint(1, 4))) for _ in range(rng.randint(1, 3))]
+            j = find_stop(text, stops)
+            want = (text if j < 0 else text[:j]).strip()
+            for seed in range(5):
+                _, c, _, stopped = streamed(text, False, None, True, stop=stops, seed=seed)
+                self.assertEqual((c, stopped), (want, j >= 0), (text, stops, seed))
 
 
 @needs_model

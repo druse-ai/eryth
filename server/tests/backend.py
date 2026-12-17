@@ -26,7 +26,7 @@ RUST = os.environ.get("ERYTH_RUST")
 if not RUST:
     from engine import EngineError  # noqa: F401
     from qwen4chat import (ChatFormat, IncrementalDecoder, StreamParser, TemplateError,  # noqa: F401
-                           normalize_messages, parse_output, template_kwargs, thinking_on)
+                           find_stop, normalize_messages, parse_output, template_kwargs, thinking_on)
     from server import HTTPError, Server, make_handler  # noqa: F401
 
     SERVER_CMD = [sys.executable, str(SERVER / "server.py")]
@@ -96,6 +96,9 @@ else:
 
     def thinking_on(kwargs):
         return harness("thinking_on", kwargs=kwargs)["on"]
+
+    def find_stop(text, stops, start=0):
+        return harness("find_stop", text=text, stops=stops, start=start)["index"]
 
     def parse_output(text, thinking, tools=None, finished=True):
         r = harness("parse", text=text, thinking=thinking, tools=tools, finished=finished)
@@ -187,7 +190,9 @@ else:
             a = self.a
             cmd = [*SERVER_CMD, "--model", a.model, "--engine", a.engine, "--ctx", str(a.ctx), "--port", str(self.port),
                    "--snapshots", str(a.snapshots), "--snapshot-gb", str(a.snapshot_gb), "--spec", str(a.spec),
-                   "--test-hooks"]
+                   "--max-queue", str(getattr(a, "max_queue", 64)), "--test-hooks"]
+            if getattr(a, "cache_generated", False):
+                cmd.append("--cache-generated")
             for flag, v in (("--model-id", a.model_id), ("--kv", a.kv), ("--engine-args", a.engine_args or None),
                             ("--engine-log", a.engine_log), ("--stats-log", a.stats_log)):
                 if v is not None:

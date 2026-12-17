@@ -313,33 +313,6 @@ pub fn float_of_str(s: &str) -> Option<f64> {
     t.parse().ok()
 }
 
-/// `float(x)` for a request field: numbers, bools and numeric strings.
-pub fn to_float(v: &Value) -> Result<f64, String> {
-    match v {
-        Value::Number(n) => Ok(n.as_f64().unwrap_or(0.0)),
-        Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        Value::String(s) => {
-            float_of_str(s).ok_or_else(|| format!("ValueError: could not convert string to float: {}", repr(v)))
-        }
-        _ => Err(format!("TypeError: float() argument must be a string or a real number, not {}", type_name(v))),
-    }
-}
-
-/// `int(x)` for a request field: ints, floats (truncated), bools and integer strings.
-pub fn to_int(v: &Value) -> Result<i64, String> {
-    match v {
-        Value::Number(n) => Ok(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0).trunc() as i64)),
-        Value::Bool(b) => Ok(*b as i64),
-        Value::String(s) => {
-            int_of_str(s).ok_or_else(|| format!("ValueError: invalid literal for int() with base 10: {}", repr(v)))
-        }
-        _ => Err(format!(
-            "TypeError: int() argument must be a string, a bytes-like object or a real number, not {}",
-            type_name(v)
-        )),
-    }
-}
-
 pub fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "'NoneType'",

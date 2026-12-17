@@ -18,6 +18,9 @@ class CustomBuildHook(BuildHookInterface):
             raise RuntimeError("eryth builds only on macOS on Apple Silicon (Metal)")
         root = Path(self.root)
         env = dict(os.environ)
+        if env.get("ERYTH_NO_SERVER", "") not in ("", "0"):
+            # an inherited ERYTH_NO_SERVER=1 would build a wheel whose `eryth server` does not exist
+            raise RuntimeError("ERYTH_NO_SERVER is set: the wheel must include the server; unset it to build one")
         env.setdefault("MACOSX_DEPLOYMENT_TARGET", MACOS_MIN)
         target = env["MACOSX_DEPLOYMENT_TARGET"]
         major, minor = (target.split(".") + ["0"])[:2]

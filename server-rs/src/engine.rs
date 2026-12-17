@@ -9,6 +9,19 @@
 //! snapshots, so a prompt that is fully cached (a retried request) needs no prefill at all. After the prompt is in,
 //! we snapshot it (newest K kept). The delta-net state cannot be rewound, so a partial match of the live state is
 //! useless; that is what the snapshots are for.
+//!
+//! Exact caching (the default): a cached state gives the same logits as a fresh engine prefilling the same prompt.
+//! Every prefill is sent with "path": "batched" (the engine's batched prefill is split-invariant: A then B == A+B;
+//! its short-prompt chunk8 path is not), and a state holding generated tokens (decode arithmetic) is never reused:
+//! after `generate` the live state is not a cache candidate, so the next turn restores the snapshot of the previous
+//! prompt and prefills the reply with the rest. `cache_generated` (`--cache-generated`) reuses the live state with
+//! its generated tokens: faster agent turns, but not exact.
+//!
+//! Snapshot memory: an engine that manages its snapshot budget replies to prefill, generate, restore, truncate,
+//! snapshot, drop, reset and info with "snapshot_bytes" {name: current bytes} for every snapshot it still holds; a
+//! name missing from it was evicted. We refresh our byte counts from it and forget what it no longer lists (an
+//! engine without the field is taken at its `snapshot` reply's "bytes"). A `snapshot` that fails for memory leaves
+//! the prompt uncached; the request goes on.
 
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -40,6 +53,8 @@ pub struct Engine {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
+    /// "snapshot_bytes" of the latest reply that had it (ok or not), for PromptCache::sync
+    pub sizes: Option<Map<String, Value>>,
 }
 
 pub type Reply = Map<String, Value>;
@@ -49,7 +64,7 @@ impl Engine {
         let mut full = cmd;
         full.extend(["serve", "--model", model_dir, "--ctx", ctx].map(String::from));
         full.extend(extra);
-        Engine { cmd: full, log, child: None, stdin: None, stdout: None }
+        Engine { cmd: full, log, child: None, stdin: None, stdout: None, sizes: None }
     }
 
     pub fn start(&mut self) -> Result<(), EngineErr> {
@@ -150,6 +165,9 @@ impl Engine {
                     continue;
                 }
             }
+            if let Some(Value::Object(sb)) = r.get("snapshot_bytes") {
+                self.sizes = Some(sb.clone());
+            }
             if !r.get("ok").map(crate::py::truthy).unwrap_or(false) {
                 let err = r.get("error").map(crate::py::str_of).unwrap_or_else(|| "ok false".into());
                 return Err(EngineErr::Error(format!("{cmd}: {err}")));
@@ -220,6 +238,9 @@ impl Engine {
             let code = self.wait_exit(Duration::from_secs(5));
             return Err(EngineErr::Died(format!("engine closed stdout (exit {code:?})")));
         };
+        if let Some(Value::Object(sb)) = r.get("snapshot_bytes") {
+            self.sizes = Some(sb.clone());
+        }
         if !r.get("ok").map(crate::py::truthy).unwrap_or(false) {
             let err = r.get("error").map(crate::py::str_of).unwrap_or_else(|| "ok false".into());
             return Err(EngineErr::Error(format!("{cmd}: {err}")));
@@ -273,6 +294,10 @@ pub struct Totals {
     pub live_hits: u64,
     pub snap_hits: u64,
     pub misses: u64,
+    /// snapshots the engine evicted (gone from its "snapshot_bytes")
+    pub evicted: u64,
+    /// snapshots the engine could not take (out of memory): those prompts stayed uncached
+    pub snapshot_failed: u64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -282,7 +307,7 @@ pub struct Load {
     pub prompt_n: i64,
     pub prompt_ms: f64,
     pub cache_ms: f64,
-    pub snapshot: String,
+    pub snapshot: Option<String>,
     pub snapshot_bytes: u64,
 }
 
@@ -290,8 +315,12 @@ pub struct Load {
 pub struct PromptCache {
     pub keep: usize,
     pub max_bytes: u64,
+    /// reuse a live state holding generated tokens (not exact, see the module doc)
+    pub cache_generated: bool,
     /// token ids of the engine's live state
     pub live: Vec<u32>,
+    /// the live state may be reused (false: it holds generated tokens, exact mode)
+    pub live_ok: bool,
     /// oldest first
     pub snaps: Vec<(String, Snap)>,
     seq: u64,
@@ -303,8 +332,50 @@ fn num(r: &Reply, k: &str) -> Option<f64> {
 }
 
 impl PromptCache {
-    pub fn new(keep: usize, max_bytes: u64) -> PromptCache {
-        PromptCache { keep, max_bytes, live: vec![], snaps: vec![], seq: 0, totals: Totals::default() }
+    pub fn new(keep: usize, max_bytes: u64, cache_generated: bool) -> PromptCache {
+        PromptCache {
+            keep,
+            max_bytes,
+            cache_generated,
+            live: vec![],
+            live_ok: true,
+            snaps: vec![],
+            seq: 0,
+            totals: Totals::default(),
+        }
+    }
+
+    /// Apply the engine's latest "snapshot_bytes": refresh sizes, forget snapshots it no longer holds.
+    pub fn sync(&mut self, e: &mut Engine) {
+        let Some(sb) = e.sizes.take() else { return };
+        let before = self.snaps.len();
+        self.snaps.retain(|(name, _)| sb.contains_key(name));
+        self.totals.evicted += (before - self.snaps.len()) as u64;
+        for (name, s) in self.snaps.iter_mut() {
+            if let Some(b) = sb.get(name).and_then(|v| v.as_u64()) {
+                s.bytes = b;
+            }
+        }
+    }
+
+    fn drop_snap(e: &mut Engine, name: &str) -> Result<(), EngineErr> {
+        match e.call("drop", obj(json!({"name": name}))) {
+            Err(EngineErr::Error(m)) if m.contains("no such snapshot") => Ok(()), // evicted by the engine: fine
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// Keep the newest `keep` snapshots and, with max_bytes, stay under it (by the engine's current sizes).
+    fn evict(&mut self, e: &mut Engine) -> Result<(), EngineErr> {
+        while self.snaps.len() > self.keep
+            || (self.max_bytes > 0 && self.snaps.len() > 1 && self.snapshot_bytes() > self.max_bytes)
+        {
+            let (old, _) = self.snaps.remove(0);
+            let r = Self::drop_snap(e, &old);
+            self.sync(e);
+            r?;
+        }
+        Ok(())
     }
 
     /// Forget the cache. drop=true also frees the engine's snapshots (after an engine error; a restarted engine
@@ -314,8 +385,10 @@ impl PromptCache {
             for (name, _) in &self.snaps {
                 let _ = e.call("drop", obj(json!({"name": name})));
             }
+            e.sizes = None;
         }
         self.live.clear();
+        self.live_ok = true;
         self.snaps.clear();
     }
 
@@ -323,7 +396,11 @@ impl PromptCache {
     pub fn plan(&self, prompt: &[u32]) -> (Option<String>, usize) {
         let (mut best, mut n_best) = (None, 0);
         let limit = prompt.len();
-        if !self.live.is_empty() && self.live.len() <= limit && lcp(&self.live, prompt) == self.live.len() {
+        if self.live_ok
+            && !self.live.is_empty()
+            && self.live.len() <= limit
+            && lcp(&self.live, prompt) == self.live.len()
+        {
             best = Some("live".to_string());
             n_best = self.live.len();
         }
@@ -350,14 +427,21 @@ impl PromptCache {
         let t0 = Instant::now();
         match source.as_deref() {
             None => {
-                e.call("reset", Map::new())?;
+                let r = e.call("reset", Map::new());
+                self.sync(e);
+                r?;
                 self.live.clear();
+                self.live_ok = true;
             }
             Some("live") => {}
             Some(name) => {
-                let r = e.call("restore", obj(json!({"name": name})))?;
+                let r = e.call("restore", obj(json!({"name": name})));
+                let ids = self.snaps.iter().find(|(n, _)| n == name).map(|(_, s)| s.ids.clone()).unwrap_or_default();
+                self.sync(e);
+                let r = r?;
                 self.move_to_end(name);
-                self.live = self.snaps.last().unwrap().1.ids.clone();
+                self.live = ids;
+                self.live_ok = true;
                 if let Some(nt) = r.get("n_tokens").and_then(|v| v.as_u64()) {
                     if nt as usize != self.live.len() {
                         return Err(EngineErr::Error(format!(
@@ -370,7 +454,10 @@ impl PromptCache {
         }
         let cache_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let r = if n < prompt.len() {
-            e.call("prefill", obj(json!({"ids": &prompt[n..]})))?
+            // always the batched path: split-invariant, so a cached prefix plus this prefill == a fresh prefill
+            let r = e.call("prefill", obj(json!({"ids": &prompt[n..], "path": "batched"})));
+            self.sync(e);
+            r?
         } else {
             // fully cached: the state already has the next-token logits
             obj(json!({"n_tokens": n, "prompt_n": 0, "prompt_ms": 0.0}))
@@ -404,33 +491,53 @@ impl PromptCache {
         })
     }
 
-    fn snapshot(&mut self, e: &mut Engine, prompt: &[u32]) -> Result<(String, u64), EngineErr> {
+    fn snapshot(&mut self, e: &mut Engine, prompt: &[u32]) -> Result<(Option<String>, u64), EngineErr> {
         if let Some((name, s)) = self.snaps.iter().find(|(_, s)| s.ids == prompt) {
             // e.g. a retried request: one snapshot is enough
             let out = (name.clone(), s.bytes);
             self.move_to_end(&out.0);
-            return Ok(out);
+            return Ok((Some(out.0), out.1));
         }
         self.seq += 1;
         let name = format!("p{}", self.seq);
-        let r = e.call("snapshot", obj(json!({"name": name})))?;
-        let bytes = r.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-        self.snaps.push((name.clone(), Snap { ids: prompt.to_vec(), bytes }));
-        while self.snaps.len() > self.keep
-            || (self.max_bytes > 0 && self.snaps.len() > 1 && self.snapshot_bytes() > self.max_bytes)
-        {
-            let (old, _) = self.snaps.remove(0);
-            e.call("drop", obj(json!({"name": old})))?;
+        let r = e.call("snapshot", obj(json!({"name": name})));
+        let sizes = e.sizes.clone();
+        self.sync(e);
+        let r = match r {
+            Err(EngineErr::Error(m)) if m.contains("memory") => {
+                // the engine cannot fit it even after evicting: this prompt stays uncached, the request goes on
+                self.totals.snapshot_failed += 1;
+                return Ok((None, 0));
+            }
+            r => r?,
+        };
+        let mut bytes = r.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        if let Some(sb) = sizes {
+            match sb.get(&name).and_then(|v| v.as_u64()) {
+                Some(b) => bytes = b,
+                None => return Ok((None, 0)), // evicted at once
+            }
         }
-        Ok((name, bytes))
+        self.snaps.push((name.clone(), Snap { ids: prompt.to_vec(), bytes }));
+        self.evict(e)?;
+        let kept = self.snaps.iter().any(|(n, _)| *n == name);
+        Ok((kept.then_some(name), bytes))
     }
 
-    /// After generate: the live state is the prompt plus (some of) the generated ids.
-    pub fn generated(&mut self, gen_ids: &[u32], n_tokens: Option<usize>) {
+    /// After generate: the live state is the prompt plus (some of) the generated ids. Unless cache_generated, a
+    /// live state holding generated tokens is not reused (decode arithmetic differs from prefill). Applies the
+    /// engine's snapshot sizes (they may have grown: copy-on-write as the live state diverged) and evicts.
+    pub fn generated(&mut self, e: &mut Engine, gen_ids: &[u32], n_tokens: Option<usize>) -> Result<(), EngineErr> {
+        let n0 = self.live.len();
         self.live.extend_from_slice(gen_ids);
         if let Some(n) = n_tokens {
             self.live.truncate(n);
         }
+        if self.live.len() > n0 && !self.cache_generated {
+            self.live_ok = false;
+        }
+        self.sync(e);
+        self.evict(e)
     }
 
     pub fn snapshot_bytes(&self) -> u64 {

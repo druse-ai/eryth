@@ -1,7 +1,11 @@
 //! OpenAI-compatible chat server for the eryth Metal engine. A port of server/server.py.
 //!
-//! Endpoints: POST /v1/chat/completions (non-streaming; stream=true gets the whole answer as one SSE chunk),
-//! GET /v1/models, GET /health (503 until the engine has loaded, like llama-server).
+//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /health (503 until
+//! the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
+//! (protocol v1; its `info` says "stream": true or "protocol" >= 1); with a protocol v0 engine the whole answer is
+//! sent as deltas at the end and the stream metrics (`ttft_ms`, `stream_per_second`) are null, `engine_streamed`
+//! false. The 200 and SSE headers go out with the first generated token (or the final reply), so an error before
+//! that is a plain JSON error with its status.
 //!
 //! The server owns the chat template, tokenization, reasoning/tool-call parsing and the prompt cache; the engine
 //! (docs/protocol.md) only sees token ids. Requests run one at a time, in arrival order, on one worker thread
@@ -29,7 +33,8 @@ use tokio::sync::oneshot;
 pub const USAGE: &str = "\
 usage: eryth server --model DIR [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--ctx N|auto]
                     [--kv {8,16}] [--host HOST] [--port PORT] [--model-id ID] [--snapshots K]
-                    [--snapshot-gb GB] [--spec N] [--stats-log FILE]
+                    [--snapshot-gb GB] [--spec N] [--stats-log FILE] [--cache-generated]
+                    [--max-queue N]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
 POST /v1/chat/completions, GET /v1/models, GET /health (503 until the engine has loaded).
@@ -48,7 +53,16 @@ options:
   --snapshots K       prompt snapshots kept (newest K, default 4)
   --snapshot-gb GB    also evict snapshots beyond this many GB (0 = off, default)
   --spec N            prompt-lookup draft length passed to generate (0 = off, default)
-  --stats-log FILE    append one JSON line per request (timings, cache) here";
+  --stats-log FILE    append one JSON line per request (timings, cache) here
+  --cache-generated   also reuse the engine state holding a reply's generated tokens for the next turn
+                      (faster agent turns, but NOT exact: decode and prefill arithmetic differ, so the next
+                      answer can differ from a fresh engine's); default: exact caching, prompts only
+  --max-queue N       requests waiting beyond this get HTTP 503 (default 64)";
+
+/// request body bytes (a 1M-token prompt is ~4-8 MB of JSON)
+const MAX_BODY: usize = 64 << 20;
+/// SSE deltas waiting for a client that does not read: beyond this, generation stops
+const MAX_BACKLOG: usize = 1 << 16;
 
 #[derive(Clone, Debug)]
 pub struct Args {
@@ -65,6 +79,8 @@ pub struct Args {
     pub snapshot_gb: f64,
     pub spec: i64,
     pub stats_log: Option<String>,
+    pub cache_generated: bool,
+    pub max_queue: usize,
     /// /test/* endpoints for server/tests (the Python tests read the server's internals through them)
     pub test_hooks: bool,
     /// JSON-lines access to the chat formatting for server/tests, no HTTP, no engine
@@ -91,6 +107,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         snapshot_gb: 0.0,
         spec: 0,
         stats_log: None,
+        cache_generated: false,
+        max_queue: 64,
         test_hooks: false,
         harness: false,
     };
@@ -146,6 +164,11 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 a.spec = v.parse().map_err(|_| bad("--spec", &v))?;
             }
             "--stats-log" => a.stats_log = Some(val()?),
+            "--cache-generated" => a.cache_generated = true,
+            "--max-queue" => {
+                let v = val()?;
+                a.max_queue = v.parse().map_err(|_| bad("--max-queue", &v))?;
+            }
             "--test-hooks" => a.test_hooks = true,
             "--harness" => a.harness = true,
             f => return Err(format!("unrecognized arguments: {f}")),
@@ -237,6 +260,8 @@ pub enum Item {
 pub struct StreamCtx {
     pub tx: tokio::sync::mpsc::UnboundedSender<Item>,
     pub cancel: Arc<AtomicBool>,
+    /// deltas sent and not yet taken by the HTTP side (bounded by MAX_BACKLOG)
+    pub pending: Arc<AtomicUsize>,
 }
 
 pub enum Out {
@@ -269,6 +294,8 @@ pub struct Worker {
     stats_log: Option<std::fs::File>,
     last: Value,
     shared: Arc<Shared>,
+    /// protocol v1 token events: from info ("stream", or "protocol" >= 1), None = not known yet
+    engine_streams: Option<bool>,
 }
 
 impl Worker {
@@ -290,19 +317,27 @@ impl Worker {
         self.publish();
         self.engine.start()?;
         self.shared.engine_pid.store(self.engine.pid().map(|p| p as i32).unwrap_or(0), Ordering::SeqCst);
+        self.cache.clear(None);
         self.info = self.engine.call("info", Map::new())?; // answers once the model is loaded
         self.ctx = self
             .info
             .get("ctx")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| EngineErr::Error("info: no ctx in the reply".into()))?;
-        self.cache.clear(None);
+        // capabilities: "stream" (or "protocol" >= 1) says whether generate sends token events; an engine that says
+        // neither is found out at its first streamed generate
+        self.engine_streams = match (self.info.get("stream"), self.info.get("protocol").and_then(|v| v.as_i64())) {
+            (Some(v), _) if !v.is_null() => Some(py::truthy(v)),
+            (_, Some(p)) => Some(p >= 1),
+            _ => None,
+        };
         let leftovers: Vec<Value> = self.info.get("snapshots").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         for name in leftovers {
             // a fresh engine has none; don't trust leftovers
             self.engine.call("drop", obj(json!({"name": name})))?;
         }
         self.engine.call("reset", Map::new())?;
+        self.engine.sizes = None;
         self.ready = true;
         self.publish();
         log(&format!("engine ready: {}", Value::Object(self.info.clone())));
@@ -372,41 +407,6 @@ impl Worker {
     }
 
     // ---- one request ----
-    fn sampling(&self, body: &Map<String, Value>) -> Result<Map<String, Value>, ReqErr> {
-        let g = &self.fmt.gen_config;
-        // body.get(k, default): a key that is present wins even when it is null (null -> 0)
-        let pick = |k: &str, dflt: Value| -> Value {
-            body.get(k).cloned().unwrap_or_else(|| g.get(k).cloned().unwrap_or(dflt))
-        };
-        let f = |v: Value| -> Result<f64, ReqErr> {
-            if v.is_null() {
-                Ok(0.0)
-            } else {
-                py::to_float(&v).map_err(ReqErr::internal)
-            }
-        };
-        let mut s = Map::new();
-        s.insert("temperature".into(), json!(f(pick("temperature", json!(1.0)))?));
-        s.insert("top_p".into(), json!(f(pick("top_p", json!(1.0)))?));
-        let top_k = pick("top_k", json!(0));
-        let top_k = if py::truthy(&top_k) { py::to_int(&top_k).map_err(ReqErr::internal)? } else { 0 };
-        s.insert("top_k".into(), json!(top_k));
-        s.insert("min_p".into(), json!(f(body.get("min_p").cloned().unwrap_or(json!(0.0)))?));
-        // Python: body.get("seed", random) and int(); a null seed (a TypeError there) also gets a random one here
-        let seed = match body.get("seed") {
-            Some(v) if !v.is_null() => py::to_int(v).map_err(ReqErr::internal)?,
-            _ => {
-                let mut b = [0u8; 4];
-                unsafe { libc::arc4random_buf(b.as_mut_ptr() as *mut libc::c_void, 4) };
-                (u32::from_le_bytes(b) & 0x7fff_ffff) as i64
-            }
-        };
-        s.insert("seed".into(), json!(seed));
-        if self.a.spec != 0 {
-            s.insert("spec".into(), json!(self.a.spec));
-        }
-        Ok(s)
-    }
 
     /// One chat completion; `stream`: send deltas to a streaming handler as they are generated.
     fn complete(&mut self, body: &Map<String, Value>, stream: Option<StreamCtx>) -> Result<Value, ReqErr> {
@@ -418,15 +418,16 @@ impl Worker {
             Some(Value::Array(m)) if !m.is_empty() => m,
             _ => return Err(ReqErr::bad("messages must be a non-empty list")),
         };
+        let Checked { samp, req_max, stops } = check(body, &self.fmt.gen_config, self.a.spec)?;
         let mut tools = body.get("tools").filter(|t| py::truthy(t));
         if body.get("tool_choice") == Some(&json!("none")) {
-            tools = None;
+            tools = None; // the model sees no tools and no output becomes a tool call
         }
-        let kw = chat::template_kwargs(body).map_err(ReqErr::internal)?;
+        let kw = chat::template_kwargs(body).map_err(ReqErr::bad)?;
         let norm = chat::normalize_messages(msgs).map_err(|e| ReqErr::bad(e.0))?;
         let text = self.fmt.render(&Value::Array(norm), tools, true, &kw).map_err(|e| ReqErr::bad(e.0))?;
         let t_render = Instant::now();
-        let prompt = self.fmt.encode(&text);
+        let prompt = self.fmt.encode(&text).map_err(ReqErr::internal)?;
         let t_tok = Instant::now();
         if prompt.len() as i64 >= self.ctx {
             // llama-server's wording, so clients that detect context overflow there detect it here
@@ -441,25 +442,20 @@ impl Worker {
             });
         }
         let room = self.ctx - prompt.len() as i64;
-        let req_max = match body.get("max_completion_tokens") {
-            Some(v) => v.clone(),
-            None => body.get("max_tokens").cloned().unwrap_or(Value::Null),
-        };
-        let max_tokens = if req_max.is_null() {
-            room
-        } else {
-            let m = py::to_int(&req_max).map_err(ReqErr::internal)?;
-            if m < 0 {
-                room
-            } else {
-                m.min(room)
-            }
-        };
-        let samp = self.sampling(body)?;
+        let max_tokens = req_max.map(|m| m.min(room)).unwrap_or(room);
         let mut gen_fields = obj(json!({"max_tokens": max_tokens, "stop_ids": self.fmt.stop_ids}));
         gen_fields.extend(samp);
 
-        let mut st = stream.map(|ctx| Stream::new(ctx, chat::thinking_on(&kw), tools, body.get("stop")));
+        let thinking = chat::thinking_on(&kw);
+        let is_stream = stream.is_some();
+        let mut st = match stream {
+            Some(ctx) => Some(Stream::new(Some(ctx), thinking, tools, body.get("stop"))),
+            // non-streaming with stop strings: stream from the engine anyway, to stop it at the stop string
+            None if !stops.is_empty() && self.engine_streams != Some(false) => {
+                Some(Stream::new(None, thinking, tools, body.get("stop")))
+            }
+            None => None,
+        };
         let mut result = None;
         for attempt in 0..2 {
             let r = match st.as_mut() {
@@ -470,11 +466,10 @@ impl Worker {
                 Some(st) => match self.cache.load(&mut self.engine, &prompt) {
                     Err(e) => Err(e),
                     Ok(load) => {
-                        if st.ctx.cancel.load(Ordering::SeqCst) {
+                        if st.cancelled() {
                             // gone during prefill: the live state is the prompt, as cached
                             return Err(ReqErr::internal("ClientGone: gone during prefill"));
                         }
-                        st.start();
                         let mut f = gen_fields.clone();
                         f.insert("stream".into(), Value::Bool(true));
                         let fmt = &self.fmt;
@@ -482,7 +477,7 @@ impl Worker {
                     }
                 },
             };
-            let streamed = st.as_ref().map(|s| s.n_ids > 0).unwrap_or(false); // tokens went out: cannot start over
+            let streamed = st.as_ref().map(|s| s.started).unwrap_or(false); // tokens went out: cannot start over
             match r {
                 Ok(x) => {
                     result = Some(x);
@@ -503,6 +498,9 @@ impl Worker {
                     }
                 }
             }
+            if let Some(s) = st.as_mut() {
+                s.reset(); // nothing went out: the retry starts a fresh stream
+            }
         }
         let (load, gen) = result.expect("loop returns or breaks");
         let ids: Vec<u32> = gen
@@ -510,38 +508,46 @@ impl Worker {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect())
             .ok_or_else(|| ReqErr::internal("KeyError: 'ids'"))?;
-        self.cache.generated(&ids, gen.get("n_tokens").and_then(|v| v.as_u64()).map(|n| n as usize));
+        self.cache.generated(
+            &mut self.engine,
+            &ids,
+            gen.get("n_tokens").and_then(|v| v.as_u64()).map(|n| n as usize),
+        )?;
         if let Some(e) = st.as_mut().and_then(|s| s.err.take()) {
             return Err(ReqErr::internal(e));
+        }
+        if let Some(s) = &st {
+            if !ids.is_empty() && s.n_events == 0 && self.engine_streams != Some(false) {
+                log("engine sent no token events: it does not stream (protocol v0); answers are sent whole");
+                self.engine_streams = Some(false);
+            }
         }
         let hit_stop = ids.last().map(|t| self.fmt.stop_ids.contains(t)).unwrap_or(false);
         let out_ids = if hit_stop { &ids[..ids.len() - 1] } else { &ids[..] };
         let engine_stop = gen.get("finish") == Some(&json!("stop")) || hit_stop;
-        let (out_text, p, stopped_on_str) = match st.as_mut() {
-            None => {
-                let mut out_text = self.fmt.decode(out_ids);
-                let stops: Vec<String> = match body.get("stop") {
-                    Some(Value::String(s)) => vec![s.clone()],
-                    Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-                    _ => vec![],
-                };
-                let mut stopped_on_str = false;
-                for s in stops {
-                    if let Some(j) = out_text.find(&s) {
-                        if !s.is_empty() {
-                            out_text.truncate(j);
-                            stopped_on_str = true;
-                        }
-                    }
+        let mut n_emitted = ids.len();
+        let (out_text, p, stopped_on_str) = if !is_stream {
+            let mut out_text = self.fmt.decode(out_ids).map_err(ReqErr::internal)?;
+            let cut = chat::find_stop(&out_text, &stops, 0);
+            if let Some(j) = cut {
+                out_text.truncate(j);
+                // find the token that completed the stop string
+                let s = st.get_or_insert_with(|| Stream::new(None, thinking, tools, body.get("stop")));
+                let rest = ids[s.n_ids.min(ids.len())..].to_vec();
+                s.add(&self.fmt, &rest, false);
+                if let Some(e) = s.err.take() {
+                    return Err(ReqErr::internal(e));
                 }
-                let finished = engine_stop || stopped_on_str;
-                let p = chat::parse_output(&out_text, chat::thinking_on(&kw), tools, finished);
-                (out_text, p, stopped_on_str)
+                n_emitted = s.n_emitted;
             }
-            Some(st) => {
-                let (p, stopped) = st.finish(&self.fmt, &ids, out_ids, engine_stop).map_err(ReqErr::internal)?;
-                (st.parser.raw.clone(), p, stopped)
-            }
+            let finished = engine_stop || cut.is_some();
+            let p = chat::parse_output(&out_text, thinking, tools, finished);
+            (out_text, p, cut.is_some())
+        } else {
+            let s = st.as_mut().unwrap();
+            let (p, stopped) = s.finish(&self.fmt, &ids, out_ids, engine_stop).map_err(ReqErr::internal)?;
+            n_emitted = s.n_emitted;
+            (s.parser.raw.clone(), p, stopped)
         };
         let finished = engine_stop || stopped_on_str;
         let finish = if !p.calls.is_empty() {
@@ -576,20 +582,37 @@ impl Worker {
             "snapshot_bytes": self.cache.snapshot_bytes(), "wall_ms": round1(wall_ms),
         });
         let mut timings = timings;
-        if let Some(st) = &st {
+        let t = timings.as_object_mut().unwrap();
+        if let (true, Some(st)) = (is_stream, &st) {
             // time to the first generated token (request arrival -> its event), and decode speed as the client saw
-            // it: tokens after the first over the time since the first
-            let t = timings.as_object_mut().unwrap();
+            // it: tokens after the first over the time since the first. Only from real token events: an engine that
+            // does not stream sends everything at the end, which says nothing about either (null).
+            t.insert("engine_streamed".into(), json!(st.n_events > 0 || ids.is_empty()));
             t.insert("ttft_ms".into(), json!(st.t_first.map(|f| round1((f - t_start).as_secs_f64() * 1000.0))));
             let rate = st.t_first.and_then(|f| {
                 let dt = f.elapsed().as_secs_f64();
-                (ids.len() > 1 && dt > 0.0).then(|| ((ids.len() - 1) as f64 / dt * 100.0).round() / 100.0)
+                (st.n_event_ids > 1 && dt > 0.0).then(|| ((st.n_event_ids - 1) as f64 / dt * 100.0).round() / 100.0)
             });
             t.insert("stream_per_second".into(), json!(rate));
             t.insert("stream_deltas".into(), json!(st.n_deltas));
-            if gen.get("cancelled") == Some(&Value::Bool(true)) {
-                t.insert("cancelled".into(), json!(if stopped_on_str { "stop_string" } else { "client" }));
-            }
+        }
+        if gen.get("cancelled") == Some(&Value::Bool(true)) {
+            let backlog = st.as_ref().map(|s| s.backlog).unwrap_or(false);
+            let why = if stopped_on_str {
+                "stop_string"
+            } else if backlog {
+                "backlog"
+            } else {
+                "client"
+            };
+            t.insert("cancelled".into(), json!(why));
+        }
+        if n_emitted != ids.len() {
+            // computed after the stop string, not part of the answer
+            t.insert("discarded_n".into(), json!(ids.len() - n_emitted));
+        }
+        if let Some(s) = st.as_mut() {
+            s.start(); // nothing streamed (no token): the 200 goes out with the reply
         }
         let n_calls = p.calls.len();
         let resp = json!({
@@ -597,8 +620,8 @@ impl Worker {
             "object": "chat.completion",
             "created": st.as_ref().map(|s| s.created).unwrap_or(now_s() as i64), "model": self.shared.model_id, "system_fingerprint": "eryth",
             "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-            "usage": {"prompt_tokens": prompt.len(), "completion_tokens": ids.len(),
-                      "total_tokens": prompt.len() + ids.len(),
+            "usage": {"prompt_tokens": prompt.len(), "completion_tokens": n_emitted,
+                      "total_tokens": prompt.len() + n_emitted,
                       "prompt_tokens_details": {"cached_tokens": load.cache_n}},
             "timings": timings,
         });
@@ -608,14 +631,104 @@ impl Worker {
         }
         if let Some(f) = self.stats_log.as_mut() {
             let mut row = obj(json!({"t": (now_s() * 100.0).round() / 100.0, "prompt_tokens": prompt.len(),
-                                     "completion_tokens": ids.len(), "finish": finish, "tool_calls": n_calls}));
+                                     "completion_tokens": n_emitted, "finish": finish, "tool_calls": n_calls}));
             row.extend(obj(timings.clone()));
             let _ = writeln!(f, "{}", Value::Object(row));
             let _ = f.flush();
         }
-        log_request(prompt.len(), &load, pn, &timings, dn, finish, wall_ms, st.is_some());
+        log_request(prompt.len(), &load, pn, &timings, dn, finish, wall_ms, is_stream);
         Ok(resp)
     }
+}
+
+/// A request's fields that can be checked without the engine.
+struct Checked {
+    samp: Map<String, Value>,
+    /// max_tokens / max_completion_tokens; None: no limit (absent, null or -1)
+    req_max: Option<i64>,
+    stops: Vec<String>,
+}
+
+/// body[k] checked: None when absent or null, else a finite number in [lo, hi] (HTTP 400 otherwise). `integer`:
+/// it must be integral (an integral float is fine).
+fn number(
+    body: &Map<String, Value>,
+    k: &str,
+    lo: Option<f64>,
+    hi: Option<f64>,
+    integer: bool,
+) -> Result<Option<f64>, ReqErr> {
+    let v = match body.get(k) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let what = if integer { "an integer" } else { "a number" };
+    let Some(x) = v.as_f64().filter(|x| x.is_finite()) else {
+        let shown: String = v.to_string().chars().take(60).collect();
+        return Err(ReqErr::bad(format!("{k} must be {what}, got {shown}")));
+    };
+    if integer && x.fract() != 0.0 {
+        return Err(ReqErr::bad(format!("{k} must be an integer, got {x}")));
+    }
+    if lo.is_some_and(|lo| x < lo) || hi.is_some_and(|hi| x > hi) {
+        let shown = if integer { format!("{}", x as i64) } else { py::float_repr(x) };
+        let rng = match (lo, hi) {
+            (Some(lo), Some(hi)) => format!("between {} and {}", py::float_repr(lo), py::float_repr(hi)),
+            (Some(lo), None) => format!("at least {}", lo as i64),
+            _ => String::new(),
+        };
+        return Err(ReqErr::bad(format!("{k} must be {rng}, got {shown}")));
+    }
+    Ok(Some(x))
+}
+
+/// Everything about a request that can be checked without the engine (HTTP 400): run before queueing and again in
+/// complete(). Sampling: null = not set (the model's generation_config default, a random seed), as the Python server.
+fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64) -> Result<Checked, ReqErr> {
+    let dflt = |k: &str, d: f64| g.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
+    let mut s = Map::new();
+    let temp = number(body, "temperature", Some(0.0), None, false)?.unwrap_or(dflt("temperature", 1.0));
+    s.insert("temperature".into(), json!(temp));
+    s.insert("top_p".into(), json!(number(body, "top_p", Some(0.0), Some(1.0), false)?.unwrap_or(dflt("top_p", 1.0))));
+    let top_k = number(body, "top_k", Some(-1.0), None, true)?.unwrap_or(dflt("top_k", 0.0)) as i64;
+    s.insert("top_k".into(), json!(top_k.max(0))); // 0 and -1: off
+    s.insert("min_p".into(), json!(number(body, "min_p", Some(0.0), Some(1.0), false)?.unwrap_or(0.0)));
+    number(body, "seed", None, None, true)?;
+    let seed = match body.get("seed").and_then(|v| v.as_number()) {
+        // the engine reads a JSON double: keep the seed below 2^53 (as Python's seed % 2**53)
+        Some(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => i.rem_euclid(1 << 53),
+            (None, Some(u)) => (u % (1 << 53)) as i64,
+            _ => (n.as_f64().unwrap_or(0.0) as i128).rem_euclid(1 << 53) as i64,
+        },
+        None => {
+            let mut b = [0u8; 4];
+            unsafe { libc::arc4random_buf(b.as_mut_ptr() as *mut libc::c_void, 4) };
+            (u32::from_le_bytes(b) & 0x7fff_ffff) as i64
+        }
+    };
+    s.insert("seed".into(), json!(seed));
+    if spec != 0 {
+        s.insert("spec".into(), json!(spec));
+    }
+    let key = if body.get("max_completion_tokens").is_some_and(|v| !v.is_null()) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let req_max = number(body, key, Some(-1.0), None, true)?.map(|m| m as i64);
+    if req_max == Some(0) {
+        return Err(ReqErr::bad(format!("{key} must be at least 1 (or -1 for no limit), got 0")));
+    }
+    match body.get("stop") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        Some(Value::Array(a)) if a.iter().all(|x| x.is_string()) => {}
+        Some(_) => return Err(ReqErr::bad("stop must be a string or a list of strings")),
+    }
+    if !matches!(body.get("chat_template_kwargs"), None | Some(Value::Null) | Some(Value::Object(_))) {
+        return Err(ReqErr::bad("chat_template_kwargs must be an object"));
+    }
+    Ok(Checked { samp: s, req_max: req_max.filter(|&m| m != -1), stops: chat::stop_list(body.get("stop")) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,33 +743,43 @@ fn log_request(prompt: usize, load: &Load, pn: i64, t: &Value, dn: i64, finish: 
     );
     if stream {
         s += &format!(" stream ttft={}ms", t["ttft_ms"]);
-        if let Some(c) = t.get("cancelled").and_then(|c| c.as_str()) {
-            s += &format!(" cancelled={c}");
-        }
+    }
+    if let Some(c) = t.get("cancelled").and_then(|c| c.as_str()) {
+        s += &format!(" cancelled={c}");
     }
     log(&s);
 }
 
 /// One streaming request on the worker side: engine token events -> text pieces -> OpenAI deltas, sent to the
-/// HTTP handler as Item::Start / Item::Delta (the worker then sends Item::End or Item::Error).
+/// HTTP handler as Item::Start / Item::Delta (the worker then sends Item::End or Item::Error). Item::Start goes
+/// out with the first generated token (or before the final reply), so the handler commits the 200 only then. With
+/// no ctx it only watches for stop strings (a non-streaming request with `stop`): nothing is sent.
 struct Stream {
-    ctx: StreamCtx,
+    ctx: Option<StreamCtx>,
     stop_ids: Vec<u32>,
     dec: chat::IncrementalDecoder,
     parser: chat::StreamParser,
     id: String,
     created: i64,
-    text: String, // everything decoded (before any stop-string cut)
-    n_ids: usize, // generated ids seen in events, the stop token included
-    ended: bool,  // a stop token arrived: nothing after it is text
+    text: String,       // everything decoded (before any stop-string cut)
+    n_ids: usize,       // generated ids seen (events and catch-up), the stop token included
+    n_emitted: usize,   // ids up to the stop token or the one that completed a stop string
+    n_events: usize,    // token events from the engine (0: it does not stream)
+    n_event_ids: usize, // ids that came in token events
+    ended: bool,        // a stop token arrived: nothing after it is text
     started: bool,
+    backlog: bool, // the client stopped reading: generation was stopped
     t_first: Option<Instant>,
     n_deltas: usize,
     err: Option<String>,
+    // for reset()
+    thinking: bool,
+    tools: Option<Value>,
+    stop: Option<Value>,
 }
 
 impl Stream {
-    fn new(ctx: StreamCtx, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
+    fn new(ctx: Option<StreamCtx>, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
         Stream {
             ctx,
             stop_ids: vec![],
@@ -666,27 +789,59 @@ impl Stream {
             created: now_s() as i64,
             text: String::new(),
             n_ids: 0,
+            n_emitted: 0,
+            n_events: 0,
+            n_event_ids: 0,
             ended: false,
             started: false,
+            backlog: false,
             t_first: None,
             n_deltas: 0,
             err: None,
+            thinking,
+            tools: tools.cloned(),
+            stop: stop.cloned(),
         }
     }
 
+    /// Before a retry (nothing was sent): forget what the failed attempt saw.
+    fn reset(&mut self) {
+        let ctx = self.ctx.take();
+        let (thinking, tools, stop) = (self.thinking, self.tools.take(), self.stop.take());
+        let (id, created) = (std::mem::take(&mut self.id), self.created);
+        *self = Stream::new(ctx, thinking, tools.as_ref(), stop.as_ref());
+        self.id = id;
+        self.created = created;
+    }
+
+    fn cancelled(&self) -> bool {
+        self.ctx.as_ref().is_some_and(|c| c.cancel.load(Ordering::SeqCst))
+    }
+
     fn start(&mut self) {
-        if !self.started {
+        if let (false, Some(ctx)) = (self.started, &self.ctx) {
             self.started = true;
-            let _ = self.ctx.tx.send(Item::Start { id: self.id.clone(), created: self.created });
+            let _ = ctx.tx.send(Item::Start { id: self.id.clone(), created: self.created });
         }
     }
 
     fn put(&mut self, deltas: Result<chat::Deltas, String>) {
         match deltas {
             Ok(ds) => {
+                if self.ctx.is_none() || ds.is_empty() {
+                    return;
+                }
+                self.start();
+                let ctx = self.ctx.as_ref().unwrap();
                 for d in ds {
                     self.n_deltas += 1;
-                    let _ = self.ctx.tx.send(Item::Delta(d));
+                    ctx.pending.fetch_add(1, Ordering::SeqCst);
+                    let _ = ctx.tx.send(Item::Delta(d));
+                }
+                let waiting = ctx.pending.load(Ordering::SeqCst);
+                if waiting > MAX_BACKLOG && !self.backlog {
+                    log(&format!("stream: client not reading ({waiting} deltas waiting), stopping generation"));
+                    self.backlog = true;
                 }
             }
             Err(e) => {
@@ -697,29 +852,42 @@ impl Stream {
         }
     }
 
-    fn add(&mut self, fmt: &ChatFormat, ids: &[u32]) {
+    fn add(&mut self, fmt: &ChatFormat, ids: &[u32], event: bool) {
         self.n_ids += ids.len();
-        if self.t_first.is_none() && !ids.is_empty() {
-            self.t_first = Some(Instant::now());
-        }
-        if self.ended || self.parser.stopped {
-            return;
+        if event && !ids.is_empty() {
+            self.n_events += 1;
+            self.n_event_ids += ids.len();
+            if self.t_first.is_none() {
+                self.t_first = Some(Instant::now());
+                self.start();
+            }
         }
         if self.stop_ids.is_empty() {
             self.stop_ids = fmt.stop_ids.clone();
         }
-        let mut ids = ids;
-        if let Some(k) = ids.iter().position(|t| self.stop_ids.contains(t)) {
-            ids = &ids[..k];
-            self.ended = true;
+        // one id at a time: n_emitted knows which token completed a stop string
+        for &t in ids {
+            if self.ended || self.parser.stopped || self.err.is_some() {
+                return;
+            }
+            self.n_emitted += 1;
+            if self.stop_ids.contains(&t) {
+                self.ended = true;
+                return;
+            }
+            match self.dec.add(fmt, &[t]) {
+                Ok(piece) if !piece.is_empty() => {
+                    self.text += &piece;
+                    let d = self.parser.feed(&piece);
+                    self.put(d);
+                }
+                Ok(_) => {}
+                Err(e) => self.put(Err(e)),
+            }
         }
-        let piece = self.dec.add(fmt, ids);
-        self.text += &piece;
-        let d = self.parser.feed(&piece);
-        self.put(d);
     }
 
-    /// Engine event -> true to stop generation (client gone, a stop string was hit, or a parser error).
+    /// Engine event -> true to stop generation (client gone or not reading, a stop string was hit, or an error).
     fn on_event(&mut self, fmt: &ChatFormat, ev: &Reply) -> bool {
         if ev.get("event").and_then(|e| e.as_str()) == Some("token") {
             let ids: Vec<u32> = ev
@@ -727,9 +895,9 @@ impl Stream {
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect())
                 .unwrap_or_default();
-            self.add(fmt, &ids);
+            self.add(fmt, &ids, true);
         }
-        self.ctx.cancel.load(Ordering::SeqCst) || self.parser.stopped || self.err.is_some()
+        self.cancelled() || self.backlog || self.parser.stopped || self.err.is_some()
     }
 
     /// The engine's reply is in: catch up on ids no event carried (an engine without streaming), flush the held
@@ -743,14 +911,14 @@ impl Stream {
     ) -> Result<(chat::Parsed, bool), String> {
         if self.n_ids < gen_ids.len() {
             let rest = gen_ids[self.n_ids..].to_vec();
-            self.add(fmt, &rest);
+            self.add(fmt, &rest, false);
         }
         if !self.parser.stopped {
-            let piece = self.dec.flush(fmt);
+            let piece = self.dec.flush(fmt)?;
             self.text += &piece;
             let d = self.parser.feed(&piece);
             self.put(d);
-            let full = fmt.decode(out_ids);
+            let full = fmt.decode(out_ids)?;
             if full != self.text {
                 // the pieces must add up to the full decode; if not, the full decode wins
                 log(&format!(
@@ -825,6 +993,8 @@ struct SseBody {
     pending: std::collections::VecDeque<Bytes>,
     done: bool,
     guard: CancelGuard,
+    /// the worker's count of deltas not yet taken (StreamCtx::pending)
+    backlog: Arc<AtomicUsize>,
 }
 
 impl SseBody {
@@ -845,6 +1015,7 @@ impl SseBody {
         match it {
             Item::Start { .. } => {}
             Item::Delta(d) => {
+                self.backlog.fetch_sub(1, Ordering::SeqCst);
                 let c = self.chunk(d, Value::Null);
                 self.event(&c);
             }
@@ -909,6 +1080,10 @@ struct Http {
     shared: Arc<Shared>,
     jobs: mpsc::Sender<Job>,
     test_hooks: bool,
+    /// for checking requests before queueing
+    gen_config: Map<String, Value>,
+    spec: i64,
+    max_queue: usize,
 }
 
 impl Http {
@@ -926,11 +1101,14 @@ impl Http {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut guard = CancelGuard { cancel: cancel.clone(), armed: true };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pending = Arc::new(AtomicUsize::new(0));
         self.shared.queue.fetch_add(1, Ordering::SeqCst);
-        if self.jobs.send(Job::Complete { body, out: Out::Stream(StreamCtx { tx, cancel }) }).is_err() {
+        let ctx = StreamCtx { tx, cancel, pending: pending.clone() };
+        if self.jobs.send(Job::Complete { body, out: Out::Stream(ctx) }).is_err() {
             return send_error(&ReqErr::internal("the worker is gone"));
         }
-        // queued and prefilling: wait for start (or an error); a client that leaves drops this future
+        // queued, prefilling and until the first token: wait for start (or an error); a client that leaves drops
+        // this future
         let (id, created) = match rx.recv().await {
             Some(Item::Start { id, created }) => (id, created),
             Some(Item::Error(e)) => {
@@ -947,7 +1125,8 @@ impl Http {
         };
         let base = obj(json!({"id": id, "object": "chat.completion.chunk", "created": created,
                               "model": self.shared.model_id, "system_fingerprint": "eryth"}));
-        let mut sse = SseBody { rx, base, include_usage, pending: Default::default(), done: false, guard };
+        let mut sse =
+            SseBody { rx, base, include_usage, pending: Default::default(), done: false, guard, backlog: pending };
         let role = sse.chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         sse.event(&role);
         Response::builder()
@@ -1005,8 +1184,19 @@ impl Http {
         if path != "/v1/chat/completions" && path != "/chat/completions" && !is_test {
             return send_error(&ReqErr { code: 404, message: "not found".into(), etype: "not_found_error" });
         }
-        let data = match req.into_body().collect().await {
+        let too_large = || ReqErr {
+            code: 413,
+            message: format!("request body too large (at most {MAX_BODY} bytes)"),
+            etype: "invalid_request_error",
+        };
+        let declared =
+            req.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > MAX_BODY as u64) {
+            return send_error(&too_large());
+        }
+        let data = match http_body_util::Limited::new(req.into_body(), MAX_BODY).collect().await {
             Ok(b) => b.to_bytes(),
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => return send_error(&too_large()),
             Err(e) => return send_error(&ReqErr::bad(format!("reading the body: {e}"))),
         };
         let body: Value = if data.is_empty() {
@@ -1022,6 +1212,20 @@ impl Http {
         };
         if is_test {
             return send_json(200, &self.hook("engine", body).await);
+        }
+        if self.shared.status.lock().unwrap().ready {
+            // malformed fields: 400 now, not after waiting in the queue
+            if let Err(e) = check(&body, &self.gen_config, self.spec) {
+                return send_error(&e);
+            }
+        }
+        let queued = self.shared.queue.load(Ordering::SeqCst);
+        if queued >= self.max_queue {
+            return send_error(&ReqErr {
+                code: 503,
+                message: format!("server busy: {queued} requests queued"),
+                etype: "unavailable_error",
+            });
         }
         if body.get("stream").map(py::truthy).unwrap_or(false) {
             return self.send_stream(body).await;
@@ -1132,8 +1336,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     log(&format!("listening on http://{}:{} (loading engine: {})", a.host, a.port, engine.cmd.join(" ")));
     let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let snapshot_bytes = (a.snapshot_gb * 1e9) as u64;
+    let gen_config = fmt.gen_config.clone();
     let worker = Worker {
-        cache: PromptCache::new(a.snapshots, snapshot_bytes),
+        cache: PromptCache::new(a.snapshots, snapshot_bytes, a.cache_generated),
         a: a.clone(),
         fmt,
         engine,
@@ -1144,6 +1349,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         stats_log,
         last: Value::Null,
         shared: shared.clone(),
+        engine_streams: None,
     };
     std::thread::Builder::new()
         .name("engine".into())
@@ -1164,7 +1370,14 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         let shared = shared2;
         listener.set_nonblocking(true).expect("nonblocking listener");
         let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
-        let http = Arc::new(Http { shared: shared.clone(), jobs: jobs_tx, test_hooks: a.test_hooks });
+        let http = Arc::new(Http {
+            shared: shared.clone(),
+            jobs: jobs_tx,
+            test_hooks: a.test_hooks,
+            gen_config,
+            spec: a.spec,
+            max_queue: a.max_queue,
+        });
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         loop {

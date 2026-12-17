@@ -19,7 +19,9 @@ fi
 mkdir -p build
 xxd -i -n kernels_metal src/kernels.metal > build/kernels_src.h
 server=(-DERYTH_NO_SERVER)
-if [ "${ERYTH_NO_SERVER:-0}" != 1 ]; then
+if [ "${ERYTH_NO_SERVER:-0}" = 1 ]; then
+  echo "build.sh: WARNING: ERYTH_NO_SERVER=1: building the engine only, without 'eryth server' (not for release)" >&2
+else
   command -v cargo >/dev/null || { echo "build.sh: cargo not found; install Rust or set ERYTH_NO_SERVER=1" >&2; exit 1; }
   cargo build --release --locked --manifest-path server-rs/Cargo.toml --lib
   server=(server-rs/target/release/liberyth_server.a)

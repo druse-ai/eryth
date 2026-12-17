@@ -13,7 +13,16 @@ decode 12.6 ms/token, about the M4 Pro's measured speeds.
 Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when generation started) to generate replies;
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
 eryth, which feeds every generated token); MOCK_LOAD_S=<s> sleeps before the first reply (slow load);
-MOCK_DIE_AFTER=<n> exits after n commands (crash test).
+MOCK_DIE_AFTER=<n> exits after n commands (crash test); MOCK_NO_STREAM=1 imitates a protocol v0 engine (no
+"protocol"/"stream" in info, generate never sends token events).
+
+Snapshot memory (as an engine with a snapshot budget): a snapshot costs 1000 + 10 bytes per token while the live
+state still starts with it (shared KV), 15 per token once the live state has diverged (a private copy). prefill,
+generate, restore, truncate, snapshot, drop, reset and info replies carry "snapshot_bytes" {name: bytes} for every
+snapshot held (MOCK_NO_SNAPSHOT_BYTES=1: an older engine without it). MOCK_SNAP_BUDGET=<bytes> (0 = none): after
+those commands the oldest snapshots are evicted until the total fits; a snapshot that cannot fit even alone fails
+with ok:false "snapshot: out of memory ...". With MOCK_DEBUG, info also reports "prefill_paths" (the "path" of
+every prefill so far).
 
 Streaming (generate with "stream": true): one {"event": "token", "ids": [...]} line per chunk, chunk sizes cycling
 through MOCK_STREAM_CHUNKS (default "1"; e.g. "1,3,2" imitates accepted speculative runs), MOCK_TOKEN_S seconds per
@@ -82,19 +91,34 @@ def main():
     debug = os.environ.get("MOCK_DEBUG") == "1"
     stop_in_state = os.environ.get("MOCK_STOP_IN_STATE", "1") == "1"
     die_after = int(os.environ.get("MOCK_DIE_AFTER", "0"))
+    no_stream = os.environ.get("MOCK_NO_STREAM") == "1"
+    send_sizes = os.environ.get("MOCK_NO_SNAPSHOT_BYTES") != "1"
+    budget = int(os.environ.get("MOCK_SNAP_BUDGET", "0"))
+    paths = []
     time.sleep(float(os.environ.get("MOCK_LOAD_S", "0")))
     print(f"mock engine: model {a.model}, ctx {a.ctx}", file=sys.stderr, flush=True)
 
     chunks = [int(x) for x in os.environ.get("MOCK_STREAM_CHUNKS", "1").split(",")]
     token_s = float(os.environ.get("MOCK_TOKEN_S", "0"))
     stdin = Lines()
-    live, snaps, n_cmds, n_gen = [], {}, 0, 0
+    live, snaps, n_cmds, n_gen = [], {}, 0, 0   # snaps: name -> ids, oldest first
+
+    def size(ids):
+        return 1000 + (10 if live[:len(ids)] == ids else 15) * len(ids)
+
+    def evict(keep=None):
+        while budget and sum(size(v) for v in snaps.values()) > budget:
+            old = next((k for k in snaps if k != keep), None)
+            if old is None:
+                break
+            del snaps[old]
     for line in stdin:
         if not line.strip():
             continue
         n_cmds += 1
         if die_after and n_cmds > die_after:
             sys.exit(3)
+        cmd = None
         try:
             c = json.loads(line)
             cmd = c.get("cmd")
@@ -102,6 +126,10 @@ def main():
             if cmd == "info":
                 r.update(model="mock-qwen4", bits=4, vocab=tok.get_vocab_size(), ctx=a.ctx, n_tokens=len(live), kv_bits=a.kv,
                          snapshots=sorted(snaps))
+                if not no_stream:
+                    r.update(protocol=1, stream=True)
+                if debug:
+                    r["prefill_paths"] = paths
             elif cmd == "reset":
                 live = []
                 r["n_tokens"] = 0
@@ -110,6 +138,7 @@ def main():
                 if len(live) + len(ids) > a.ctx:
                     raise ValueError("context full: n_tokens + ids > ctx")
                 live = live + list(ids)
+                paths.append(c.get("path"))
                 r.update(n_tokens=len(live), prompt_n=len(ids), prompt_ms=round(8.7 * len(ids), 3), prompt_tps=115.0)
             elif cmd == "generate":
                 if not live:
@@ -132,7 +161,7 @@ def main():
                 mx = min(mx, a.ctx - len(live))
                 if len(ids) > mx:
                     ids, finish = ids[:mx], "length"
-                if c.get("stream"):
+                if c.get("stream") and not no_stream:
                     sent, k = 0, 0
                     while sent < len(ids):
                         n = chunks[k % len(chunks)]
@@ -151,8 +180,13 @@ def main():
                     r["state"] = state
                     r["sampling"] = {k: c.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "seed")}
             elif cmd == "snapshot":
+                snaps.pop(c["name"], None)
                 snaps[c["name"]] = list(live)
-                r.update(n_tokens=len(live), bytes=1000 + 10 * len(live))
+                evict(keep=c["name"])
+                if budget and size(live) > budget:
+                    del snaps[c["name"]]
+                    raise MemoryError(f"snapshot: out of memory ({size(live)} bytes, budget {budget})")
+                r.update(n_tokens=len(live), bytes=size(live))
             elif cmd == "restore":
                 if c["name"] not in snaps:
                     raise ValueError(f"restore: no snapshot {c['name']!r}")
@@ -167,11 +201,16 @@ def main():
             elif cmd == "cancel":
                 pass  # generation already over (or just cancelled): nothing to do
             elif cmd == "drop":
-                snaps.pop(c["name"], None)
+                if snaps.pop(c["name"], None) is None:
+                    raise ValueError("no such snapshot")
             else:
                 raise ValueError(f"unknown cmd {cmd!r}")
         except Exception as e:  # noqa: BLE001
             r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if cmd in ("prefill", "generate", "restore", "truncate", "snapshot", "drop", "reset", "info"):
+            evict()
+            if send_sizes:
+                r["snapshot_bytes"] = {k: size(v) for k, v in snaps.items()}
         sys.stdout.write(json.dumps(r) + "\n")
         sys.stdout.flush()
 

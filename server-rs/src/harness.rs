@@ -43,10 +43,10 @@ fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, Stri
                 Err(e) => template_err(e),
             }
         }
-        "encode" => json!({"ids": fmt.as_ref().unwrap().encode(get("text").as_str().unwrap_or(""))}),
+        "encode" => json!({"ids": fmt.as_ref().unwrap().encode(get("text").as_str().unwrap_or(""))?}),
         "decode" => {
             let ids: Vec<u32> = serde_json::from_value(get("ids")).map_err(|e| e.to_string())?;
-            json!({"text": fmt.as_ref().unwrap().decode(&ids)})
+            json!({"text": fmt.as_ref().unwrap().decode(&ids)?})
         }
         "info" => {
             let f = fmt.as_ref().unwrap();
@@ -95,9 +95,9 @@ fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, Stri
             let f = fmt.as_ref().unwrap();
             let piece = if opn == "dec_add" {
                 let ids: Vec<u32> = serde_json::from_value(get("ids")).map_err(|e| e.to_string())?;
-                d.add(f, &ids)
+                d.add(f, &ids)?
             } else {
-                d.flush(f)
+                d.flush(f)?
             };
             json!({"piece": piece})
         }
@@ -110,6 +110,15 @@ fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, Stri
                 p.finish(get("finished").as_bool().unwrap_or(false))
             };
             deltas(p, d)?
+        }
+        "find_stop" => {
+            // Python's str index semantics: start and the result in characters
+            let text = get("text").as_str().unwrap_or("").to_string();
+            let stops = chat::stop_list(Some(&get("stops")));
+            let start = get("start").as_u64().unwrap_or(0) as usize;
+            let bstart = text.char_indices().nth(start).map(|(i, _)| i).unwrap_or(text.len());
+            let index = chat::find_stop(&text, &stops, bstart).map(|j| text[..j].chars().count() as i64).unwrap_or(-1);
+            json!({"index": index})
         }
         other => return Err(format!("unknown op {other:?}")),
     })
