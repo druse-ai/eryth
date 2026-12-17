@@ -1,0 +1,163 @@
+[
+ {
+  "type": "function",
+  "function": {
+   "name": "list_dir",
+   "description": "List files and directories. Directories end with '/'. Long listings come in pages; the first line says the total and the offset for the next page.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Directory relative to the workspace. Default '.'"
+     },
+     "recursive": {
+      "type": "boolean",
+      "description": "List everything below path. Default false"
+     },
+     "offset": {
+      "type": "integer",
+      "description": "Skip this many results (for paging). Default 0"
+     },
+     "limit": {
+      "type": "integer",
+      "description": "Results per page. Default 200, max 500"
+     }
+    },
+    "required": []
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "read_file",
+   "description": "Read a text file with line numbers, 400 lines at a time. The first line says the total line count and where the next page starts. Line numbers are not part of the file: leave them out when you quote text to edit_file.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "description": "Default 1"
+     },
+     "end_line": {
+      "type": "integer",
+      "description": "Default start_line + 399"
+     }
+    },
+    "required": [
+     "path"
+    ]
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "edit_file",
+   "description": "Replace exact text in a file of any size. Fails if old is missing, or appears more than once and replace_all is false (then add surrounding lines to make it unique).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string"
+     },
+     "old": {
+      "type": "string"
+     },
+     "new": {
+      "type": "string"
+     },
+     "replace_all": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "path",
+     "old",
+     "new"
+    ]
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "batch",
+   "description": "Run up to 300 file operations in one call, in order. Each op is an object with 'op' (move, copy, delete, make_dir, write_file, edit_file) plus that tool's arguments, e.g. {\"op\": \"move\", \"src\": \"a.txt\", \"dst\": \"b/a.txt\"}. A failed op does not stop the rest; the reply lists every failure. Keep each call to about 40 ops: very long arguments tend to get corrupted. Copy paths exactly from tool output; do not retype them from memory.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "ops": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     }
+    },
+    "required": [
+     "ops"
+    ]
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "rollback",
+   "description": "Undo: restore the workspace to the last checkpoint. Every recipe, replace_in_files and batch call saves one automatically first, so this undoes the last bulk change.",
+   "parameters": {
+    "type": "object",
+    "properties": {},
+    "required": []
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "verify",
+   "description": "Check the workspace mechanically before saying you are done. Each check is one object: {\"count\": \"path/**/*.log\", \"equals\": N} (or at_least), {\"exists\": p}, {\"missing\": p}, {\"contains\": file, \"text\": s, \"times\": N?}, {\"absent\": file, \"text\": s}, {\"lines\": file, \"equals\": N}, {\"sorted\": file}, {\"unique\": file}, {\"same\": a, \"as\": b}. Returns PASS/FAIL per check with the real numbers.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "checks": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     }
+    },
+    "required": [
+     "checks"
+    ]
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "run_python",
+   "description": "Run a short Python 3 script, cwd = the workspace root, so relative paths work like the other tools. Use this for anything you'd rather compute than do by hand across many files: parsing, aggregating, deduping, date math. Standard library only (packages can't be installed). Write your real output with open()/csv/json inside the script; print() is just for your own debugging and is returned to you along with stderr, truncated.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "code": {
+      "type": "string",
+      "description": "full Python source to run"
+     },
+     "timeout": {
+      "type": "integer",
+      "description": "seconds before it's killed, default 60, max 120"
+     }
+    },
+    "required": [
+     "code"
+    ]
+   }
+  }
+ }
+]

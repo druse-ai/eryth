@@ -1,0 +1,287 @@
+"""The server against mock_engine.py: prompt cache, context limits, crash recovery, and the HTTP API as
+an external agent harness uses it."""
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from util import MODEL_DIR, SERVER, needs_model
+
+from cases import SYSTEM, TOOLS
+from server import HTTPError, Server
+
+MOCK = f"{sys.executable} {SERVER / 'mock_engine.py'}"
+CALL_LS = ("Look first.</think><tool_call>\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>\n"
+           "</tool_call><|im_end|>")
+CALL_READ = ("Now read it.</think><tool_call>\n<function=read_file>\n<parameter=path>\ncalc.py\n</parameter>\n"
+             "</function>\n</tool_call><|im_end|>")
+DONE = "All good.</think>The file is fine.<|im_end|>"
+# the same reply in a non-canonical layout: re-rendering trims the whitespace, so the live state no longer matches
+CALL_LS_LOOSE = ("\nLook first.\n</think>\n\n<tool_call>\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n"
+                 "</function>\n</tool_call><|im_end|>")
+
+
+def make_server(script=(), ctx=32768, snapshots=4, kv=None, **env):
+    f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump(list(script), f)
+    f.close()
+    os.environ.update({"MOCK_SCRIPT": f.name, "MOCK_DEBUG": "1", "MOCK_STOP_IN_STATE": "1", "MOCK_DIE_AFTER": "0",
+                       **{k: str(v) for k, v in env.items()}})
+    a = argparse.Namespace(model=str(MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
+                           model_id="mock", snapshots=snapshots, snapshot_gb=0, spec=0, stats_log=None, kv=kv)
+    srv = Server(a)
+    srv.script_path = f.name
+    srv.start_engine()
+    return srv
+
+
+def body(messages, **kw):
+    return {"messages": messages, "tools": TOOLS, "tool_choice": "auto", "temperature": 1.0, "top_p": 0.95,
+            "top_k": 20, "min_p": 0.0, "max_tokens": 4096, "chat_template_kwargs": {"preserve_thinking": True}, **kw}
+
+
+def reply_msg(resp):
+    m = resp["choices"][0]["message"]
+    am = {"role": "assistant", "content": m.get("content") or ""}
+    if m.get("tool_calls"):
+        am["tool_calls"] = m["tool_calls"]
+    if m.get("reasoning_content"):
+        am["reasoning_content"] = m["reasoning_content"]
+    return am
+
+
+@needs_model
+class TestCache(unittest.TestCase):
+    def tearDown(self):
+        self.srv.engine.stop()
+        os.unlink(self.srv.script_path)
+
+    def turn(self, msgs, **kw):
+        resp = self.srv.complete(body(msgs, **kw))
+        # the engine held exactly the prompt when generation started
+        self.assertEqual(self.srv.last["gen"]["state"], self.srv.last["prompt_ids"])
+        return resp
+
+    def test_agent_turns_prefill_only_the_suffix(self):
+        self.srv = make_server([CALL_LS, CALL_READ, DONE])
+        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Check calc.py."}]
+        r1 = self.turn(msgs)
+        t1 = r1["timings"]
+        p1 = r1["usage"]["prompt_tokens"]
+        self.assertEqual((t1["cache_n"], t1["prompt_n"], t1["cache_source"]), (0, p1, "none"))
+        self.assertEqual(r1["choices"][0]["finish_reason"], "tool_calls")
+        call = r1["choices"][0]["message"]["tool_calls"][0]
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"path": "."})
+        self.assertEqual(r1["choices"][0]["message"]["reasoning_content"], "Look first.")
+
+        msgs += [reply_msg(r1), {"role": "tool", "tool_call_id": call["id"], "content": "calc.py\ntest_calc.py"}]
+        r2 = self.turn(msgs)
+        t2, p2 = r2["timings"], r2["usage"]["prompt_tokens"]
+        gen1 = r1["usage"]["completion_tokens"]
+        # canonical reply: the live state (prompt 1 + the whole reply, <|im_end|> included) is a prefix
+        self.assertEqual(t2["cache_source"], "live")
+        self.assertEqual(t2["cache_n"], p1 + gen1)
+        self.assertEqual(t2["prompt_n"], p2 - t2["cache_n"])
+        self.assertLess(t2["prompt_n"], 40)
+
+        call2 = r2["choices"][0]["message"]["tool_calls"][0]
+        msgs += [reply_msg(r2), {"role": "tool", "tool_call_id": call2["id"], "content": "def add(a, b): ..."}]
+        r3 = self.turn(msgs)
+        self.assertEqual(r3["timings"]["cache_source"], "live")
+        self.assertEqual(r3["choices"][0]["message"]["content"], "The file is fine.")
+        self.assertEqual(r3["choices"][0]["finish_reason"], "stop")
+        tot = self.srv.cache.totals
+        self.assertEqual((tot["requests"], tot["live_hits"], tot["misses"]), (3, 2, 1))
+
+    def test_loose_reply_falls_back_to_snapshot(self):
+        self.srv = make_server([CALL_LS_LOOSE, DONE])
+        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Check calc.py."}]
+        r1 = self.turn(msgs)
+        call = r1["choices"][0]["message"]["tool_calls"][0]
+        msgs += [reply_msg(r1), {"role": "tool", "tool_call_id": call["id"], "content": "calc.py"}]
+        r2 = self.turn(msgs)
+        t2 = r2["timings"]
+        self.assertEqual(t2["cache_source"], "p1")          # the snapshot at the end of prompt 1
+        self.assertEqual(t2["cache_n"], r1["usage"]["prompt_tokens"])
+        self.assertEqual(t2["prompt_n"], r2["usage"]["prompt_tokens"] - r1["usage"]["prompt_tokens"])
+
+    def test_edited_history_uses_older_snapshot_and_eviction(self):
+        self.srv = make_server(snapshots=2)
+        base = [{"role": "system", "content": SYSTEM}]
+        convo = list(base)
+        for i in range(4):
+            convo.append({"role": "user", "content": f"Question {i}?"})
+            r = self.turn(convo)
+            convo.append(reply_msg(r))
+        self.assertEqual(list(self.srv.cache.snaps), ["p3", "p4"])
+        info = self.srv.engine.call("info")
+        self.assertEqual(sorted(info["snapshots"]), ["p3", "p4"])  # evicted ones were dropped in the engine too
+        # rewrite the last user turn: the live state and p4 no longer match, p3 (end of prompt 3) does
+        edited = convo[:-2] + [{"role": "user", "content": "A different question."}]
+        r = self.turn(edited)
+        self.assertEqual(r["timings"]["cache_source"], "p3")
+        # rewrite the first question: nothing kept matches, full prefill
+        r = self.turn(base + [{"role": "user", "content": "Brand new."}])
+        self.assertEqual((r["timings"]["cache_source"], r["timings"]["cache_n"]), ("none", 0))
+
+    def test_identical_retry_restores_without_prefill(self):
+        self.srv = make_server()
+        msgs = [{"role": "user", "content": "Hi"}]
+        r1 = self.turn(msgs)
+        r = self.turn(msgs)  # same prompt: the snapshot holds the next-token logits, nothing to prefill
+        self.assertEqual((r["timings"]["cache_source"], r["timings"]["prompt_n"]), ("p1", 0))
+        self.assertEqual(r["timings"]["cache_n"], r1["usage"]["prompt_tokens"])
+        self.assertEqual(list(self.srv.cache.snaps), ["p1"])   # no duplicate snapshot
+
+    def test_stop_token_outside_state(self):
+        # an engine that does not feed the stop token: n_tokens tells the server, the cache still lines up
+        self.srv = make_server([CALL_LS, DONE], MOCK_STOP_IN_STATE=0)
+        msgs = [{"role": "user", "content": "Check calc.py."}]
+        r1 = self.turn(msgs)
+        call = r1["choices"][0]["message"]["tool_calls"][0]
+        msgs += [reply_msg(r1), {"role": "tool", "tool_call_id": call["id"], "content": "calc.py"}]
+        r2 = self.turn(msgs)
+        self.assertEqual(r2["timings"]["cache_source"], "live")
+        self.assertEqual(r2["timings"]["cache_n"], r1["usage"]["prompt_tokens"] + r1["usage"]["completion_tokens"] - 1)
+
+    def test_context_overflow_and_length(self):
+        self.srv = make_server(["x" * 3000 + "</think>never closed"], ctx=600)
+        big = [{"role": "user", "content": "word " * 700}]
+        with self.assertRaises(HTTPError) as e:
+            self.srv.complete(body(big))
+        self.assertEqual(e.exception.code, 400)
+        self.assertIn("exceeds the available context size", e.exception.message)
+        r = self.srv.complete(body([{"role": "user", "content": "Hi"}], tools=None, max_tokens=50))
+        self.assertEqual(r["choices"][0]["finish_reason"], "length")
+        self.assertEqual(r["usage"]["completion_tokens"], 50)
+        self.assertEqual(r["choices"][0]["message"]["content"], "")    # still inside the reasoning
+
+    def test_thinking_off_and_sampling_passthrough(self):
+        self.srv = make_server(["Plain.<|im_end|>"])
+        r = self.srv.complete(body([{"role": "user", "content": "Hi"}], seed=7,
+                                   chat_template_kwargs={"enable_thinking": False}))
+        m = r["choices"][0]["message"]
+        self.assertEqual(m["content"], "Plain.")
+        self.assertNotIn("reasoning_content", m)
+        self.assertTrue(self.srv.last["prompt_text"].endswith("<think></think>"))
+        self.assertEqual(self.srv.last["gen"]["sampling"],
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "seed": 7})
+
+    def test_kv_flag_passed_to_engine(self):
+        self.srv = make_server(kv=8)
+        self.assertEqual(self.srv.engine.cmd[-2:], ["--kv", "8"])
+        self.assertEqual(self.srv.info["kv_bits"], 8)
+
+    def test_engine_crash_restarts(self):
+        # info, drop/reset at start = 2 commands; reset+prefill+snapshot+generate = 4 more; the 2nd request dies
+        self.srv = make_server(MOCK_DIE_AFTER=7)
+        self.srv.complete(body([{"role": "user", "content": "one"}]))
+        os.environ["MOCK_DIE_AFTER"] = "0"
+        r = self.srv.complete(body([{"role": "user", "content": "two"}]))
+        self.assertEqual(self.srv.restarts, 1)
+        self.assertEqual(r["timings"]["cache_source"], "none")
+        self.assertEqual(self.srv.last["gen"]["state"], self.srv.last["prompt_ids"])
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+@needs_model
+class TestHTTP(unittest.TestCase):
+    """server.py as a process, driven by an external agent loop (run_agent + chat)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = free_port()
+        cls.script = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump([CALL_LS, CALL_READ, DONE], cls.script)
+        cls.script.close()
+        cls.stats = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False).name
+        env = {**os.environ, "MOCK_SCRIPT": cls.script.name, "MOCK_LOAD_S": "1.5", "MOCK_DIE_AFTER": "0"}
+        cls.proc = subprocess.Popen([sys.executable, str(SERVER / "server.py"), "--model", str(MODEL_DIR),
+                                     "--engine", MOCK, "--port", str(cls.port), "--ctx", "65536",
+                                     "--stats-log", cls.stats], env=env, stderr=subprocess.DEVNULL)
+        cls.base = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(10)
+        os.unlink(cls.script.name)
+        os.unlink(cls.stats)
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=5) as r:
+            return r.status, json.load(r)
+
+    def test_flow(self):
+        codes = []
+        for _ in range(100):
+            try:
+                codes.append(self.get("/health")[0])
+                break
+            except urllib.error.HTTPError as e:
+                codes.append(e.code)
+            except OSError:
+                pass
+            time.sleep(0.1)
+        self.assertIn(503, codes)            # loading
+        self.assertEqual(codes[-1], 200)
+        st, models = self.get("/v1/models")
+        self.assertEqual(models["data"][0]["id"], MODEL_DIR.name)  # default id: the model dir name
+
+        ts = Path(__file__).resolve().parents[4] / "agent-harness"
+        if not (ts / "agent.py").is_file():
+            self.skipTest("agent harness not found")
+        sys.path.insert(0, str(ts))
+        import agent  # noqa: E402
+
+        class FakeSandbox:
+            calls = []
+
+            def call(self, name, args):
+                self.calls.append((name, args))
+                return {"list_dir": "calc.py\ntest_calc.py", "read_file": "1: def add(a, b): return a + b"}[name]
+
+        sb = FakeSandbox()
+        params = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "max_tokens": 16384,
+                  "chat_template_kwargs": {"preserve_thinking": True}}
+        stats = agent.run_agent(sb, "Check calc.py.", self.base, params, max_steps=10, keep_reasoning=True,
+                                tools=TOOLS)
+        self.assertEqual(stats["stop_reason"], "done", stats)
+        self.assertEqual(sb.calls, [("list_dir", {"path": "."}), ("read_file", {"path": "calc.py"})])
+        self.assertEqual((stats["req_n"], stats["timings_missing"], stats["tool_calls"]), (3, 0, 2))
+        self.assertGreater(stats["predicted_ms"], 0)
+        rows = [json.loads(x) for x in Path(self.stats).read_text().splitlines()]
+        self.assertEqual([r["cache_source"] for r in rows], ["none", "live", "live"])
+        self.assertEqual(stats["prompt_n"], sum(r["prompt_n"] for r in rows))
+
+        # an oversized prompt surfaces as agent.ContextOverflow, like llama-server's
+        with self.assertRaises(agent.ContextOverflow):
+            agent.chat(self.base, [{"role": "user", "content": "hello " * 70000}], params, tools=TOOLS)
+
+        # stream=true: one SSE delta, then finish + [DONE]
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(
+            {"messages": [{"role": "user", "content": "hi"}], "stream": True}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            events = [x for x in r.read().decode().split("\n\n") if x]
+        self.assertEqual(events[-1], "data: [DONE]")
+        self.assertEqual(len(events), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

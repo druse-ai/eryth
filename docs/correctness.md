@@ -1,0 +1,74 @@
+# Correctness
+
+## Correctness (M4 Pro, 4-bit, vs mlx-vlm main 0.8.5 / mlx 0.32.5)
+
+- **Per layer.** On the engine's own layer input, the per-token relative L2 error is:
+  - attention or delta half: 1.6-1.8e-3 (mean);
+  - MoE half: 2.8-3.8e-3 (mean).
+  - This holds at 498 tokens and at 16,380 tokens, where sparse QSA is active (layers 0, 2 and 3 checked).
+- **Over 40 layers the error drifts with the reference's own noise.** mlx-vlm's prefill path and its
+  token-by-token path differ from each other by 39% relative L2 at layer 39 on the same prompt. The engine is
+  34% from the token-by-token path.
+  - The cause: about 40% of tokens have an exact bf16 tie between the 8th and 9th expert (183 of 498 in layer 2),
+    so any rounding difference upstream swaps experts.
+- **Greedy tokens.** Exact identity over 128 tokens is not reachable against mlx-vlm itself; see the table below
+  for the prefix lengths.
+  - Where the engine and mlx-vlm part ways, the measured cause was always a near-tie.
+    - Token 28 at depth 498: mlx-vlm had an exact bf16 logprob tie (-0.875 / -0.875).
+    - The engine had a 0.15 logit margin.
+  - Teacher-forcing the engine's tokens through mlx-vlm gives the agreement and max logprob gap in the table.
+    Every disagreement is within 0.25 nats, and several are exact ties (gap 0.0).
+
+Measured on the M4 Pro (M4 Pro, 20 GPU cores, 48 GB, macOS 26.7.3) on 2026-12-16, 4-bit mlx-community weights.
+- Every row is in `results.jsonl` with its machine state; there was no foreign GPU work during these runs.
+- Prompts: 2,044 and 16,380 tokens. Greedy, 128 generated tokens.
+- "after warm-up" excludes the first 8 decoded tokens.
+
+| depth | runtime | decode tok/s | after warm-up | prefill tok/s | tokens = mlx-vlm | teacher-forced agree | max logprob gap |
+|---|---|---|---|---|---|---|---|
+| 2,044 | mlx-vlm | 57.46 | 57.54 | 346 | (reference) | | |
+| 2,044 | mlx-vlm, MLX_MAX_MB_PER_BUFFER=2048 | 57.73 | 57.69 | 386 | | | |
+| 2,044 | eryth | **79.29** | 79.20 | 118 | first 57 | 125/128 | 0.25 |
+| 2,044 | eryth --spec 1 | 79.07 | 79.12 | 118 | first 57 | 125/128 | 0.25 |
+| 16,380 | mlx-vlm | 47.28 | 47.36 | 586 | (reference) | | |
+| 16,380 | mlx-vlm, MLX_MAX_MB_PER_BUFFER=2048 | 47.92 | 47.95 | 420 | | | |
+| 16,380 | eryth | **78.81** | 78.85 | 114 | first 70 | 126/128 | 0.0 (2 exact ties) |
+| 16,380 | eryth --spec 1 | 79.71 | 79.85 | 114 | first 70 | 126/128 | 0.0 |
+
+**Speedup over the better mlx-vlm setting:**
+- +37% at 2k (79.3 vs 57.7);
+- +64% at 16k (78.8 vs 47.9).
+
+**Engine run details:**
+- GPU time is 12.2-12.7 ms per token, with 478 dispatches per pass. Peak RSS is 32.5 GB.
+- Prompt lookup drafted 26 tokens at 2k (15 accepted) and 39 at 16k (21 accepted). On this thinking-mode text it
+  is a wash.
+- `--spec 1` emits the same tokens as plain decode.
+
+**Contention during the engine runs:**
+- 2k `--spec 1`: `PerfPowerServices` reached 86% CPU in one sample.
+- 16k plain: Spotlight `mds` reached 56% CPU.
+- Neither is GPU work.
+
+**How the profile and the bandwidth probe compare (M4 Pro, depth 498):**
+- Per-kernel profile (`--profile`): matvec kernels with more than 10 MB of weights run at 200-250 GB/s
+  (`delta_in`, MoE gate/up, `lm_head`).
+- Small per-layer kernels (`hc_pre`, `hc_post`, the router, out-proj, MoE down) are latency-bound at
+  80-180 GB/s, and they are what remains.
+- The bandwidth probe (`--bw`) reads 242 GB/s.
+
+## Prefill exactness
+
+The batched path does not reproduce the 8-token path bit for bit, and no faster path can. On this model any change
+of summation order changes the logits by O(1) nats at depth:
+
+- **Layer 0** matches the 8-token path to 6e-4 (attention half) and 3e-3 (MoE half) relative L2, about one bf16 ulp.
+- **Layer 39** is 38% away, because ~40% of tokens have an exact bf16 tie between the 8th and 9th expert, and one
+  ulp upstream swaps experts. The same drift appears for:
+  - the decode path compiled with fast math (`QW_FASTMATH=1`): 4e-3 at layer 0, 31% at layer 39;
+  - mlx-vlm's own prefill vs its own token-by-token path: 39% at layer 39 (see Correctness).
+- **Next token.** Batched vs 8-token path, max |dlogprob| over the vocab 4.8-5.9, top-20 2.1-3.7. Same next token
+  at 16k (greedy prefix 22/64) and on the earlier 2k build (32/32); on the final 2k build the first token differs.
+- **What is exact:** chunking. A+B in one prefill vs A then B gives logprob diff 0.0 and identical greedy tokens,
+  so prompt caching never changes an answer.
+
