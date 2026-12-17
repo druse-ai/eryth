@@ -12,7 +12,7 @@ REF=.scratch/check/ref_$B.txt
 EXTRA=()
 [ -f "$REF" ] && EXTRA=(--ref-tokens "$REF")
 ROW=$(tools/bench.sh "$LABEL" ./build/eryth --model "$M" --ids "$IDS" --gen "$GEN" --out "$OUT" --quiet --results - \
-      --tag "$LABEL" "${EXTRA[@]}" "$@" | tail -1)
+      --tag "$LABEL" ${EXTRA[@]+"${EXTRA[@]}"} "$@" | tail -1)
 echo "$ROW"
 RID=$(echo "$ROW" | python3 -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')
 ../venv/bin/python tools/ref.py logits --model "$M" --ids "$IDS" --tokens "$OUT" --top "${OUT%.txt}_tf.txt" \

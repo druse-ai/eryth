@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test of `eryth serve` (PROTOCOL.md), stdlib only.
+"""End-to-end test of `eryth serve` (docs/protocol.md), stdlib only.
 
   serve_test.py --model SNAPSHOT_DIR --ids ids.txt [--exe build/eryth] [--ctx N] [--gen 32] [--split 0.75]
 
@@ -11,6 +11,13 @@ Checks (all greedy unless noted):
      snapshot (A+B) -> its continuation is unchanged
   4. sampling with a seed is reproducible; stop_ids stop with finish=stop; truncate to a snapshot position works
   5. greedy with prompt-lookup speculation (spec=3) gives the plain greedy tokens, stops, and continues exactly
+  6. streaming (docs/protocol.md, v1): the token events add up to the reply's ids, which equal the non-streamed ones
+     (greedy, spec=3, sampled with a seed, stop_ids); a cancel stops generation with the state holding exactly the
+     tokens sent, so greedy continues as if never interrupted; streamed vs plain decode speed over --stream-gen tokens
+  7. with --mtp-weights: greedy MTP drafts (mtp=1..3) give the plain greedy tokens, also after a restore, a split
+     prefill, a plain/MTP mix and a stop; sampled MTP is seed-reproducible and its speculative token follows the
+     model's distribution (TV against the exact probabilities, next to plain sampling's TV); streamed MTP (mtp=1)
+     sends the same ids as the non-streamed reply
 Prints one JSON row at the end (speed + results) for tools/bench.sh.
 """
 import argparse
@@ -25,8 +32,8 @@ import time
 
 
 class Engine:
-    def __init__(self, exe, model, ctx):
-        args = [exe, "serve", "--model", model] + (["--ctx", str(ctx)] if ctx else [])
+    def __init__(self, exe, model, ctx, extra=()):
+        args = [exe, "serve", "--model", model] + (["--ctx", str(ctx)] if ctx else []) + list(extra)
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def __call__(self, **req):
@@ -40,6 +47,33 @@ class Engine:
         r["_client_ms"] = (time.perf_counter() - t) * 1e3
         if not r.get("ok") and not req.get("_expect_fail"):
             sys.exit(f"{req.get('cmd')} failed: {r}")
+        return r
+
+    def stream(self, cancel_after=None, **req):
+        """generate with stream=true -> the reply plus _events (ids per event), _t (client ms of each event since
+        the request), _ack (the cancel's own reply when cancel_after=k sent one after k events)."""
+        t = time.perf_counter()
+        self.p.stdin.write(json.dumps({**req, "cmd": "generate", "stream": True}) + "\n")
+        self.p.stdin.flush()
+        evs, ts, cancelled = [], [], False
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                sys.exit("engine exited (stream)")
+            r = json.loads(line)
+            if "ok" in r:
+                break
+            evs.append(r["ids"])
+            ts.append((time.perf_counter() - t) * 1e3)
+            if cancel_after is not None and len(evs) >= cancel_after and not cancelled:
+                self.p.stdin.write('{"cmd": "cancel"}\n')
+                self.p.stdin.flush()
+                cancelled = True
+        r["_client_ms"] = (time.perf_counter() - t) * 1e3
+        if not r.get("ok"):
+            sys.exit(f"stream generate failed: {r}")
+        r["_events"], r["_t"] = evs, ts
+        r["_ack"] = json.loads(self.p.stdout.readline()) if cancelled else None
         return r
 
     def close(self):
@@ -56,6 +90,84 @@ def logsoftmax_file(path):
     return [x - lse for x in v]
 
 
+def mtp_checks(e, A, B, G, g1, h1, stop, j, tmp, res, check, dist_n):
+    """6. MTP drafting. g1/h1: plain greedy after A and after A+B; stop = g1[j]."""
+    def sums(rs):
+        return {k: sum(r[k] for r in rs) for k in ("spec_drafted", "spec_accepted", "passes", "predicted_n", "predicted_ms")}
+    res["mtp"] = {}
+    for k in (1, 2, 3):
+        e(cmd="restore", name="A")
+        half = G // 2
+        r1 = e(cmd="generate", max_tokens=half, temperature=0, mtp=k)
+        r2 = e(cmd="generate", max_tokens=G - half, temperature=0, mtp=k)
+        t = sums([r1, r2])
+        res["mtp"][f"greedy_{k}"] = t
+        check(f"mtp{k}_same_greedy", r1["ids"] + r2["ids"] == g1["ids"],
+              f"drafted {t['spec_drafted']} accepted {t['spec_accepted']} passes {t['passes']} "
+              f"{t['predicted_n'] / t['predicted_ms'] * 1e3:.1f} tok/s")
+    # plain first, then MTP: the plain loop keeps the MTP cache up to date
+    e(cmd="restore", name="A")
+    r1 = e(cmd="generate", max_tokens=G // 3, temperature=0)
+    r2 = e(cmd="generate", max_tokens=G - G // 3, temperature=0, mtp=2)
+    check("mtp_after_plain", r1["ids"] + r2["ids"] == g1["ids"], f"accepted {r2['spec_accepted']}/{r2['spec_drafted']}")
+    # the longer snapshot and a split prefill (A, then B) feed the MTP cache like one prefill
+    e(cmd="restore", name="AB")
+    r = e(cmd="generate", max_tokens=G, temperature=0, mtp=2)
+    check("mtp_restore_AB", r["ids"] == h1["ids"], f"accepted {r['spec_accepted']}/{r['spec_drafted']}")
+    e(cmd="restore", name="A")
+    e(cmd="prefill", ids=B)
+    r = e(cmd="generate", max_tokens=G, temperature=0, mtp=2)
+    check("mtp_split_prefill", r["ids"] == h1["ids"], f"accepted {r['spec_accepted']}/{r['spec_drafted']}")
+    e(cmd="restore", name="A")
+    ps = e(cmd="generate", max_tokens=G, temperature=0, stop_ids=[stop], mtp=3)
+    check("mtp_stop_ids", ps["finish"] == "stop" and ps["ids"] == g1["ids"][: j + 1], f"{ps['finish']} {len(ps['ids'])}")
+    pc = e(cmd="generate", max_tokens=G - j - 1, temperature=0, mtp=3)
+    check("mtp_continue_after_stop", ps["ids"] + pc["ids"] == g1["ids"][: len(ps["ids"]) + len(pc["ids"])])
+    # sampled MTP: reproducible with a seed
+    samp = dict(temperature=0.8, top_p=0.95, top_k=40, min_p=0.05)
+    e(cmd="restore", name="A")
+    s1 = e(cmd="generate", max_tokens=G, seed=99, mtp=2, **samp)
+    e(cmd="restore", name="A")
+    s2 = e(cmd="generate", max_tokens=G, seed=99, mtp=2, **samp)
+    check("mtp_sample_seed_reproducible", s1["ids"] == s2["ids"], f"accepted {s1['spec_accepted']}/{s1['spec_drafted']}")
+    res["mtp"]["sampled"] = sums([s1])
+    # distribution: after A the second generated token is the first speculative one (mtp=1, max_tokens=2). Runs whose
+    # first token is the greedy t0 are kept; the exact distribution of the second one comes from a decode-equivalent
+    # prefill of A + t0 (path chunk8) and the sampling settings.
+    t0 = g1["ids"][0]
+    e(cmd="restore", name="A")
+    e(cmd="prefill", ids=[t0], path="chunk8")
+    f = os.path.join(tmp, "l3.bin")
+    e(cmd="logits", k=5, dump=f)
+    lp = logsoftmax_file(f)
+    os.remove(f)
+    TK, TEMP = 20, 1.0
+    top = sorted(range(len(lp)), key=lambda i: -lp[i])[:TK]
+    m = max(lp[i] / TEMP for i in top)
+    w = {i: math.exp(lp[i] / TEMP - m) for i in top}
+    z = sum(w.values())
+    p = {i: v / z for i, v in w.items()}
+    tv = {}
+    for arm, mt in (("plain", 0), ("mtp", 1)):
+        cnt, acc, dr, kept, n = {}, 0, 0, 0, 0
+        while kept < dist_n and n < 5 * dist_n:
+            e(cmd="restore", name="A")
+            r = e(cmd="generate", max_tokens=2, temperature=TEMP, top_k=TK, seed=1000 + n, mtp=mt)
+            n += 1
+            if r["ids"][0] != t0 or len(r["ids"]) < 2:
+                continue
+            kept += 1
+            cnt[r["ids"][1]] = cnt.get(r["ids"][1], 0) + 1
+            acc += r.get("spec_accepted", 0)
+            dr += r.get("spec_drafted", 0)
+        tv[arm] = 0.5 * sum(abs(cnt.get(i, 0) / max(kept, 1) - p.get(i, 0.0)) for i in set(cnt) | set(p))
+        res["mtp"][f"dist_{arm}"] = {"tv": tv[arm], "drafted": dr, "accepted": acc, "n": kept, "runs": n}
+    ent = -sum(v * math.log(v) for v in p.values())
+    check("mtp_sample_distribution", tv["mtp"] < max(2 * tv["plain"], 0.08),
+          f"TV(mtp, exact) {tv['mtp']:.4f} vs TV(plain, exact) {tv['plain']:.4f}, n={res['mtp']['dist_mtp']['n']}/{res['mtp']['dist_mtp']['runs']}, p entropy {ent:.2f} nats, "
+          f"draft accepted {res['mtp']['dist_mtp']['accepted']}/{res['mtp']['dist_mtp']['drafted']}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -64,13 +176,16 @@ def main():
     ap.add_argument("--ctx", type=int, default=0)
     ap.add_argument("--gen", type=int, default=32)
     ap.add_argument("--split", type=float, default=0.75)
+    ap.add_argument("--stream-gen", type=int, default=256, help="tokens for the streamed vs plain decode speed check")
+    ap.add_argument("--mtp-weights", help="MTP head file: also run the MTP checks (7)")
+    ap.add_argument("--dist-n", type=int, default=600, help="sampled runs per arm in the MTP distribution check")
     a = ap.parse_args()
     ids = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
     k = int(len(ids) * a.split)
     A, B = ids[:k], ids[k:]
     G = a.gen
     tmp = tempfile.mkdtemp(prefix="serve_test_", dir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".scratch"))
-    e = Engine(a.exe, a.model, a.ctx)
+    e = Engine(a.exe, a.model, a.ctx, ["--mtp-weights", a.mtp_weights] if a.mtp_weights else [])
     info = e(cmd="info")
     print("info", info, file=sys.stderr)
     res = {"checks": {}}
@@ -104,7 +219,7 @@ def main():
         n_same += 1
     res["batched_vs_decode_greedy_prefix"] = n_same
     # informational: any change of summation order (fast math, other tilings) moves the logits of this model by
-    # O(1) nats through bf16 expert near-ties, so this is reported, not asserted (README "Prefill exactness")
+    # O(1) nats through bf16 expert near-ties, so this is reported, not asserted (docs/correctness.md "Prefill exactness")
     res["batched_same_next_token"] = ga["ids"][0] == gb["ids"][0]
     print(f"[INFO] batched vs decode: same next token {ga['ids'][0] == gb['ids'][0]}, "
           f"max |dlogprob| {res['batched_vs_decode_max_logprob_diff']:.4g} top-20 {res['batched_vs_decode_top20_logprob_diff']:.4g}, "
@@ -194,6 +309,56 @@ def main():
     check("spec_stop_ids", ps["finish"] == "stop" and ps["ids"] == g1["ids"][: j + 1], f"{ps['finish']} {len(ps['ids'])}")
     pc = e(cmd="generate", max_tokens=G - j - 1, temperature=0)
     check("spec_continue_after_stop", ps["ids"] + pc["ids"] == g1["ids"][: len(ps["ids"]) + len(pc["ids"])])
+    # 6. streaming: events add up to the reply, the reply equals the plain one; cancel keeps the state exact
+    def flat(r):
+        return [t for ev in r["_events"] for t in ev]
+
+    e(cmd="restore", name="A")
+    sg = e.stream(max_tokens=G, temperature=0)
+    check("stream_greedy_same", sg["ids"] == g1["ids"] and flat(sg) == sg["ids"],
+          f"{len(sg['_events'])} events for {len(sg['ids'])} tokens")
+    check("stream_one_token_per_event", all(len(ev) == 1 for ev in sg["_events"]))
+    e(cmd="restore", name="A")
+    sp = e.stream(max_tokens=G, temperature=0, spec=3)
+    check("stream_spec_same", sp["ids"] == g1["ids"] and flat(sp) == sp["ids"],
+          f"{len(sp['_events'])} events, sizes {[len(x) for x in sp['_events']][:12]}")
+    e(cmd="restore", name="A")
+    ss = e.stream(max_tokens=G, temperature=0.8, top_p=0.95, top_k=40, min_p=0.05, seed=1234)
+    check("stream_sampled_same", ss["ids"] == s1["ids"] and flat(ss) == ss["ids"])
+    e(cmd="restore", name="A")
+    sst = e.stream(max_tokens=G, temperature=0, stop_ids=[stop])
+    check("stream_stop_ids", sst["finish"] == "stop" and sst["ids"] == g1["ids"][: j + 1] and flat(sst) == sst["ids"])
+    e(cmd="restore", name="A")
+    sc = e.stream(max_tokens=G, temperature=0, cancel_after=5)
+    nc = len(sc["ids"])
+    check("stream_cancel", 5 <= nc < G and sc["finish"] == "length" and sc["ids"] == g1["ids"][:nc]
+          and flat(sc) == sc["ids"] and sc["_ack"] == {"ok": True} and sc["n_tokens"] == len(A) + nc,
+          f"stopped after {nc} tokens, ack {sc['_ack']}")
+    cc = e(cmd="generate", max_tokens=G - nc, temperature=0)
+    check("stream_cancel_continue", sc["ids"] + cc["ids"] == g1["ids"])
+    ca = e(cmd="cancel")                              # a stray cancel is a no-op
+    check("cancel_noop", ca == {"ok": True, "_client_ms": ca["_client_ms"]} and e(cmd="info")["n_tokens"] == len(A) + G)
+    # speed: plain vs streamed greedy decode of --stream-gen tokens from the same state
+    SG = a.stream_gen
+    e(cmd="restore", name="A")
+    pl = e(cmd="generate", max_tokens=SG, temperature=0)
+    e(cmd="restore", name="A")
+    sl = e.stream(max_tokens=SG, temperature=0)
+    t = sl["_t"]
+    n_after_first = len(flat(sl)) - len(sl["_events"][0])
+    res["stream"] = {"n": len(sl["ids"]), "plain_tps": pl["predicted_tps"], "stream_tps": sl["predicted_tps"],
+                     "stream_client_tps": n_after_first / ((t[-1] - t[0]) / 1e3) if len(t) > 1 and t[-1] > t[0] else None,
+                     "first_event_ms": t[0], "events": len(t), "cancel_tokens": nc}
+    check("stream_long_same", sl["ids"] == pl["ids"])
+    print(f"[INFO] decode {SG} tokens: plain {pl['predicted_tps']:.2f} tok/s, streamed {sl['predicted_tps']:.2f} tok/s "
+          f"(client-side {res['stream']['stream_client_tps']:.2f}), first event after {t[0]:.1f} ms", file=sys.stderr)
+    if a.mtp_weights:
+        mtp_checks(e, A, B, G, g1, h1, stop, j, tmp, res, check, a.dist_n)
+        e(cmd="restore", name="A")  # 7. streamed MTP: per-round events add up to the non-streamed greedy ids
+        sm = e.stream(max_tokens=G, temperature=0, mtp=1)
+        check("stream_mtp_same", sm["ids"] == g1["ids"] and flat(sm) == sm["ids"],
+              f"{len(sm['_events'])} events, sizes {[len(x) for x in sm['_events']][:12]}")
+
     e(cmd="drop", name="A")
     info = e(cmd="info")
     check("drop", info["snapshots"] == ["AB"], str(info["snapshots"]))
