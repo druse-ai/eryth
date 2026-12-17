@@ -1,5 +1,7 @@
 """The engine binary's own checks that need no model and no GPU work: files it writes, files it parses, options."""
+import json
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +50,134 @@ class TestDump(unittest.TestCase):
         for name in ("sym", "hard", "fifo", "d"):
             self.assertEqual(self.dump(name).returncode, 1, name)
         self.assertEqual(victim.read_text(), "keep")
+
+
+def safetensors(tensors, data=b"", header=None, length=None):
+    """A safetensors file: tensors {name: (dtype, shape, begin, end)} as written, whatever they say."""
+    h = header if header is not None else json.dumps(
+        {k: {"dtype": t, "shape": s, "data_offsets": [a, b]} for k, (t, s, a, b) in tensors.items()}).encode()
+    return struct.pack("<Q", len(h) if length is None else length) + h + data
+
+
+def quantized(w=(4, 8), s=(4, 1), b=None, rows_lead=()):
+    """x.weight/.scales/.biases of the given shapes, their bytes laid out back to back."""
+    out, o = {}, 0
+    for name, dt, shape in (("x.weight", "U32", w), ("x.scales", "BF16", s), ("x.biases", "BF16", b or s)):
+        n = 4 if dt == "U32" else 2
+        for d in shape:
+            n *= d
+        out[name] = (dt, list(shape), o, o + n)
+        o += n
+    return safetensors(out, bytes(o))
+
+
+class TestSafetensors(unittest.TestCase):
+    """A model file is untrusted input: every bad header ends in a message and exit 1, never a crash."""
+
+    def check(self, data):
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as f:
+            f.write(data)
+            f.flush()
+            return run("selftest-store", f.name)
+
+    def bad(self, data, message):
+        r = self.check(data)
+        self.assertEqual(r.returncode, 1, r)          # a crash is a negative code
+        self.assertIn(message, r.stderr)
+
+    def test_good_file(self):
+        r = self.check(quantized())
+        self.assertEqual(r.returncode, 0, r)
+        self.assertIn("x 4x64 4-bit\n", r.stdout)
+        r = self.check(safetensors({"v": ("F32", [2], 1, 9), "h": ("BF16", [1], 0, 2)}, bytes(9)))   # unaligned data
+        self.assertEqual(r.returncode, 0, r)
+
+    def test_header_length(self):
+        self.bad(b"", "too short")
+        self.bad(b"1234567", "too short")
+        self.bad(safetensors({}, length=1 << 63), "beyond the file")
+        self.bad(safetensors({}, length=2 ** 64 - 1), "beyond the file")
+        self.bad(safetensors({}, header=b"{"), "malformed")
+        self.bad(safetensors({}, header=b"[" * 100000), "malformed")
+
+    def test_shapes_that_overflow(self):
+        # 2^32 * 2^32 = 0 (mod 2^64): the byte count of the shape "matched" an empty tensor
+        self.bad(safetensors({"x": ("U8", [1 << 32, 1 << 32], 0, 0)}), "overflows")
+        self.bad(safetensors({"x": ("F32", [1 << 31, 1 << 31], 0, 0)}), "overflows")
+        self.bad(safetensors({"x": ("F32", [1] * 9, 0, 4)}, bytes(4)), "dimensions")
+        self.bad(safetensors({"x": ("U8", [-1], 0, 1)}, bytes(1)), "bad shape")
+        self.bad(safetensors({"x": ("U8", [1.5], 0, 1)}, bytes(1)), "bad shape")
+
+    def test_dtype_and_offsets(self):
+        self.bad(safetensors({"x": ("U33", [4], 0, 4)}, bytes(4)), "unknown dtype")
+        self.bad(safetensors({"x": ("U32", [4], 0, 4)}, bytes(16)), "bytes for its shape")
+        self.bad(safetensors({"x": ("U8", [8], 0, 8)}, bytes(4)), "outside the file")
+        self.bad(safetensors({"x": ("U8", [0], 4, 0)}, bytes(4)), "outside the file")
+
+    def test_quantized_matrices(self):
+        # 2^26 groups of 64 columns: K was 2^32, 0 as an int, then a division by it
+        n = 1 << 26
+        self.bad(quantized(w=(0, 8), s=(0, n)), "bad row count")
+        self.bad(quantized(w=(4, 8), s=(4, 0)), "shapes do not match")
+        self.bad(quantized(w=(4, 0), s=(4, 1)), "bad row width")
+        self.bad(quantized(w=(4, 8), s=(3, 1)), "shapes do not match")
+        self.bad(quantized(w=(4, 8), s=(4, 1), b=(4, 2)), "shapes do not match")
+        self.bad(quantized(w=(4, 4), s=(4, 1)), "2-bit weights")
+
+    def test_wide_scales(self):
+        n = 1 << 25                              # K = 2^31: past an int; 64 MiB of zeros per tensor
+        self.bad(quantized(w=(1, 1), s=(1, n)), "bad row width")
+
+
+class TestModelFiles(unittest.TestCase):
+    def test_wrong_shape_is_refused_before_use(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = quantized().replace(b'"x.', b'"model.embed_tokens.')
+            h = len(data) - 8 - 4 * 8 * 4 - 2 * 4 * 2
+            (Path(d) / "model.safetensors").write_bytes(struct.pack("<Q", h) + data[8:])
+            r = run("serve", "--model", d, env={"QW_TUNE": "off"})
+            self.assertEqual(r.returncode, 1, r)
+            if "no Metal device" in r.stderr:
+                self.skipTest("no Metal device")
+            self.assertIn("model.embed_tokens is 4x64, expected 248320x2048", r.stderr)
+
+    def test_fifo_and_directory(self):
+        for make in (os.mkfifo, os.mkdir):
+            with tempfile.TemporaryDirectory() as d:
+                make(os.path.join(d, "model.safetensors"))
+                r = run("serve", "--model", d, env={"QW_TUNE": "off"}, timeout=20)
+                self.assertEqual(r.returncode, 1, r)
+                self.assertTrue("not a regular file" in r.stderr or "no Metal device" in r.stderr, r.stderr)
+
+
+class TestDrafterConfig(unittest.TestCase):
+    GOOD = {"hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128,
+            "intermediate_size": 6144, "num_hidden_layers": 5, "sliding_window": 2048, "rms_norm_eps": 1e-6,
+            "rope_theta": 10000000}
+    DF = {"block_size": 8, "mask_token_id": 248077, "target_layer_ids": [19, 23, 27, 31, 35], "conv_kernel_size": 2,
+          "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16}
+
+    def check(self, top=None, df=None, env=None):
+        with tempfile.TemporaryDirectory() as d:
+            c = {**self.GOOD, **(top or {}), "dflash_config": {**self.DF, **(df or {})}}
+            (Path(d) / "config.json").write_text(json.dumps(c))
+            return run("selftest-dflash", d, env=env)
+
+    def test_good(self):
+        r = self.check()
+        self.assertEqual((r.returncode, r.stdout), (0, "ok\n"), r)
+
+    def test_values_the_kernels_index_with(self):
+        for kw in ({"df": {"mask_token_id": 248320}}, {"df": {"mask_token_id": -1}}, {"df": {"mask_token_id": 1e300}},
+                   {"top": {"sliding_window": 0}}, {"top": {"sliding_window": 63}}, {"top": {"sliding_window": 1 << 40}},
+                   {"top": {"sliding_window": 100.5}}, {"top": {"rms_norm_eps": -1}}, {"top": {"rope_theta": 0}},
+                   {"df": {"block_size": 9}}, {"df": {"block_size": 1}}, {"df": {"target_layer_ids": [1, 1, 2, 3, 4]}},
+                   {"df": {"target_layer_ids": [1, 2, 3, 4]}}, {"df": {"target_layer_ids": [1, 2, 3, 4, 39]}},
+                   {"df": {"target_layer_ids": [1, 2, 3, 4, -1]}}, {"df": {"target_layer_ids": [1, 2, 3, 4, "x"]}},
+                   {"top": {"hidden_size": 4096}}, {"env": {"QW_DFTAP": "7"}}):
+            r = self.check(**kw)
+            self.assertEqual(r.returncode, 1, (kw, r))
+            self.assertTrue(r.stderr.strip(), kw)
 
 
 if __name__ == "__main__":

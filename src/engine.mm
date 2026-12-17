@@ -213,11 +213,13 @@ struct Store {
   // map one safetensors file and index its tensors (names must not clash with the files already open)
   void add_file(const std::string& path, id<MTLDevice> dev) {
     size_t pg = getpagesize();
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) die("cannot open %s", path.c_str());
-    struct stat st; fstat(fd, &st);
+    int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);  // O_NONBLOCK: a FIFO must not hang the open
+    if (fd < 0) die("cannot open %s: %s", path.c_str(), strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) die("%s: not a regular file", path.c_str());
     uint64_t hl0 = 0;
-    if (pread(fd, &hl0, 8, 0) != 8) die("short read %s", path.c_str());
+    if (st.st_size < 8 || pread(fd, &hl0, 8, 0) != 8) die("%s: too short for a safetensors file", path.c_str());
+    check_header_len(path, hl0, (uint64_t)st.st_size);
     // tensors are addressed with 4-byte loads on the GPU; data must start 16-aligned in the buffer.
     size_t delta = (16 - (8 + hl0) % 16) % 16;
     int fi = (int)maps.size();
@@ -228,7 +230,9 @@ struct Store {
       size_t len = ((size_t)st.st_size + pg - 1) / pg * pg;
       m = (uint8_t*)mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
       if (m == MAP_FAILED) die("mmap failed %s", path.c_str());
-      b = [dev newBufferWithBytesNoCopy:m length:len options:MTLResourceStorageModeShared deallocator:nil];
+      // the mapping lives as long as the buffer (the drafter's file is dropped once its weights are quantized)
+      b = [dev newBufferWithBytesNoCopy:m length:len options:MTLResourceStorageModeShared
+                            deallocator:^(void* p, NSUInteger n) { munmap(p, n); }];
       copied.push_back(false);
     } else {
       // misaligned header (not padded to 16): copy the file into a shifted GPU buffer, bypassing the page cache
@@ -255,33 +259,54 @@ struct Store {
     if (!b) die("buffer failed for %s", path.c_str());
     maps.push_back(m);
     bufs.push_back(b);
+    index(path, m, (uint64_t)st.st_size, hl0, fi);
+  }
+  // the limit of the safetensors format's own reader
+  static constexpr uint64_t MAX_HEADER = 100000000;
+  static void check_header_len(const std::string& path, uint64_t hl, uint64_t size) {
+    if (size < 8 || hl > size - 8) die("%s: header length %llu beyond the file", path.c_str(), (unsigned long long)hl);
+    if (hl > MAX_HEADER) die("%s: header length %llu (at most %llu)", path.c_str(), (unsigned long long)hl, (unsigned long long)MAX_HEADER);
+  }
+  static int elem_size(const std::string& t) {  // bytes per element, 0: not a dtype we know
+    if (t == "BOOL" || t == "U8" || t == "I8" || t == "F8_E4M3" || t == "F8_E5M2") return 1;
+    if (t == "BF16" || t == "F16" || t == "I16" || t == "U16") return 2;
+    if (t == "U32" || t == "F32" || t == "I32") return 4;
+    if (t == "I64" || t == "U64" || t == "F64" || t == "C64") return 8;
+    return 0;
+  }
+  // index the tensors of file fi, whose size bytes are at m. Everything in the header is checked: each tensor's bytes
+  // lie inside the file and are exactly its shape times its element size (no product may overflow).
+  void index(const std::string& path, const uint8_t* m, uint64_t size, uint64_t hl0, int fi) {
     uint64_t hl; memcpy(&hl, m, 8);
-    if (hl > (uint64_t)st.st_size - 8 || (uint64_t)st.st_size < 8) die("%s: header length %llu beyond the file", path.c_str(), (unsigned long long)hl);
+    if (hl != hl0) die("%s: changed while it was read", path.c_str());
+    check_header_len(path, hl, size);
     JP jp{(const char*)m + 8, (const char*)m + 8 + hl};
     JV h = jp.doc();
     if (jp.bad || h.t != JV::OBJ) die("%s: malformed safetensors header", path.c_str());
-    const uint64_t data = (uint64_t)st.st_size - 8 - hl;  // bytes after the header
+    const uint64_t data = size - 8 - hl;  // bytes after the header
     for (auto& kv : h.o) {
       if (kv.first == "__metadata__") continue;
+      const char* fn = path.c_str(); const char* tn = kv.first.c_str();
       const JV* dt = kv.second.get("dtype"); const JV* sh = kv.second.get("shape"); const JV* of = kv.second.get("data_offsets");
       if (!dt || dt->t != JV::STR || !sh || sh->t != JV::ARR || !of || of->t != JV::ARR || of->a.size() != 2)
-        die("%s: tensor %s: bad header entry", path.c_str(), kv.first.c_str());
+        die("%s: tensor %s: bad header entry", fn, tn);
       Tensor x; x.file = fi; x.dtype = dt->s;
-      uint64_t elems = 1;
+      const int esz = elem_size(x.dtype);
+      if (!esz) die("%s: tensor %s: unknown dtype %s", fn, tn, x.dtype.c_str());
+      if (sh->a.size() > 8) die("%s: tensor %s: %zu dimensions", fn, tn, sh->a.size());
+      uint64_t bytes = (uint64_t)esz;
       for (auto& s : sh->a) {
         long long d;
-        if (!s.is_int(0, 1LL << 40, &d)) die("%s: tensor %s: bad shape", path.c_str(), kv.first.c_str());
-        x.shape.push_back(d); elems *= (uint64_t)d;
+        if (!s.is_int(0, 1LL << 40, &d)) die("%s: tensor %s: bad shape", fn, tn);
+        x.shape.push_back(d);
+        if (__builtin_mul_overflow(bytes, (uint64_t)d, &bytes)) die("%s: tensor %s: shape overflows", fn, tn);
       }
       long long o0 = 0, o1 = 0;
       if (!of->a[0].is_int(0, (long long)data, &o0) || !of->a[1].is_int(o0, (long long)data, &o1))
-        die("%s: tensor %s: data offsets outside the file", path.c_str(), kv.first.c_str());
+        die("%s: tensor %s: data offsets outside the file", fn, tn);
       x.off = 8 + hl + (size_t)o0; x.nbytes = (size_t)(o1 - o0);
-      int esz = x.dtype == "U32" || x.dtype == "F32" || x.dtype == "I32" ? 4 : x.dtype == "BF16" || x.dtype == "F16" ? 2
-              : x.dtype == "I64" || x.dtype == "U64" || x.dtype == "F64" ? 8 : x.dtype == "U8" || x.dtype == "I8" || x.dtype == "BOOL" ? 1 : 0;
-      if (esz && elems * esz != x.nbytes) die("%s: tensor %s: %llu bytes for its shape, header says %zu", path.c_str(), kv.first.c_str(),
-                                                 (unsigned long long)(elems * esz), x.nbytes);
-      if (t.count(kv.first)) die("tensor %s appears twice (%s)", kv.first.c_str(), path.c_str());
+      if (bytes != x.nbytes) die("%s: tensor %s: %llu bytes for its shape, header says %zu", fn, tn, (unsigned long long)bytes, x.nbytes);
+      if (t.count(kv.first)) die("tensor %s appears twice (%s)", tn, fn);
       t[kv.first] = x;
     }
   }
@@ -304,9 +329,12 @@ struct Store {
       die("%s: weight/scales/biases shapes do not match", base.c_str());
     QMat m; m.buf = bufs[w.file]; m.sbuf = bufs[s.file]; m.bbuf = bufs[b.file];
     m.w = w.off + bdelta[w.file]; m.s = s.off + bdelta[s.file]; m.b = b.off + bdelta[b.file];
-    int64_t rows = 1;
-    for (size_t i = 0; i + 1 < w.shape.size(); ++i) rows *= w.shape[i];
+    int64_t rows = 1;  // dimensions and products are bounded (Store::index): a zero or an overflow is refused here
+    for (size_t i = 0; i + 1 < w.shape.size(); ++i)
+      if (__builtin_mul_overflow(rows, w.shape[i], &rows)) die("%s: bad row count", base.c_str());
     if (rows <= 0 || rows > INT32_MAX) die("%s: bad row count", base.c_str());
+    if (s.shape.back() > INT32_MAX / 64 || w.shape.back() <= 0 || w.shape.back() > INT32_MAX)
+      die("%s: bad row width (weight %lld, scales %lld)", base.c_str(), (long long)w.shape.back(), (long long)s.shape.back());
     m.rows = (int)rows;
     m.K = (int)(s.shape.back() * 64);
     if ((w.shape.back() * 32) % m.K) die("%s: weight width %lld is not a whole bit width of K %d", base.c_str(), (long long)w.shape.back(), m.K);
@@ -318,15 +346,27 @@ struct Store {
     if (m.w % (m.bits == 8 ? 16 : 8)) ++underaligned;
     return m;
   }
+  // q() of a matrix whose size the kernels fix
+  QMat q(const std::string& base, int rows, int K) const {
+    QMat m = q(base);
+    if (m.rows != rows || m.K != K) die("%s is %dx%d, expected %dx%d", base.c_str(), m.rows, m.K, rows, K);
+    return m;
+  }
+  // a BF16 or F32 tensor as floats; count: the number of elements the kernels read (0: any)
+  std::vector<float> f32(const std::string& n, size_t count) const {
+    std::vector<float> r = f32(n);
+    if (count && r.size() != count) die("%s has %zu elements, expected %zu", n.c_str(), r.size(), count);
+    return r;
+  }
   std::vector<float> f32(const std::string& n) const {
     const Tensor& x = get(n);
     std::vector<float> r;
     const uint8_t* p = ptr(x);
     if (x.dtype == "BF16") {
       size_t cnt = x.nbytes / 2; r.resize(cnt);
-      for (size_t i = 0; i < cnt; ++i) { uint32_t u = (uint32_t)((const uint16_t*)p)[i] << 16; memcpy(&r[i], &u, 4); }
+      for (size_t i = 0; i < cnt; ++i) { uint16_t h; memcpy(&h, p + 2 * i, 2); uint32_t u = (uint32_t)h << 16; memcpy(&r[i], &u, 4); }
     } else if (x.dtype == "F32") {
-      r.resize(x.nbytes / 4); memcpy(r.data(), p, x.nbytes);
+      r.resize(x.nbytes / 4); memcpy(r.data(), p, r.size() * 4);
     } else die("unsupported dtype %s for %s", x.dtype.c_str(), n.c_str());
     return r;
   }
@@ -448,8 +488,8 @@ struct Engine {
 
   size_t put(const std::vector<float>& v) { size_t o = smallv.size(); smallv.insert(smallv.end(), v.begin(), v.end()); while (smallv.size() % 4) smallv.push_back(0); return o; }
   // Qwen4ExpRMSNorm weights: mlx-lm layout stores the multiplier (1 + w); mlx-vlm layout and the MTP file store w.
-  std::vector<float> norm_mult(const std::string& n, bool zero_centered) {
-    std::vector<float> w = st.f32(n);
+  std::vector<float> norm_mult(const std::string& n, size_t count, bool zero_centered) {
+    std::vector<float> w = st.f32(n, count);
     if (zero_centered && (vlm || n.compare(0, 4, "mtp.") == 0)) for (auto& x : w) x = 1.f + x;
     return w;
   }
@@ -530,7 +570,9 @@ struct Engine {
     NSPLIT = (2048 + CR + kspl - 1) / kspl;
     bkrow = bk8 ? IHD + IHD / 16 : IHD * 2;
     dev = MTLCreateSystemDefaultDevice();
+    if (!dev) die("no Metal device");
     queue = [dev newCommandQueue];
+    if (!queue) die("no Metal command queue");
     maxctx = ctx;
     std::string name = dev.name.UTF8String;
     // per-machine defaults (override with --nsg)
@@ -554,7 +596,7 @@ struct Engine {
     if (!mtp_path.empty()) st.add_file(mtp_path, dev);
     vlm = st.has("language_model.model.embed_tokens.weight");
     pre = vlm ? "language_model.model." : "model.";
-    embed = st.q(pre + "embed_tokens");
+    embed = st.q(pre + "embed_tokens", VOCAB, HID);
     bits = embed.bits;
     fprintf(stderr, "[eryth] device %s, %s layout, %d-bit, nsg %d, %zu files\n", name.c_str(), vlm ? "mlx-vlm" : "mlx-lm",
             bits, nsg, st.maps.size());
@@ -577,13 +619,22 @@ struct Engine {
     fprintf(stderr, "[eryth] init %.2fs\n", now_s() - t0);
   }
 
+  // A weight matrix of the model or the MTP head. The kernels are compiled for its size and for the model's bit width
+  // (that of embed_tokens), so anything else in the files would be read out of bounds or as noise.
+  QMat mat(const std::string& n, int rows, int K) const {
+    QMat m = st.q(n, rows, K);
+    if (m.bits != bits) die("%s is %d-bit, the model %d-bit: mixed bit widths are not supported", n.c_str(), m.bits, bits);
+    return m;
+  }
   void hc_mats(const std::string& p, QMat& down, QMat& inj, QMat& up, size_t& norm) {
-    QMat d = st.q(p + ".input_mix_weight_down");
-    if (st.has(p + ".block_inject_weight.weight")) { down = d; inj = st.q(p + ".block_inject_weight"); }
+    const bool own_inj = st.has(p + ".block_inject_weight.weight");
+    const int dr = st.q(p + ".input_mix_weight_down").rows;
+    QMat d = mat(p + ".input_mix_weight_down", !own_inj && dr == LR + NHC ? LR + NHC : LR, HCD);
+    if (own_inj) { down = d; inj = mat(p + ".block_inject_weight", NHC, HCD); }
     else if (d.rows == LR + NHC) { down = rows_view(d, 0, LR); inj = rows_view(d, LR, NHC); }
     else { down = d; inj = d; inj.rows = 0; }
-    up = st.q(p + ".input_mix_weight_up");
-    norm = put(norm_mult(p + ".hc_norm.weight", true));
+    up = mat(p + ".input_mix_weight_up", HCD, LR);
+    norm = put(norm_mult(p + ".hc_norm.weight", HCD, true));
   }
 
   // ------------------------------------------------------------ DFlash 2 block drafter (optional, --dflash DIR)
@@ -599,7 +650,7 @@ struct Engine {
   float df_eps = 1e-6f, df_theta = 1e7f;
   QMat df_fc, df_selp;           // df_selp: candidate_selector.hidden_projection [256, 2048]
   size_t df_hnorm = 0, df_fnorm = 0, df_invf = 0;
-  bool df_has_sel = false;
+  bool df_has_sel = false, df_sel_cfg = false;  // the file has the selector; its config is the supported one
   int df_bits = 8;               // drafter linears: the model's bits, or 4 (QW_DFBITS=4)
   id<MTLBuffer> df_selA, df_selB, dfCand, dfUn, dfHp;  // selector codebooks (bf16 [vocab, 256]) and scratch
   std::vector<DFLayer> DL;
@@ -612,9 +663,9 @@ struct Engine {
   struct DFP { uint32_t rows, pos0, nctx, W; float eps; uint32_t side, src_ld, dst_ld, cols; int32_t mask_tok; };
 
   // quantize a BF16 [rows, K] tensor of the drafter file to the model's affine format (groups of 64)
-  QMat df_quant(const Store& s, const std::string& name) {
+  QMat df_quant(const Store& s, const std::string& name, int rows_, int K_) {
     const Tensor& x = s.get(name);
-    if (x.dtype != "BF16" || x.shape.size() != 2) die("dflash: %s is %s, expected a 2-D BF16 tensor", name.c_str(), x.dtype.c_str());
+    if (x.dtype != "BF16" || x.shape != std::vector<int64_t>{rows_, K_}) die("dflash: %s: expected a %dx%d BF16 tensor", name.c_str(), rows_, K_);
     const int rows = (int)x.shape[0], K = (int)x.shape[1], b = df_bits, G = K / 64, wpr = K * b / 32;
     if (K % 64 || rows % 4) die("dflash: %s shape %dx%d", name.c_str(), rows, K);
     const size_t wb = (size_t)rows * wpr * 4, sb = ((size_t)rows * G * 2 + 15) / 16 * 16;
@@ -623,7 +674,7 @@ struct Engine {
     uint32_t* W = (uint32_t*)buf.contents;
     uint16_t* S = (uint16_t*)((uint8_t*)buf.contents + wb);
     uint16_t* B = (uint16_t*)((uint8_t*)buf.contents + wb + sb);
-    const uint16_t* src = (const uint16_t*)s.ptr(x);
+    const uint8_t* src = s.ptr(x);  // any alignment
     auto bf2f = [](uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; };
     auto f2bf = [](float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff + ((u >> 16) & 1); return (uint16_t)(u >> 16); };
     const int qmax = (1 << b) - 1, per = 32 / b;
@@ -631,15 +682,16 @@ struct Engine {
       for (int r = r0; r < r1; ++r)
         for (int g = 0; g < G; ++g) {
           float v[64], mn = INFINITY, mx = -INFINITY;
-          for (int j = 0; j < 64; ++j) { v[j] = bf2f(src[(size_t)r * K + g * 64 + j]); mn = std::min(mn, v[j]); mx = std::max(mx, v[j]); }
+          for (int j = 0; j < 64; ++j) { uint16_t h; memcpy(&h, src + ((size_t)r * K + g * 64 + j) * 2, 2); v[j] = bf2f(h); mn = std::min(mn, v[j]); mx = std::max(mx, v[j]); }
           uint16_t sh = f2bf(mx > mn ? (mx - mn) / qmax : 1.f), bh = f2bf(mn);
+          if (!(bf2f(sh) > 0)) sh = f2bf(1.f);  // a range so small that its step rounds to 0 (or not a number)
           float sc = bf2f(sh), bi = bf2f(bh);
           S[(size_t)r * G + g] = sh; B[(size_t)r * G + g] = bh;
           for (int j = 0; j < 64; j += per) {
             uint32_t w = 0;
             for (int i = 0; i < per; ++i) {
-              int q = (int)lrintf((v[j + i] - bi) / sc);
-              q = std::max(0, std::min(qmax, q));
+              const float fq = (v[j + i] - bi) / sc;  // clamped before the conversion: fq may be anything in a bad file
+              const int q = !(fq > 0) ? 0 : fq >= (float)qmax ? qmax : (int)lrintf(fq);
               w |= (uint32_t)q << (i * b);
             }
             W[(size_t)r * wpr + (g * 64 + j) / per] = w;
@@ -654,48 +706,70 @@ struct Engine {
     QMat m; m.buf = m.sbuf = m.bbuf = buf; m.w = 0; m.s = wb; m.b = wb + sb; m.rows = rows; m.K = K; m.bits = b;
     return m;
   }
-  void build_df() {
-    double t0 = now_s();
+  // config.json of the drafter: every value the kernels index with is checked here
+  void df_config() {
     std::string cp = df_path + "/config.json";
     FILE* f = fopen(cp.c_str(), "rb");
     if (!f) die("dflash: cannot open %s", cp.c_str());
     std::string txt; char buf[65536]; size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) txt.append(buf, n);
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) { txt.append(buf, n); if (txt.size() > (4u << 20)) die("dflash: %s is too large", cp.c_str()); }
     fclose(f);
     JP jp{txt.data(), txt.data() + txt.size()};
     JV c = jp.doc();
     if (jp.bad || c.t != JV::OBJ) die("dflash: malformed %s", cp.c_str());
-    auto num = [&](const JV* o, const char* k, double dflt) { const JV* v = o ? o->get(k) : nullptr; return v && v->t == JV::NUM ? v->n : dflt; };
     const JV* dc = c.get("dflash_config");
-    if (!dc) die("dflash: %s has no dflash_config", cp.c_str());
-    if (num(&c, "hidden_size", 0) != 2048 || num(&c, "num_attention_heads", 0) != 16 || num(&c, "num_key_value_heads", 0) != 2 ||
-        num(&c, "head_dim", 0) != 128 || num(&c, "intermediate_size", 0) != 6144 || num(&c, "num_hidden_layers", 0) != 5)
+    if (!dc || dc->t != JV::OBJ) die("dflash: %s has no dflash_config", cp.c_str());
+    // a number in [lo, hi], or dflt where the key is absent
+    auto real = [&](const JV* o, const char* k, double dflt, double lo, double hi) {
+      const JV* v = o->get(k);
+      const double x = !v || v->t == JV::NUL ? dflt : v->t == JV::NUM ? v->n : NAN;
+      if (!(x >= lo && x <= hi)) die("dflash: %s: %s must be a number in [%g, %g]", cp.c_str(), k, lo, hi);
+      return x;
+    };
+    auto whole = [&](const JV* o, const char* k, double dflt, double lo, double hi) {
+      const double x = real(o, k, dflt, lo, hi);
+      if (x != std::floor(x)) die("dflash: %s: %s must be an integer", cp.c_str(), k);
+      return (int)x;
+    };
+    auto is = [&](const JV* o, const char* k, int want, double dflt) { return whole(o, k, dflt, 0, INT32_MAX) == want; };
+    if (!is(&c, "hidden_size", HID, 0) || !is(&c, "num_attention_heads", 16, 0) || !is(&c, "num_key_value_heads", 2, 0) ||
+        !is(&c, "head_dim", 128, 0) || !is(&c, "intermediate_size", 6144, 0) || !is(&c, "num_hidden_layers", 5, 0))
       die("dflash: unsupported drafter shape in %s (expected the Qwen4-35B-A3B Dflash2 drafter)", cp.c_str());
-    df_B = (int)num(dc, "block_size", 8); df_mask = (int)num(dc, "mask_token_id", 248077);
-    df_W = (int)num(&c, "sliding_window", 2048); df_eps = (float)num(&c, "rms_norm_eps", 1e-6); df_theta = (float)num(&c, "rope_theta", 1e7);
-    if (num(dc, "conv_kernel_size", 2) != 2 || num(dc, "conv_group_size", 16) != 16) die("dflash: conv kernel 2 / group 16 expected");
-    if (df_B < 2 || df_B > NTMAX) die("dflash: block size %d (2..%d supported)", df_B, NTMAX);
+    df_B = whole(dc, "block_size", 8, 2, NTMAX); df_mask = whole(dc, "mask_token_id", 248077, 0, VOCAB - 1);
+    // the window is the drafter's KV ring and its capture buffer, which also holds up to 64 rows waiting for entry
+    df_W = whole(&c, "sliding_window", 2048, 64, 65536);
+    df_eps = (float)real(&c, "rms_norm_eps", 1e-6, 0, 1); df_theta = (float)real(&c, "rope_theta", 1e7, 1, 1e12);
+    if (!is(dc, "conv_kernel_size", 2, 2) || !is(dc, "conv_group_size", 16, 16)) die("dflash: conv kernel 2 / group 16 expected");
+    df_sel_cfg = is(dc, "selector_rank", 256, 0) && is(dc, "selector_top_k", 16, 0);
     const JV* tl = dc->get("target_layer_ids");
     if (!tl || tl->t != JV::ARR || tl->a.size() != 5) die("dflash: 5 target_layer_ids expected");
-    df_taps.clear();
-    for (auto& v : tl->a) df_taps.push_back((int)v.n);
     // where the tapped feature of target layer L is read (QW_DFTAP): 0 = the attention-side hyper-connection mix of
     // layer L+1, i.e. layer L's output as the next layer sees it (mometal, filliptm); 2 = that mix at layer L
     // (layer L's input); 1 = the mean of the 4 streams entering layer L (the MLX port)
     df_tapmode = getenv("QW_DFTAP") ? atoi(getenv("QW_DFTAP")) : 0;
+    if (df_tapmode < 0 || df_tapmode > 2) die("QW_DFTAP must be 0, 1 or 2");
+    df_taps.clear();
     for (int i = 0; i <= NLAYER; ++i) df_slot_of[i] = -1;
     for (int s = 0; s < 5; ++s) {
-      int at = df_taps[s] + (df_tapmode == 0 ? 1 : 0);
-      if (at < 0 || at >= NLAYER) die("dflash: target layer %d out of range", df_taps[s]);
+      long long v;
+      if (!tl->a[s].is_int(0, NLAYER - 1, &v)) die("dflash: target_layer_ids must be integers in [0, %d]", NLAYER - 1);
+      const int at = (int)v + (df_tapmode == 0 ? 1 : 0);
+      if (at >= NLAYER) die("dflash: target layer %d out of range", (int)v);
+      if (df_slot_of[at] >= 0) die("dflash: target layer %d appears twice", (int)v);
+      df_taps.push_back((int)v);
       df_slot_of[at] = s;
     }
+  }
+  void build_df() {
+    double t0 = now_s();
+    df_config();
     df_bits = getenv("QW_DFBITS") ? atoi(getenv("QW_DFBITS")) : bits;
     if (df_bits != bits && df_bits != 4) die("dflash: QW_DFBITS must be 4 or the model's %d", bits);
+    @autoreleasepool {  // the file's buffer and mapping go with the pool: everything kept from it is copied
     Store ds;
     ds.add_file(df_path + "/model.safetensors", dev);
-    df_fc = df_quant(ds, "fc.weight");
-    if (df_fc.K != 5 * HID || df_fc.rows != HID) die("dflash: fc is %dx%d", df_fc.rows, df_fc.K);
-    df_hnorm = put(ds.f32("hidden_norm.weight")); df_fnorm = put(ds.f32("norm.weight"));
+    df_fc = df_quant(ds, "fc.weight", HID, 5 * HID);
+    df_hnorm = put(ds.f32("hidden_norm.weight", HID)); df_fnorm = put(ds.f32("norm.weight", HID));
     std::vector<float> inv(64);
     for (int i = 0; i < 64; ++i) inv[i] = (float)std::pow((double)df_theta, -2.0 * i / 128.0);
     df_invf = put(inv);
@@ -703,21 +777,20 @@ struct Engine {
     for (int i = 0; i < 5; ++i) {
       std::string p = "layers." + std::to_string(i) + ".";
       DFLayer& l = DL[i];
-      l.q = df_quant(ds, p + "self_attn.q_proj.weight"); l.k = df_quant(ds, p + "self_attn.k_proj.weight");
-      l.v = df_quant(ds, p + "self_attn.v_proj.weight"); l.o = df_quant(ds, p + "self_attn.o_proj.weight");
-      l.gate = df_quant(ds, p + "mlp.gate_proj.weight"); l.up = df_quant(ds, p + "mlp.up_proj.weight");
-      l.down = df_quant(ds, p + "mlp.down_proj.weight");
-      l.akp = df_quant(ds, p + "attention_conv.kernel_projection.weight");
-      l.mkp = df_quant(ds, p + "mlp_conv.kernel_projection.weight");
-      l.in_norm = put(ds.f32(p + "input_layernorm.weight")); l.post_norm = put(ds.f32(p + "post_attention_layernorm.weight"));
-      l.qn = put(ds.f32(p + "self_attn.q_norm.weight")); l.kn = put(ds.f32(p + "self_attn.k_norm.weight"));
-      l.abase = put(ds.f32(p + "attention_conv.base_kernel")); l.mbase = put(ds.f32(p + "mlp_conv.base_kernel"));
+      l.q = df_quant(ds, p + "self_attn.q_proj.weight", HID, HID); l.k = df_quant(ds, p + "self_attn.k_proj.weight", 256, HID);
+      l.v = df_quant(ds, p + "self_attn.v_proj.weight", 256, HID); l.o = df_quant(ds, p + "self_attn.o_proj.weight", HID, HID);
+      l.gate = df_quant(ds, p + "mlp.gate_proj.weight", 6144, HID); l.up = df_quant(ds, p + "mlp.up_proj.weight", 6144, HID);
+      l.down = df_quant(ds, p + "mlp.down_proj.weight", HID, 6144);
+      l.akp = df_quant(ds, p + "attention_conv.kernel_projection.weight", 512, HID);
+      l.mkp = df_quant(ds, p + "mlp_conv.kernel_projection.weight", 512, HID);
+      l.in_norm = put(ds.f32(p + "input_layernorm.weight", HID)); l.post_norm = put(ds.f32(p + "post_attention_layernorm.weight", HID));
+      l.qn = put(ds.f32(p + "self_attn.q_norm.weight", 128)); l.kn = put(ds.f32(p + "self_attn.k_norm.weight", 128));
+      l.abase = put(ds.f32(p + "attention_conv.base_kernel", 4 * HID)); l.mbase = put(ds.f32(p + "mlp_conv.base_kernel", 4 * HID));
     }
     // candidate selector (dflash_config.selector_rank 256, selector_top_k 16): the drafts take a greedy walk over
     // each slot's top-16 candidates instead of the plain argmax (QW_DFSEL=1; default off)
-    if (ds.has("candidate_selector.hidden_projection.weight") && num(dc, "selector_rank", 0) == 256 &&
-        num(dc, "selector_top_k", 0) == 16) {
-      df_selp = df_quant(ds, "candidate_selector.hidden_projection.weight");
+    if (ds.has("candidate_selector.hidden_projection.weight") && df_sel_cfg) {
+      df_selp = df_quant(ds, "candidate_selector.hidden_projection.weight", 256, HID);
       auto table = [&](const char* name) {
         const Tensor& x = ds.get(name);
         if (x.dtype != "BF16" || x.shape.size() != 2 || x.shape[0] != (size_t)VOCAB || x.shape[1] != 256)
@@ -730,6 +803,7 @@ struct Engine {
       df_selA = table("candidate_selector.predecessor_codebook");
       df_selB = table("candidate_selector.successor_codebook");
       df_has_sel = true;
+    }
     }
     has_df = true;
     size_t wbytes = 0;
@@ -762,13 +836,13 @@ struct Engine {
   QMat mtp_fce, mtp_fch, mtp_mixd, mtp_mixu;
   size_t mtp_me = 0, mtp_mh = 0, mtp_mixn = 0;
   void build_mtp() {
+    const int mb = st.q("mtp.fc_embedding").bits;
+    if (mb != bits) die("MTP weights are %d-bit, the model %d-bit: extract them with --bits %d", mb, bits, bits);
     load_block(mtpL, "mtp.layers.0.");
     if (mtpL.linear) die("MTP block is not an attention block");
-    mtp_fce = st.q("mtp.fc_embedding"); mtp_fch = st.q("mtp.fc_hidden");
-    if (mtp_fce.bits != bits || mtp_fch.bits != bits || mtpL.q.bits != bits)
-      die("MTP weights are %d-bit, the model %d-bit: extract them with --bits %d", mtp_fce.bits, bits, bits);
-    mtp_me = put(norm_mult("mtp.pre_fc_norm_embedding.weight", true));
-    mtp_mh = put(norm_mult("mtp.pre_fc_norm_hidden.weight", true));
+    mtp_fce = mat("mtp.fc_embedding", HID, HID); mtp_fch = mat("mtp.fc_hidden", HID, HID);
+    mtp_me = put(norm_mult("mtp.pre_fc_norm_embedding.weight", HID, true));
+    mtp_mh = put(norm_mult("mtp.pre_fc_norm_hidden.weight", HCD, true));
     QMat jd;
     hc_mats("mtp.hyper_connection_mixer", mtp_mixd, jd, mtp_mixu, mtp_mixn);
     has_mtp = true;
@@ -781,41 +855,42 @@ struct Engine {
     // the block's residual injection reads NHC gates from proj[LR..LR+NHC): their rows must exist
     if (l.hcA_inj.rows != NHC || l.hcM_inj.rows != NHC) die("%s: hyper-connection injection rows missing (%d/%d, need %d)",
                                                              p.c_str(), l.hcA_inj.rows, l.hcM_inj.rows, NHC);
-    for (const QMat* x : {&l.hcA_down, &l.hcA_up, &l.hcM_down, &l.hcM_up, &l.hcA_inj, &l.hcM_inj})
-      if (x->bits != bits) die("%s: mixed bit widths in the hyper-connections (%d vs %d) not supported", p.c_str(), x->bits, bits);
     if (l.linear) {
       std::string a = p + "linear_attn.";
-      l.qkv = st.q(a + "in_proj_qkv"); l.z = st.q(a + "in_proj_z"); l.b = st.q(a + "in_proj_b"); l.a = st.q(a + "in_proj_a");
-      l.out = st.q(a + "out_proj");
-      l.d_normw = put(st.f32(a + "norm.weight"));
-      std::vector<float> cw = st.f32(a + "conv1d.weight");  // [8192,4,1]
-      if (cw.size() != (size_t)CONVD * 4) die("conv1d shape");
-      l.d_convw = put(cw);
-      std::vector<float> A = st.f32(a + "A_log");
+      l.qkv = mat(a + "in_proj_qkv", CONVD, HID); l.z = mat(a + "in_proj_z", VALD, HID);
+      l.b = mat(a + "in_proj_b", NVH, HID); l.a = mat(a + "in_proj_a", NVH, HID);
+      l.out = mat(a + "out_proj", HID, VALD);
+      l.d_normw = put(st.f32(a + "norm.weight", VALD / NVH));
+      l.d_convw = put(st.f32(a + "conv1d.weight", (size_t)CONVD * 4));  // [8192,4,1]
+      std::vector<float> A = st.f32(a + "A_log", NVH);
       for (auto& x : A) x = expf(x);
       l.d_A = put(A);
-      l.d_dt = put(st.f32(a + "dt_bias"));
+      l.d_dt = put(st.f32(a + "dt_bias", NVH));
       l.lin_idx = nlin++;
     } else {
       std::string a = p + "self_attn.";
-      l.q = st.q(a + "q_proj"); l.k = st.q(a + "k_proj"); l.v = st.q(a + "v_proj"); l.o = st.q(a + "o_proj");
-      l.idx = st.q(a + "indexer.index_qk_proj");
-      l.qn = put(norm_mult(a + "q_norm.weight", true));
-      l.kn = put(norm_mult(a + "k_norm.weight", true));
-      l.iqn = put(norm_mult(a + "indexer.q_layernorm.weight", true));
-      l.ikn = put(norm_mult(a + "indexer.k_layernorm.weight", true));
+      l.q = mat(a + "q_proj", QPD, HID); l.k = mat(a + "k_proj", 2 * HD, HID); l.v = mat(a + "v_proj", 2 * HD, HID);
+      l.o = mat(a + "o_proj", HID, NQH * HD);
+      l.idx = mat(a + "indexer.index_qk_proj", (IH_ + 1) * IHD, HID);
+      l.qn = put(norm_mult(a + "q_norm.weight", HD, true));
+      l.kn = put(norm_mult(a + "k_norm.weight", HD, true));
+      l.iqn = put(norm_mult(a + "indexer.q_layernorm.weight", IHD, true));
+      l.ikn = put(norm_mult(a + "indexer.k_layernorm.weight", IHD, true));
       l.att_idx = natt++;
     }
     std::string m = p + "mlp.";
     const Tensor& gw = st.get(m + "gate.weight");
     l.router_dense = gw.dtype == "BF16";
-    if (l.router_dense) { l.rd_buf = st.bufs[gw.file]; l.rd_off = gw.off + st.bdelta[gw.file]; }
-    else l.router_q = st.q(m + "gate");
-    l.sgate = st.q(m + "shared_expert_gate");
-    l.eg = st.q(m + "switch_mlp.gate_proj"); l.eu = st.q(m + "switch_mlp.up_proj"); l.ed = st.q(m + "switch_mlp.down_proj");
-    l.sg_ = st.q(m + "shared_expert.gate_proj"); l.su = st.q(m + "shared_expert.up_proj"); l.sd = st.q(m + "shared_expert.down_proj");
-    for (QMat* x : {&l.sgate, &l.eg, &l.eu, &l.ed, &l.sg_, &l.su, &l.sd})
-      if (x->bits != bits) die("%s: mixed bit widths (%d vs %d) not supported", p.c_str(), x->bits, bits);
+    if (l.router_dense) {
+      if (gw.shape != std::vector<int64_t>{NE, HID}) die("%sgate.weight: expected %dx%d", m.c_str(), NE, HID);
+      l.rd_buf = st.bufs[gw.file]; l.rd_off = gw.off + st.bdelta[gw.file];
+      if (l.rd_off % 2) die("misaligned tensor %sgate.weight", m.c_str());
+    } else l.router_q = mat(m + "gate", NE, HID);
+    l.sgate = mat(m + "shared_expert_gate", 1, HID);
+    l.eg = mat(m + "switch_mlp.gate_proj", NE * FFN, HID); l.eu = mat(m + "switch_mlp.up_proj", NE * FFN, HID);
+    l.ed = mat(m + "switch_mlp.down_proj", NE * HID, FFN);
+    l.sg_ = mat(m + "shared_expert.gate_proj", FFN, HID); l.su = mat(m + "shared_expert.up_proj", FFN, HID);
+    l.sd = mat(m + "shared_expert.down_proj", HID, FFN);
   }
   void build_model() {
     L.resize(NLAYER);
@@ -825,14 +900,14 @@ struct Engine {
     if (!df_path.empty()) build_df();
     QMat jd;
     hc_mats(pre + "hyper_connection_mixer", mix_down, jd, mix_up, mix_norm);
-    lmhead = st.q(vlm ? "language_model.lm_head" : "lm_head");
+    lmhead = mat(vlm ? "language_model.lm_head" : "lm_head", VOCAB, HID);
     // PLE
     std::string pp = pre + "layers." + std::to_string(PLE_LAYER) + ".ple.";
-    ple_key = st.q(pp + "key_proj"); ple_val = st.q(pp + "value_proj");
-    ple_mk = put(norm_mult(pp + "norm_key.weight", true));
-    ple_mq = put(norm_mult(pp + "norm_query.weight", true));
-    ple_mc = put(norm_mult(pp + "norm_conv.weight", true));
-    ple_cw = put(st.f32(pp + "conv1d.weight"));
+    ple_key = mat(pp + "key_proj", HCD, HID); ple_val = mat(pp + "value_proj", HID, HID);
+    ple_mk = put(norm_mult(pp + "norm_key.weight", HCD, true));
+    ple_mq = put(norm_mult(pp + "norm_query.weight", HCD, true));
+    ple_mc = put(norm_mult(pp + "norm_conv.weight", HCD, true));
+    ple_cw = put(st.f32(pp + "conv1d.weight", (size_t)HCD * 4));
     setup_ple(pp);
     // rope inverse frequencies: rotary dim 64, theta 1e7
     std::vector<float> inv(32);
@@ -891,7 +966,9 @@ struct Engine {
       }
       if (st.has(pp + "ple_embedding.layer_multipliers")) {
         const Tensor& t = st.get(pp + "ple_embedding.layer_multipliers");
-        const int64_t* m = (const int64_t*)st.ptr(t);
+        int64_t m[3];
+        if (t.dtype != "I64" || t.nbytes != sizeof(m)) die("%sple_embedding.layer_multipliers: expected 3 I64 values", pp.c_str());
+        memcpy(m, st.ptr(t), sizeof(m));
         for (int i = 0; i < 3; ++i) if ((uint64_t)m[i] != pleP.mult[i]) die("PLE multiplier %d mismatch", i);
       }
     }
@@ -3629,6 +3706,34 @@ static int selftest_spec() {
   return fail ? 1 : 0;
 }
 
+// The safetensors checks on one file, without a GPU: index it, then view every quantized matrix and read every small
+// BF16/F32 tensor as the loader does. A bad file ends in die() (exit 1 and a message).
+static int selftest_store(const std::string& path) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) die("cannot open %s", path.c_str());
+  std::vector<uint8_t> d; uint8_t buf[65536]; size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) d.insert(d.end(), buf, buf + n);
+  fclose(f);
+  Store s;
+  uint64_t hl = 0;
+  if (d.size() < 8) die("%s: too short for a safetensors file", path.c_str());
+  memcpy(&hl, d.data(), 8);
+  Store::check_header_len(path, hl, d.size());
+  s.maps.push_back(d.data()); s.bufs.push_back(nil); s.bdelta.push_back((16 - (8 + hl) % 16) % 16);
+  s.index(path, d.data(), d.size(), hl, 0);
+  for (auto& kv : s.t) {
+    const std::string& k = kv.first;
+    if (k.size() > 7 && k.compare(k.size() - 7, 7, ".scales") == 0) {
+      const QMat m = s.q(k.substr(0, k.size() - 7));
+      printf("%s %dx%d %d-bit\n", k.substr(0, k.size() - 7).c_str(), m.rows, m.K, m.bits);
+    } else if (kv.second.dtype == "BF16" || kv.second.dtype == "F32") {
+      printf("%s %zu values\n", k.c_str(), s.f32(k).size());
+    }
+  }
+  printf("ok %zu tensors\n", s.t.size());
+  return 0;
+}
+
 // KV8 indexer block keys (no model): q8_0 rows of IHD int8 + IHD/32 halves = 136 bytes, so every odd block starts 8
 // bytes off a 16-byte boundary. idx_score (decode _1 and prefill _8) over random blocks must equal a scalar CPU
 // dequantization for odd and even blocks alike.
@@ -3722,6 +3827,12 @@ int main(int argc, char** argv) {
 #endif
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
+  if (argc == 3 && std::string(argv[1]) == "selftest-store") return selftest_store(argv[2]);
+  if (argc == 3 && std::string(argv[1]) == "selftest-dflash") {  // DIR: the checks on a drafter's config.json
+    Engine e; e.df_path = argv[2]; e.df_config();
+    printf("ok\n");
+    return 0;
+  }
   if (argc == 4 && std::string(argv[1]) == "selftest-dump") {  // DIR NAME: the serve `logits` dump, no model
     const std::string err = write_dump(open_dump_dir(argv[2]), argv[3], "eryth", 5);
     printf("%s\n", err.empty() ? "ok" : err.c_str());
