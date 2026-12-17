@@ -10,14 +10,15 @@ All rows are in `results.jsonl`, each with the machine's state during the run.
 Measured on a MacBook Pro (Mac16,7) with an M4 Pro (14-core CPU, 20-core GPU, 273 GB/s rated memory bandwidth),
 48 GB, macOS 26.7.3, 4-bit mlx-community weights, greedy, 128 tokens, 2026-12-16. mlx-vlm main 0.8.5 on
 mlx 0.32.5, with `MLX_MAX_MB_PER_BUFFER=2048` where that was faster. llama.cpp master (add4be3, Metal) with the
-unsloth UD-Q4_K_M GGUF: `llama-bench -fa on -ngl 99 -r 3`, prefill `-p 2048,16384,65536 -n 0`, decode
-`-p 0 -n 128 -d 2048,16384,65536` (prompt lengths 2,048 / 16,384 / 65,536).
+unsloth UD-Q4_K_M GGUF: `llama-bench -fa on -ngl 99 -r 3`, prefill `-p 2048,16384,65536,131072 -n 0`, decode
+`-p 0 -n 128 -d 2048,16384,65536,131072` (prompt lengths 2,048 / 16,384 / 65,536 / 131,072).
 
 | prompt tokens | decode, eryth | decode, mlx-vlm | decode, llama.cpp | prefill, eryth | prefill, mlx-vlm | prefill, llama.cpp |
 |---|---|---|---|---|---|---|
 | 2,045 | 79.8 tok/s | 57.7 tok/s | 43.6 tok/s | 740 tok/s | 386 tok/s | 693 tok/s |
 | 16,381 | 79.1 tok/s | 47.9 tok/s | 42.4 tok/s | 674 tok/s | 586 tok/s | 632 tok/s |
 | 65,530 | 77.1 tok/s | 30.9 tok/s | 38.1 tok/s | 648 tok/s | 619 tok/s | 597 tok/s |
+| 131,069 | 75.0 tok/s | 20.9 tok/s | 33.7 tok/s | 625 tok/s | 579 tok/s | 575 tok/s |
 
 The weights are not the same size. MLX 4-bit quantizes every matrix to 4 bits, while the GGUF keeps the dense
 layers and the output head at 8 bits, so llama.cpp reads about 3.2 GB of weights per token against 1.9 GB here.
