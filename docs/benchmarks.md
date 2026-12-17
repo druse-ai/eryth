@@ -251,9 +251,9 @@ is Apple's rated number, not a measurement. Whether the laptop ran on battery or
 The M4 Max rows below were measured with the engine of the first public release: `src/engine.mm` (SHA-1
 `c17319f2ce69`) and `src/kernels.metal` (SHA-1 `e17ea31fc20b`), unchanged from the first commit, 09537a4, until
 0.2.0. eryth 0.2.0 changed both files (streaming, tensor-op prefill on M5, decode kernel variants, MTP drafting,
-per-chip tuning; `docs/design.md`); the rerun on the canonical set uses the 0.2.0 engine and its rows record their
-source hashes. The engine had a different internal name before release, and the
-benchmarked build prints that name instead of `eryth`. The M4 Max rows record `engine_src_sha1` `aade371d8af7` for
+per-chip tuning; `docs/design.md`), and 0.2.1 changed the decode kernels again (bit-identical outputs) and added
+DFlash drafting. The rerun on the canonical set records the source hashes of the engine each row ran. The engine
+had a different name before release, and the benchmarked build prints that name instead of `eryth`. The M4 Max rows record `engine_src_sha1` `aade371d8af7` for
 `engine.mm` and `e17ea31fc20b` for `kernels.metal` (binary SHA-1 `4192c022f1ed`). That `engine.mm` is the public one
 with the old name and without support for a quantized tensor whose scales and biases sit in another safetensors
 shard (needed only for 8-bit weights).

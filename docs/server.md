@@ -9,7 +9,7 @@ The server runs the same binary's `serve` as its engine process and speaks [the 
 
 ```
 eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engine CMD] [--stats-log FILE]
-             [--cache-generated] [--max-queue N]
+             [--cache-generated] [--max-queue N] [--spec N | --mtp K --mtp-weights FILE]
 ```
 
 It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
@@ -86,6 +86,11 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
     uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
     request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
     engine that does not, the size at snapshot time is used.
+- **Speculative decoding.** `--mtp K --mtp-weights FILE` starts the engine with the model's MTP head
+  (`tools/mtp_extract.py`) and sends `"mtp": K` (1-3) with every request: greedy replies are the plain greedy
+  replies, sampled ones follow the model's distribution. `--spec N` sends prompt-lookup drafting instead (greedy
+  requests only); the two are exclusive. With either, `timings` carries `draft_n` and `draft_n_accepted`. DFlash
+  drafting is not available through the server (CLI only).
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed).
 - **Timings.** Every reply carries llama-server-style `timings`, measured by the engine:
@@ -93,7 +98,7 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 63 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
+  the protocol: 64 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
   state, context overflow, crash and restart, streaming, disconnects). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
