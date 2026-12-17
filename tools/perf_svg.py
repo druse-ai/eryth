@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draw the README speed charts: decode and prefill tok/s by prompt length, one panel each (two scales, so two
-charts, never a dual axis), one SVG per machine. Static SVG for GitHub, dark by default, light when the viewer
-prefers it. Numbers come from results.jsonl; edit CHARTS when new machines are measured.
+charts, never a dual axis), one SVG per machine. Static SVG for GitHub, dark only. Numbers come from results.jsonl
+(docs/benchmarks.md lists the rows behind each value); edit CHARTS when new machines are measured.
 
   tools/perf_svg.py              # writes every chart in CHARTS
   tools/perf_svg.py docs/perf-m5max.svg
