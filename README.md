@@ -1,6 +1,6 @@
 # eryth
 
-eryth is a Metal inference engine for large language models on Apple Silicon, from smaltine.ai. Each model gets
+eryth is a Metal inference engine for large language models on Apple Silicon, from Smaltine AI. Each model gets
 hand-written kernels, and a token's whole forward pass runs in one command buffer with no CPU sync inside it.
 
 | Model | Weights | Context |
