@@ -25,8 +25,8 @@ VOCAB = 248320
 
 
 class Engine:
-    def __init__(self, exe, model, ctx, env=None):
-        args = [exe, "serve", "--model", model] + (["--ctx", str(ctx)] if ctx else [])
+    def __init__(self, exe, model, ctx, dump_dir, env=None):
+        args = [exe, "serve", "--model", model, "--dump-dir", dump_dir] + (["--ctx", str(ctx)] if ctx else [])
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
                                   env={**os.environ, **(env or {})})
 
@@ -60,13 +60,13 @@ def main():
     ids = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
     N = len(ids)
     tmp = tempfile.mkdtemp(prefix="cache_exact_")
-    e = Engine(a.exe, a.model, a.ctx)
+    e = Engine(a.exe, a.model, a.ctx, tmp)
     info = e(cmd="info")
     rows, fails = {}, 0
 
     def logits(tag):
         path = os.path.join(tmp, tag + ".f32")
-        e(cmd="logits", k=1, dump=path)
+        e(cmd="logits", k=1, dump=tag + ".f32")
         with open(path, "rb") as f:
             b = f.read()
         os.remove(path)
@@ -134,7 +134,7 @@ def main():
     # snapshot memory budget: a second engine whose budget leaves room for one snapshot's recurrent state plus 20 MB
     # over its allocation at the first snapshot (s1 below)
     if rec:
-        e = Engine(a.exe, a.model, a.ctx, env={"QW_SNAP_HEADROOM": str(rec + 20_000_000)})
+        e = Engine(a.exe, a.model, a.ctx, tmp, env={"QW_SNAP_HEADROOM": str(rec + 20_000_000)})
         e(cmd="prefill", ids=ids, path="batched")
         r1 = e(cmd="snapshot", name="s1")
         r = e(cmd="prefill", ids=ids[:16], path="batched")      # the live state moves on: s1 stays shared, no copy

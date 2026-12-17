@@ -17,4 +17,4 @@ for f in chat_template.jinja tokenizer.json tokenizer_config.json generation_con
 done
 [ "${1:-}" = "--no-test" ] && exit 0
 cd tests
-../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream
+../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli

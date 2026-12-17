@@ -143,7 +143,7 @@ def mtp_checks(e, A, B, G, g1, h1, stop, j, tmp, res, check, dist_n):
     e(cmd="restore", name="A")
     e(cmd="prefill", ids=[t0], path="chunk8")
     f = os.path.join(tmp, "l3.bin")
-    e(cmd="logits", k=5, dump=f)
+    e(cmd="logits", k=5, dump=os.path.basename(f))
     lp = logsoftmax_file(f)
     os.remove(f)
     TK, TEMP = 20, 1.0
@@ -196,7 +196,7 @@ def main():
     A, B = ids[:k], ids[k:]
     G = a.gen
     tmp = tempfile.mkdtemp(prefix="serve_test_", dir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".scratch"))
-    e = Engine(a.exe, a.model, a.ctx, ["--mtp-weights", a.mtp_weights] if a.mtp_weights else [])
+    e = Engine(a.exe, a.model, a.ctx, ["--dump-dir", tmp] + (["--mtp-weights", a.mtp_weights] if a.mtp_weights else []))
     info = e(cmd="info")
     print("info", info, file=sys.stderr)
     res = {"checks": {}}
@@ -213,13 +213,13 @@ def main():
     rc = e(cmd="prefill", ids=ids, path="chunk8")
     res["prefill_chunk8"] = {"n": rc["prompt_n"], "ms": rc["prompt_ms"], "tps": rc["prompt_tps"]}
     fa = os.path.join(tmp, "la.bin")
-    e(cmd="logits", k=5, dump=fa)
+    e(cmd="logits", k=5, dump=os.path.basename(fa))
     ga = e(cmd="generate", max_tokens=G, temperature=0)
     e(cmd="reset")
     rb_ = e(cmd="prefill", ids=ids, path="batched")
     res["prefill_batched"] = {"n": rb_["prompt_n"], "ms": rb_["prompt_ms"], "tps": rb_["prompt_tps"]}
     fb = os.path.join(tmp, "lb.bin")
-    e(cmd="logits", k=5, dump=fb)
+    e(cmd="logits", k=5, dump=os.path.basename(fb))
     gb = e(cmd="generate", max_tokens=G, temperature=0)
     la, lb = logsoftmax_file(fa), logsoftmax_file(fb)
     order = sorted(range(len(la)), key=lambda i: -la[i])

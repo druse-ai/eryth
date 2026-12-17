@@ -319,6 +319,16 @@ class TestReviewFixes(unittest.TestCase):
         r = self.srv.complete(body(msgs, max_tokens=-1, top_k=-1))   # -1: no limit / off (llama.cpp's meaning)
         self.assertEqual(self.srv.last["gen"]["sampling"]["top_k"], 0)
 
+    def test_logits_dump_is_not_reachable_over_http(self):
+        self.srv = make_server()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x")
+            for dump in (path, "x", None):
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    self.srv.post("/test/engine", {"cmd": "logits", "dump": dump})
+                self.assertEqual(e.exception.code, 400)
+            self.assertEqual(os.listdir(d), [])
+
     def test_stop_strings_earliest_match_and_token_accounting(self):
         reply = "x</think>abcdef and more" + " words" * 40 + "<|im_end|>"
         self.srv = make_server([reply] * 3, MOCK_STREAM_CHUNKS=8, MOCK_TOKEN_S=0.002)

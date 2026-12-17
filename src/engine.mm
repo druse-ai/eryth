@@ -3293,8 +3293,39 @@ static int tune_main(int argc, char** argv) {
 
 #include "drafters.inc"
 
+// serve's `logits` command writes its raw row only into the directory given with --dump-dir, under a plain file name:
+// no path separators, no symbolic links, regular files with one name only. Returns an error text, empty if written.
+static std::string write_dump(int dirfd, const std::string& name, const void* data, size_t n) {
+  if (dirfd < 0) return "dump is off: start the engine with --dump-dir DIR";
+  if (name.empty() || name.size() > 255 || name == "." || name == ".." || name.find('/') != std::string::npos ||
+      name.find('\0') != std::string::npos)
+    return "dump must be a plain file name (it is written inside --dump-dir)";
+  // O_NONBLOCK: a FIFO of that name fails instead of blocking the engine; truncated only once known to be a plain file
+  const int fd = openat(dirfd, name.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+  if (fd < 0) return "cannot write " + name + ": " + strerror(errno);
+  struct stat st;
+  std::string err;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) err = "cannot write " + name + ": not a plain file";
+  else if (ftruncate(fd, 0) != 0) err = "cannot write " + name + ": " + strerror(errno);
+  const uint8_t* p = (const uint8_t*)data;
+  for (size_t o = 0; err.empty() && o < n;) {
+    const ssize_t r = write(fd, p + o, n - o);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) err = "cannot write " + name + ": " + strerror(errno);
+    else o += (size_t)r;
+  }
+  if (close(fd) != 0 && err.empty()) err = "cannot write " + name + ": " + strerror(errno);
+  return err;
+}
+static int open_dump_dir(const std::string& dir) {
+  const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) die("--dump-dir %s: %s", dir.c_str(), strerror(errno));
+  return fd;
+}
+
 static int serve_main(int argc, char** argv) {
   std::string model, mtpw, tune;
+  int dump_dir = -1;
   int nsg = 0, ctx = 0, kv = 16;
   bool nonax = false, plain = false, quiet = false;
   for (int i = 2; i < argc; ++i) {
@@ -3310,9 +3341,10 @@ static int serve_main(int argc, char** argv) {
     else if (a == "--exact-plain" || a == "--no-fast-exact") plain = true;
     else if (a == "--fast-exact") plain = false;
     else if (a == "--quiet") quiet = true;
+    else if (a == "--dump-dir") dump_dir = open_dump_dir(nx());
     else die("unknown arg %s", a.c_str());
   }
-  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain] [--quiet] [--no-nax] [--tune FILE|off]");
+  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain] [--quiet] [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
   // fast exact decoding (default): the MTP head found by find_drafters (src/drafters.inc) unless given, and MTP drafts
   // for every generate that asks for neither `mtp` nor `spec`; --exact-plain: plain decoding unless asked
   if (mtpw.empty() && !plain) mtpw = find_drafters(model).mtp;
@@ -3521,14 +3553,10 @@ static int serve_main(int argc, char** argv) {
             ids += std::to_string(idx[i]);
             snprintf(buf, sizeof(buf), "%.6f", lg[idx[i]] - lse); vals += buf;
           }
-          const std::string path = str("dump");
-          bool wrote = true;
-          if (!path.empty()) {
-            FILE* f = fopen(path.c_str(), "wb");
-            wrote = f && fwrite(lg, 4, VOCAB, f) == (size_t)VOCAB;
-            if (f && fclose(f) != 0) wrote = false;
-          }
-          if (!wrote) reply = "{\"ok\": false, \"error\": " + jstr("cannot write logits to " + path) + "}";
+          const JV* dv = r.get("dump");
+          std::string derr;
+          if (dv && dv->t != JV::NUL) derr = write_dump(dump_dir, str("dump"), lg, (size_t)VOCAB * 4);
+          if (!derr.empty()) reply = "{\"ok\": false, \"error\": " + jstr(derr) + "}";
           else reply = "{\"ok\": true, \"ids\": " + ids + "], \"logprobs\": " + vals + "]}";
         }
       } else {
@@ -3694,6 +3722,11 @@ int main(int argc, char** argv) {
 #endif
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
+  if (argc == 4 && std::string(argv[1]) == "selftest-dump") {  // DIR NAME: the serve `logits` dump, no model
+    const std::string err = write_dump(open_dump_dir(argv[2]), argv[3], "eryth", 5);
+    printf("%s\n", err.empty() ? "ok" : err.c_str());
+    return err.empty() ? 0 : 1;
+  }
   if (argc > 1 && std::string(argv[1]) == "chip") { printf("%s\n", chip_json(chip_info()).c_str()); return 0; }
   if (argc > 1 && std::string(argv[1]) == "tune") return tune_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "drafters") return drafters_main(argc, argv);

@@ -1245,6 +1245,10 @@ impl Http {
             return send_error(&ReqErr::bad("request body must be a JSON object"));
         };
         if is_test {
+            if body.contains_key("dump") {
+                // the one engine command that writes a file: never over HTTP, whatever --engine-args gave the engine
+                return send_error(&ReqErr::bad("dump is not available over HTTP"));
+            }
             return send_json(200, &self.hook("engine", body).await);
         }
         if self.shared.status.lock().unwrap().ready {

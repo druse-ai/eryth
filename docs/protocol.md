@@ -77,9 +77,11 @@ One request at a time (the server queues).
 
 ## Serve mode
 
-`build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain]` implements the
+`build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain]
+[--dump-dir DIR]` implements the
 protocol above (v1): `info`, `reset`, `prefill`, `generate` (streaming or not), `snapshot`, `restore`, `truncate`,
-`drop`, `cancel`, plus a debug `logits` command (`k`, optional `dump` path for the raw fp32 next-token row).
+`drop`, `cancel`, plus a debug `logits` command (`k`, and an optional `dump`: a file name under which the raw fp32
+next-token row is written inside `--dump-dir`; without that flag, or with a path instead of a name, it is an error).
 
 - **Ready signal.** Loading and paging in the weights takes ~10-20 s; the first reply comes after that. Send
   `info` first and wait for it.

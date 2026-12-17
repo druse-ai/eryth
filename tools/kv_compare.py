@@ -28,10 +28,11 @@ import time
 
 
 class Engine:
-    def __init__(self, exe, model, ctx, kv, nsg=0, no_nax=False):
+    def __init__(self, exe, model, ctx, kv, nsg=0, no_nax=False, dump_dir=None):
         args = [exe, "serve", "--model", model, "--kv", str(kv), "--ctx", str(ctx) if ctx else "auto"]
         args += ["--nsg", str(nsg)] if nsg else []
         args += ["--no-nax"] if no_nax else []
+        args += ["--dump-dir", dump_dir] if dump_dir else []
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def __call__(self, **req):
@@ -82,7 +83,7 @@ def main():
     ref = json.load(open(os.path.join(a.ref, "run.json"))) if a.ref else None
     if a.save:
         os.makedirs(a.save, exist_ok=True)
-    e = Engine(a.exe, a.model, a.ctx, a.kv, a.nsg, a.no_nax)
+    e = Engine(a.exe, a.model, a.ctx, a.kv, a.nsg, a.no_nax, a.save or a.ref)
     info = e(cmd="info")
     e(cmd="prefill", ids=ids[: min(1024, len(ids) - 1)])  # warm-up: first GPU touch of weights and buffers
     e(cmd="reset")
@@ -99,11 +100,11 @@ def main():
         for i in range(a.gen):
             if a.save:
                 f = os.path.join(a.save, f"step_{i}.bin")
-                e(cmd="logits", k=1, dump=f)
+                e(cmd="logits", k=1, dump=os.path.basename(f))
                 t = argmax(logsoftmax(f))
                 tf.append(t)
             else:
-                e(cmd="logits", k=1, dump=tmp)
+                e(cmd="logits", k=1, dump=os.path.basename(tmp))
                 lp, lr = logsoftmax(tmp), logsoftmax(os.path.join(a.ref, f"step_{i}.bin"))
                 t = ref["tf_tokens"][i]
                 top = sorted(range(len(lr)), key=lambda j: -lr[j])[:20]
