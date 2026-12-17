@@ -5,6 +5,7 @@ one GPU-lock hold:
   kv_compare.py --kv 16 --save DIR --model M --ids ids.txt [--ctx N|0=auto] [--gen 64]   # reference run
   kv_compare.py --kv 8  --ref DIR  --model M --ids ids.txt [--ctx N|0=auto] [--gen 64]   # compared to it
   kv_compare.py --kv 8             --model M --ids ids.txt ...                           # speed + output only
+  kv_compare.py --kv 16 --no-nax --save DIR ... ; kv_compare.py --kv 16 --ref DIR ...    # tensor-op prefill vs not
 
 Each run:
   - reports ctx (auto unless --ctx) and kv_bytes_per_token from `info`;
@@ -27,9 +28,10 @@ import time
 
 
 class Engine:
-    def __init__(self, exe, model, ctx, kv, nsg=0):
+    def __init__(self, exe, model, ctx, kv, nsg=0, no_nax=False):
         args = [exe, "serve", "--model", model, "--kv", str(kv), "--ctx", str(ctx) if ctx else "auto"]
         args += ["--nsg", str(nsg)] if nsg else []
+        args += ["--no-nax"] if no_nax else []
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def __call__(self, **req):
@@ -72,13 +74,15 @@ def main():
     ap.add_argument("--ctx", type=int, default=0)
     ap.add_argument("--gen", type=int, default=64)
     ap.add_argument("--nsg", type=int, default=0, help="simdgroups per threadgroup (0 = the engine's default)")
+    ap.add_argument("--no-nax", action="store_true", help="prefill matmuls without the tensor ops (M5+)")
+    ap.add_argument("--tag", default="")
     a = ap.parse_args()
     t_start = time.time()
     ids = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
     ref = json.load(open(os.path.join(a.ref, "run.json"))) if a.ref else None
     if a.save:
         os.makedirs(a.save, exist_ok=True)
-    e = Engine(a.exe, a.model, a.ctx, a.kv, a.nsg)
+    e = Engine(a.exe, a.model, a.ctx, a.kv, a.nsg, a.no_nax)
     info = e(cmd="info")
     e(cmd="prefill", ids=ids[: min(1024, len(ids) - 1)])  # warm-up: first GPU touch of weights and buffers
     e(cmd="reset")
@@ -88,7 +92,7 @@ def main():
     e(cmd="restore", name="prompt")
     run = {"ctx": info["ctx"], "kv_bits": info["kv_bits"], "bk_bits": info["bk_bits"],
            "kv_bytes_per_token": info["kv_bytes_per_token"], "prefill_tps": p["prompt_tps"], "prefill_ms": p["prompt_ms"],
-           "decode_tps": g["predicted_tps"], "decode_n": g["predicted_n"], "greedy": g["ids"]}
+           "decode_tps": g["predicted_tps"], "decode_n": g["predicted_n"], "greedy": g["ids"], "nax": info.get("nax")}
     steps, tf = [], []
     if a.save or a.ref:
         tmp = os.path.join(a.save or a.ref, f"cmp_kv{a.kv}.bin")
@@ -118,7 +122,8 @@ def main():
            "kv_bits": a.kv, "ctx": run["ctx"], "kv_bytes_per_token": run["kv_bytes_per_token"],
            "bk_bits": run["bk_bits"], "prefill_tps": run["prefill_tps"], "prefill_s": run["prefill_ms"] / 1e3,
            "decode_tps": run["decode_tps"], "greedy": run["greedy"], "wall_s": round(time.time() - t_start, 1),
-           "env": {k: v for k, v in os.environ.items() if k.startswith("QW_")}, "nsg": a.nsg or None}
+           "env": {k: v for k, v in os.environ.items() if k.startswith("QW_")}, "nsg": a.nsg or None,
+           "nax": run["nax"], "tag": a.tag}
     msg = (f"[kv_compare] {row['ids']} kv{a.kv}: ctx {run['ctx']}, prefill {run['prefill_tps']:.0f} tok/s "
            f"({run['prefill_ms'] / 1e3:.0f} s), decode {run['decode_tps']:.1f} tok/s")
     if ref:
@@ -127,7 +132,7 @@ def main():
         prefix = 0
         while prefix < min(len(g16), len(g8)) and g16[prefix] == g8[prefix]:
             prefix += 1
-        row.update({"ref_kv16": {x: ref[x] for x in ("ctx", "kv_bytes_per_token", "prefill_tps", "decode_tps")},
+        row.update({"ref_kv16": {x: ref.get(x) for x in ("ctx", "kv_bits", "kv_bytes_per_token", "prefill_tps", "decode_tps", "nax")},
                     "next_token_same": st[0]["agree"], "next_token_max_logprob_diff": st[0]["max"],
                     "next_token_top20_logprob_diff": st[0]["top20"], "next_token_kl": st[0]["kl"],
                     "tf_agree": sum(s["agree"] for s in st), "tf_steps": len(st),

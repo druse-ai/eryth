@@ -17,6 +17,8 @@ def read_top(p):
     rows = {}
     for line in open(p):
         f = line.split()
+        if int(f[0]) in rows:  # indices are token positions; a repeat means a malformed dump, not a newer row
+            sys.exit(f"{p}: duplicate index {f[0]}")
         rows[int(f[0])] = [(int(k), float(v)) for k, v in (x.split(":") for x in f[1:])]
     return rows
 

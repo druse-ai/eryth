@@ -3,6 +3,9 @@
 
   ref.py mkids  --model M --depth N --out ids.txt          chat prompt of ~N tokens (code summarisation request)
                 the legacy prompts of the M4 Max rows; new benchmarks use tools/prompts.py (docs/benchmarks.md)
+  ref.py tfdir  --model M --ids ids.txt --gen 64 --out DIR
+                mlx-vlm greedy, full float32 logits of every step saved as a tools/kv_compare.py --ref dir, so engine
+                builds are scored teacher-forced on one shared token stream (mlx-vlm's own)
   ref.py gen    --model M --ids ids.txt --gen 128 --out tok.txt [--top top.txt]
                 greedy via mlx_vlm.generate.generate_step (temperature 0); prints prefill/decode timing as JSON
   ref.py layers --model M --ids ids.txt --out h.npy         hidden state (4 x 2048) after every layer, last prompt token
@@ -274,6 +277,24 @@ def cmd_logits(a):
                 "disagree": [(i, round(g, 4)) for i, g in gaps]}, a.results)
 
 
+def cmd_tfdir(a):
+    model, processor = load(a.model)
+    ids = read_ids(a.ids)
+    lm = model.language_model
+    cache = lm.make_cache()
+    os.makedirs(a.out, exist_ok=True)
+    mx.eval(lm(mx.array([ids[:-1]]), cache=cache).logits)  # same split as cmd_logits / generate_step
+    t, toks = ids[-1], []
+    for i in range(a.gen):
+        v = np.array(lm(mx.array([[t]]), cache=cache).logits[0, -1].astype(mx.float32))
+        v.tofile(os.path.join(a.out, f"step_{i}.bin"))
+        t = int(np.argmax(v))
+        toks.append(t)
+    json.dump({"runtime": "mlx-vlm", "model": a.model, "tf_tokens": toks, "greedy": toks},
+              open(os.path.join(a.out, "run.json"), "w"))
+    print(f"[ref] {a.gen} steps of logits in {a.out}", file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -290,8 +311,11 @@ def main():
     p = sub.add_parser("logits"); p.add_argument("--model", required=True); p.add_argument("--ids", required=True)
     p.add_argument("--tokens", required=True); p.add_argument("--top", required=True)
     p.add_argument("--run-id", default=""); p.add_argument("--results")
+    p = sub.add_parser("tfdir"); p.add_argument("--model", required=True); p.add_argument("--ids", required=True)
+    p.add_argument("--gen", type=int, default=64); p.add_argument("--out", required=True)
     a = ap.parse_args()
-    {"mkids": cmd_mkids, "gen": cmd_gen, "layers": cmd_layers, "probe": cmd_probe, "logits": cmd_logits}[a.cmd](a)
+    {"mkids": cmd_mkids, "gen": cmd_gen, "layers": cmd_layers, "probe": cmd_probe, "logits": cmd_logits,
+     "tfdir": cmd_tfdir}[a.cmd](a)
 
 
 if __name__ == "__main__":
