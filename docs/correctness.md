@@ -81,6 +81,28 @@ of summation order changes the logits by O(1) nats at depth:
   - mlx-vlm's own prefill vs its own token-by-token path: 39% at layer 39 (see Correctness).
 - **Next token.** Batched vs 8-token path, max |dlogprob| over the vocab 4.8-5.9, top-20 2.1-3.7. Same next token
   at 16k (greedy prefix 22/64) and on the earlier 2k build (32/32); on the final 2k build the first token differs.
-- **What is exact:** chunking. A+B in one prefill vs A then B gives logprob diff 0.0 and identical greedy tokens,
-  so prompt caching never changes an answer.
+- **What is exact:** chunking within the batched path. A+B in one prefill vs A then B, both batched, gives logprob
+  diff 0.0 and identical greedy tokens.
+
+## Prompt caching
+
+A cached state is exact only if it was computed with the same arithmetic as a fresh prefill of the same tokens.
+Measured on an M4 Pro (MacBook Pro Mac16,7, 48 GB), 4-bit, 2,045-token prompt, full next-token logits compared as
+raw fp32 rows (`tools/cache_exact_test.py`, 2026-12-16):
+
+| state | vs the same tokens prefilled in one batched call |
+|---|---|
+| 2044 + 1, 2037 + 8, 1 + 2044, 15 + 1 (vs 16), every piece batched | byte-identical |
+| snapshot at 2037, generate, restore, batched 8 | byte-identical |
+| 2037 batched + 8 on the engine's default path (under 16 tokens: 8-token passes) | max dlogprob 4.08 |
+| 1022 prompt + 32 generated tokens (decode arithmetic) as a live state | max dlogprob 1.61 |
+
+So the batched path is split-invariant, but a short suffix on the default path and generated tokens are not
+interchangeable with a fresh batched prefill: reusing them can change an answer. The server's policy follows from
+that: every prefill is sent with `"path": "batched"`, and only prompt states are reused (snapshots, and the live state
+right after a prefill), never a live state whose tail was generated; the next turn restores the previous prompt's
+snapshot and prefills the rest. With that policy a cached prompt gives the same logits as an uncached one.
+`--cache-generated` restores the faster reuse of generated history and is not exact. This policy is in the servers
+on the `rust-server` branch (Python and Rust); the Python server on `main` predates it and does not guarantee
+exact caching. The engine's `truncate` picks a snapshot by token equality alone, so it carries the same caveat.
 

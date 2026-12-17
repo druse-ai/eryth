@@ -60,7 +60,9 @@ Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones
     and one down matmul over all experts, and `moe_comb_p` sums in the reference order.
   - The gated-delta recurrence, attention (dense, and QSA sparse with indexer scoring and top-512 per 128-token
     sub-chunk), norms and conv states reuse the decode kernels over the chunk, so per-token math there is the same
-    as decode. Only matmul summation order differs.
+    as decode. The matmuls differ from decode in more than summation order: `qmm` rounds dequantized weights to
+    half (11-bit significand) in threadgroup memory and converts bf16 activations to half, clamped to +-65504 (bf16
+    values below half's normal range, 6.1e-5, lose precision). Decode keeps both in fp32.
 - **Speed (M4 Pro, 4-bit, warm, rows in `results.jsonl`).**
 
   | prompt | 8-token path | batched | mlx-vlm (better setting) | decode after |
