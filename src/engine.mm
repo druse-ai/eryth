@@ -4707,6 +4707,7 @@ int main(int argc, char** argv) {
                e.fhStats ? ((uint32_t*)e.fhStats.contents)[2] : 0u, e.fh_build_s, e.mvh,
                e.pld_n, e.pld_n ? e.pld_k : 0, e.pld_rounds, e.pld_drafted, e.pld_accepted);
       srow = srow.substr(0, srow.size() - 1) + bf;
+      srow = srow.substr(0, srow.size() - 1) + ", \"preset\": " + jstr(ps.name) + ", \"settings\": " + preset_json(ps, e.maxctx) + "}";
     }
     printf("%s\n", srow.c_str());
     if (!results_path.empty() && results_path != "-") {  // the row goes to a file only when one is named
