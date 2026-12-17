@@ -368,8 +368,8 @@ build/eryth --model models/mlx-4bit --ids ids_16384.txt --gen 128 --nsg 4 --ctx 
   --quiet --results -
 ```
 
-It prints `[eryth] prefill N tokens in S s (X tok/s)` and `[eryth] decode 127 tokens in S s: X tok/s` on stderr
-(without `--quiet`), and with `--results -` one JSON row on stdout with `prefill_tps` and `decode_tps`. The M4 Max
+It prints `[eryth] prefill N tokens in S s (X tok/s)` and `[eryth] decode 127 tokens in S s: X tok/s` on stderr, and
+one JSON row on stdout with `prefill_tps` and `decode_tps`; `--results FILE` also appends the row to a file. The M4 Max
 rows used `--nsg 4` (the default on Max chips), `--kv 16`, and `--ctx` 3200, 17536, 66688 and 132224. `--nsg` is the
 number of SIMD groups per threadgroup in the matrix-vector kernels; `--ctx` sets the size of the KV cache that is
 allocated.

@@ -36,6 +36,7 @@
 #include <mach-o/dyld.h>
 #include <IOKit/IOKitLib.h>
 #include <climits>
+#include <cfloat>
 
 #include "kernels_src.h"  // generated: kernels_metal[] / kernels_metal_len
 
@@ -566,6 +567,15 @@ struct Engine {
     if (CMAX < 1 || CMAX > 4096) die("QW_CMAX must be in [1, 4096] (the batched kernels are compiled for 4096 tokens)");
     if (PMIN < 1) die("QW_PMIN must be >= 1");
     if (qbk != 32 && qbk != 64) die("QW_QBK must be 32 or 64");
+    // these become array sizes, loop steps and divisors in the kernels
+    auto knob = [](const char* k, int dflt) { const char* v = getenv(k); return v ? atoi(v) : dflt; };
+    if (!pow2(knob("QW_MVTK", 4), 1, 8)) die("QW_MVTK must be 1, 2, 4 or 8");
+    if (!pow2(knob("QW_MVTU", 4), 1, 16)) die("QW_MVTU must be a power of two in [1, 16]");
+    if (!pow2(tlb, 1, 4)) die("QW_TLB must be 1, 2 or 4");
+    if (!pow2(knob("QW_TLU", 2), 1, 16)) die("QW_TLU must be a power of two in [1, 16]");
+    if (knob("QW_TLT", 0) < 0 || knob("QW_TLT", 0) > 2) die("QW_TLT must be 0, 1 or 2");
+    if (df_vocab < 16) die("QW_DFVOCAB must be at least 16");  // the selector takes each slot's top 16
+    if (ecap < 0 || ecap > 1000) die("QW_ECAP / --fast-ecap must be in [0, 1000]");
     if (nsg_override < 0 || nsg_override > 8 || (nsg_override & (nsg_override - 1))) die("--nsg must be 1, 2, 4 or 8");
     NSPLIT = (2048 + CR + kspl - 1) / kspl;
     bkrow = bk8 ? IHD + IHD / 16 : IHD * 2;
@@ -1173,14 +1183,19 @@ struct Engine {
       }
     }
   }
-  // the live state is about to write positions >= q (and block q/CR): give every snapshot still sharing them its copy
+  // the live state is about to write positions >= q (and block q/CR): give every snapshot still sharing them its copy.
+  // With an MTP head it also writes the MTP layer's entry q - 1, which waits for the token at q: a snapshot that goes
+  // past q holds that entry for its own next token, so its copy starts there.
+  int kv_from(const Snap& y, int q) const { return has_mtp && y.n > q ? std::max(0, q - 1) : q; }
   void kv_release(int q, const Snap* except = nullptr) {
     // the private segments this needs (the old ones stay allocated until the copies complete): evict until they fit
     std::string keep = except ? except->name : std::string();
     while (true) {
       size_t need = 0;
-      for (auto& y : snaps)
-        if (y.name != keep && y.s > q) need += (size_t)natt * kv_layer_bytes(y.n - q, y.n / CR - q / CR);
+      for (auto& y : snaps) {
+        const int f = kv_from(y, q);
+        if (y.name != keep && y.s > f) need += (size_t)natt * kv_layer_bytes(y.n - f, y.n / CR - f / CR);
+      }
       if (need == 0 || fits(need)) break;
       const Snap* kp = nullptr;
       for (auto& y : snaps) if (y.name == keep) kp = &y;
@@ -1188,21 +1203,23 @@ struct Engine {
     }
     if (except) for (auto& y : snaps) if (y.name == keep) except = &y;  // erase may have moved it
     id<MTLCommandBuffer> cb = nil; id<MTLBlitCommandEncoder> bl = nil;
-    std::vector<std::pair<Snap*, id<MTLBuffer>>> upd;  // published once the copies completed
+    struct Upd { Snap* y; id<MTLBuffer> kv; int s; };
+    std::vector<Upd> upd;  // published once the copies completed
     for (auto& y : snaps) {
-      if (&y == except || y.s <= q) continue;
+      const int f = kv_from(y, q);
+      if (&y == except || y.s <= f) continue;
       if (!cb) { cb = [queue commandBuffer]; bl = [cb blitCommandEncoder]; }
-      int L = y.n - q, B = y.n / CR - q / CR;
+      int L = y.n - f, B = y.n / CR - f / CR;
       id<MTLBuffer> nb = mk((size_t)natt * kv_layer_bytes(L, B));
-      KVV live{nil, 0, 0}, old{y.kv, y.s, y.n}, nw{nb, q, y.n};
-      kv_copy(bl, live, nw, q, y.s, q / CR, y.s / CR);
+      KVV live{nil, 0, 0}, old{y.kv, y.s, y.n}, nw{nb, f, y.n};
+      kv_copy(bl, live, nw, f, y.s, f / CR, y.s / CR);
       if (y.kv) kv_copy(bl, old, nw, y.s, y.n, y.s / CR, y.n / CR);
-      upd.push_back({&y, nb});
+      upd.push_back({&y, nb, f});
     }
     if (!cb) return;
     [bl endEncoding]; [cb commit];
     wait_ok(cb, "snapshot copy-on-write");
-    for (auto& u : upd) { u.first->kv = u.second; u.first->s = q; }
+    for (auto& u : upd) { u.y->kv = u.kv; u.y->s = u.s; }
   }
   // fold the conv rows of the last pass into the conv states, so the live recurrent state is self-contained
   void flush_commit() {
@@ -1346,7 +1363,9 @@ struct Engine {
               v[d] = fmaf(sc, (float)q, bi);
               mn = std::min(mn, v[d]); mx = std::max(mx, v[d]);
             }
-            const uint16_t s16 = f2bf(mx > mn ? (mx - mn) / qmax : 1e-6f), b16 = f2bf(mn);
+            uint16_t s16 = f2bf(mx > mn ? (mx - mn) / qmax : 1e-6f);
+            const uint16_t b16 = f2bf(mn);
+            if (!(bf2f(s16) > 0)) s16 = f2bf(1e-6f);  // a step that rounds to 0
             ds[r * G + g] = s16; db[r * G + g] = b16;
             const float s2 = bf2f(s16), b2 = bf2f(b16);
             for (int d = 0; d < 64; ++d) {
@@ -2413,19 +2432,27 @@ struct Engine {
   // The sampling distribution: temperature, then top-k, softmax, top-p, min-p. idx is sorted by probability, w holds
   // the unnormalised weights of the kept tokens and tot their sum.
   struct Dist { std::vector<int> idx; std::vector<double> w; double tot = 0; };
+  // a logit as the samplers order it: not a number counts as -infinity (it would break the sort's ordering)
+  static float lkey(float x) { return x == x ? x : -INFINITY; }
+  // below this logits / temperature can leave the range of a float; the distribution is the argmax long before
+  static constexpr float MIN_TEMP = 1e-30f;
   static Dist dist(const float* lg, const SampleP& p) {
     Dist d;
     std::vector<int>& idx = d.idx;
     int k = p.top_k > 0 && p.top_k < VOCAB ? p.top_k : VOCAB;
     idx.resize(VOCAB);
     for (int i = 0; i < VOCAB; ++i) idx[i] = i;
-    auto cmp = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
+    auto cmp = [&](int a, int b) { const float x = lkey(lg[a]), y = lkey(lg[b]); return x > y || (x == y && a < b); };
     if (k < VOCAB) { std::nth_element(idx.begin(), idx.begin() + k, idx.end(), cmp); idx.resize(k); }
     std::sort(idx.begin(), idx.end(), cmp);
     std::vector<double>& pr = d.w;
     pr.resize(idx.size());
-    double m = lg[idx[0]] / p.temperature, sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) { pr[i] = exp(lg[idx[i]] / p.temperature - m); sum += pr[i]; }
+    double m = lkey(lg[idx[0]]) / p.temperature, sum = 0;
+    if (!std::isfinite(m) || p.temperature < MIN_TEMP) {  // no softmax to take: the top token
+      idx.resize(1); pr.assign(1, 1.0); d.tot = 1;
+      return d;
+    }
+    for (size_t i = 0; i < idx.size(); ++i) { pr[i] = exp(lkey(lg[idx[i]]) / p.temperature - m); sum += pr[i]; }
     size_t keep = idx.size();
     if (p.top_p < 1.f) {
       double c = 0;
@@ -3551,8 +3578,8 @@ static int serve_main(int argc, char** argv) {
           if (mtp < 0) mtp = spec > 0 ? 0 : mtp_dflt;  // not asked: the default (fast exact) unless prompt lookup is
           p.top_k = (int)inum("top_k", 0, 0, INT32_MAX);
           std::vector<int> stop_ids = ints("stop_ids");
-          if (!(p.temperature >= 0.f) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p >= 0.f && p.min_p <= 1.f)) {
-            if (bad.empty()) bad = "temperature must be >= 0, top_p in (0, 1], min_p in [0, 1]";
+          if (!(p.temperature >= 0.f && p.temperature <= FLT_MAX) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p >= 0.f && p.min_p <= 1.f)) {
+            if (bad.empty()) bad = "temperature must be >= 0 and finite, top_p in (0, 1], min_p in [0, 1]";
           }
           if (!bad.empty()) {
             e.on_tokens = nullptr;
@@ -3613,14 +3640,18 @@ static int serve_main(int argc, char** argv) {
         reply = had ? "{\"ok\": true}" : "{\"ok\": false, \"error\": \"no such snapshot\"}";
       } else if (cmd == "logits") {
         // debugging/testing: top-k of the next-token logits, plus the full row's log-softmax normaliser
-        int k = (int)num("k", 5);
-        if (e.nextlog.empty()) reply = "{\"ok\": false, \"error\": \"empty state\"}";
+        int k = (int)inum("k", 5, 0, INT32_MAX);
+        if (!bad.empty()) reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
+        else if (e.nextlog.empty()) reply = "{\"ok\": false, \"error\": \"empty state\"}";
         else {
           const float* lg = e.nextlog.data();
           std::vector<int> idx(VOCAB);
           for (int i = 0; i < VOCAB; ++i) idx[i] = i;
           k = std::max(1, std::min(k, VOCAB));
-          std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+          std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) {
+            const float x = Engine::lkey(lg[a]), y = Engine::lkey(lg[b]);
+            return x > y || (x == y && a < b);
+          });
           double m = lg[idx[0]], s = 0;
           for (int i = 0; i < VOCAB; ++i) s += exp(lg[i] - m);
           double lse = m + log(s);
@@ -3632,7 +3663,8 @@ static int serve_main(int argc, char** argv) {
           }
           const JV* dv = r.get("dump");
           std::string derr;
-          if (dv && dv->t != JV::NUL) derr = write_dump(dump_dir, str("dump"), lg, (size_t)VOCAB * 4);
+          if (!std::isfinite(lse)) derr = "the logits are not finite";  // and "nan" is not JSON
+          else if (dv && dv->t != JV::NUL) derr = write_dump(dump_dir, str("dump"), lg, (size_t)VOCAB * 4);
           if (!derr.empty()) reply = "{\"ok\": false, \"error\": " + jstr(derr) + "}";
           else reply = "{\"ok\": true, \"ids\": " + ids + "], \"logprobs\": " + vals + "]}";
         }
@@ -3703,6 +3735,43 @@ static int selftest_spec() {
     printf("%s %-36s p support %zu, q support %zu: TV(out, p) %.5f (plain draws from p: %.5f), accept %.4f "
            "(expected %.4f)\n", ok ? "PASS" : "FAIL", cs.name, P.idx.size(), Q.idx.size(), tv, tv_base, ar, overlap);
   }
+  return fail ? 1 : 0;
+}
+
+// Sampling edge cases (no GPU): temperatures at the ends of the float range and logits that are not finite give a valid
+// token and finite weights, and ordinary settings the distribution they always gave.
+static int selftest_dist() {
+  std::vector<float> lg(VOCAB);
+  std::mt19937_64 g(3);
+  std::normal_distribution<float> nd(0.f, 5.f);
+  for (auto& x : lg) x = nd(g);
+  lg[777] = 60.f; lg[778] = 60.f;
+  int fail = 0;
+  auto check = [&](const char* name, const std::vector<float>& l, float temp, float top_p, int top_k, int want, size_t support) {
+    Engine::SampleP p; p.temperature = temp; p.top_p = top_p; p.top_k = top_k;
+    const Engine::Dist d = Engine::dist(l.data(), p);
+    bool ok = !d.idx.empty() && d.idx.size() == d.w.size() && std::isfinite(d.tot) && d.tot > 0;
+    for (double w : d.w) ok &= std::isfinite(w) && w >= 0;
+    if (want >= 0) ok &= d.idx[0] == want;
+    if (support) ok &= d.idx.size() == support;
+    for (int i = 0; ok && i < 100; ++i) { const int t = Engine::draw(d, g); ok &= t >= 0 && t < VOCAB; }
+    fail += !ok;
+    printf("%s %s: support %zu, top %d\n", ok ? "PASS" : "FAIL", name, d.idx.size(), d.idx.empty() ? -1 : d.idx[0]);
+  };
+  check("temperature 1", lg, 1.f, 1.f, 0, 777, VOCAB);
+  check("temperature 1, top_k 40", lg, 1.f, 1.f, 40, 777, 40);
+  check("temperature 1e-38", lg, 1e-38f, 1.f, 0, 777, 1);
+  check("temperature 1e-38, top_p 0.9", lg, 1e-38f, 0.9f, 0, 777, 1);
+  check("smallest temperature", lg, FLT_TRUE_MIN, 1.f, 5, 777, 1);
+  check("largest temperature", lg, FLT_MAX, 1.f, 0, 777, VOCAB);
+  std::vector<float> n = lg;
+  for (int i = 0; i < VOCAB; i += 3) n[i] = NAN;  // 777 = 3 * 259 among them
+  check("some logits NaN", n, 1.f, 0.95f, 0, 778, 0);
+  check("some logits NaN, top_k 20", n, 1.f, 1.f, 20, 778, 20);
+  n.assign(VOCAB, NAN);
+  check("all logits NaN", n, 1.f, 0.95f, 20, 0, 1);
+  n = lg; n[5] = INFINITY;
+  check("one logit +inf", n, 1.f, 1.f, 0, 5, 1);
   return fail ? 1 : 0;
 }
 
@@ -3827,6 +3896,7 @@ int main(int argc, char** argv) {
 #endif
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
+  if (argc > 1 && std::string(argv[1]) == "selftest-dist") return selftest_dist();
   if (argc == 3 && std::string(argv[1]) == "selftest-store") return selftest_store(argv[2]);
   if (argc == 3 && std::string(argv[1]) == "selftest-dflash") {  // DIR: the checks on a drafter's config.json
     Engine e; e.df_path = argv[2]; e.df_config();
@@ -3861,7 +3931,11 @@ int main(int argc, char** argv) {
       else if (a == "--mtp") mtpk = atoi(nx().c_str());
       else if (a == "--mtp-weights") mtpw = nx();
       else if (a == "--dflash") dfdir = nx();
-      else if (a == "--df") dfk = atoi(nx().c_str());
+      else if (a == "--df") {
+        const std::string v = nx(); char* end; const long k = strtol(v.c_str(), &end, 10);
+        if (v.empty() || *end || k < 0 || k > NTMAX - 1) die("--df must be an integer in [0, %d]", NTMAX - 1);
+        dfk = (int)k;
+      }
       else if (a == "--draft") { std::string v = nx(); if (v != "auto") die("--draft: only 'auto'"); dfauto = 1; }
       else if (a == "--draft-test") draft_test = nx();
       else if (a == "--fast-exact") fastx = 1;  // the default since 0.2.2
@@ -3948,8 +4022,10 @@ int main(int argc, char** argv) {
     e.df_path = dfdir;
     if (nonax) e.nax_req = 0;
     e.init(model, nsg, ctx);
-    if (e.fhead == 2 && (e.dx & 0x800000)) {  // head_cert rescores with lm_head's mv path, not the tiled one
-      fprintf(stderr, "[eryth] certified head: this tune uses the tiled lm_head (DX 0x800000), so the exact head\n");
+    // the tiled lm_head (DX 0x800000) reads 4- and 8-bit weights only, so not the 2-bit copy of a 4-bit model's head;
+    // and head_cert rescores with lm_head's mv path, not the tiled one
+    if (e.fhead && (e.dx & 0x800000) && (e.fhead == 2 || e.bits < 8)) {
+      fprintf(stderr, "[eryth] --fast-head: this tune uses the tiled lm_head (DX 0x800000), so the exact head\n");
       e.fhead = 0;
     }
     if (e.fhead) e.fhead_build();
@@ -4005,7 +4081,7 @@ int main(int argc, char** argv) {
     // a DFlash drafter found (not named) for a 4-bit model on a GPU without tensor ops, and no MTP head: plain decoding,
     // which was faster (M4 Max, canon 2K: 165 vs 150 tok/s with DFlash; presets record)
     if (df_found && dfk < 0 && e.bits < 8 && !e.nax && !e.has_mtp) e.df_k = 0;
-    if (e.has_df && dfk < 0 && (fast || e.fast_vp)) e.df_k = std::min(getenv("QW_FASTK") ? atoi(getenv("QW_FASTK")) : (e.fast_vp ? 7 : 3), e.df_B - 1);
+    if (e.has_df && dfk < 0 && (fast || e.fast_vp)) e.df_k = std::max(0, std::min(getenv("QW_FASTK") ? atoi(getenv("QW_FASTK")) : (e.fast_vp ? 7 : 3), e.df_B - 1));
     if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet) drafter_hint();
     if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
     e.df_auto = dfauto;
@@ -4339,7 +4415,7 @@ int main(int argc, char** argv) {
     }
     if (mtpk > 0 || e.df_k > 0) {  // MTP / DFlash: acceptance by draft position, GPU time per round (draft, verify by size)
       const Engine::GenStats& g = e.gs;
-      const int kk = mtpk > 0 ? mtpk : e.df_k;
+      const int kk = std::min(mtpk > 0 ? mtpk : e.df_k, NTMAX - 1);
       int rounds = 0;
       for (int k = 1; k <= NTMAX; ++k) rounds += g.verify_n[k];
       std::string da = "[", aa = "[", vn = "[", vm = "[";
@@ -4393,15 +4469,7 @@ int main(int argc, char** argv) {
       srow = srow.substr(0, srow.size() - 1) + bf;
     }
     printf("%s\n", srow.c_str());
-    if (results_path.empty()) {
-      char exe[4096]; uint32_t sz = sizeof(exe);
-      if (_NSGetExecutablePath(exe, &sz) == 0) {
-        std::string d = exe;
-        d = d.substr(0, d.find_last_of('/'));       // build/
-        results_path = d.substr(0, d.find_last_of('/')) + "/results.jsonl";
-      }
-    }
-    if (results_path != "-") {
+    if (!results_path.empty() && results_path != "-") {  // the row goes to a file only when one is named
       FILE* rf = fopen(results_path.c_str(), "a");
       if (rf) { fprintf(rf, "%s\n", srow.c_str()); fclose(rf); }
       else fprintf(stderr, "[eryth] cannot append to %s\n", results_path.c_str());

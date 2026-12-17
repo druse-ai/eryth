@@ -180,5 +180,26 @@ class TestDrafterConfig(unittest.TestCase):
             self.assertTrue(r.stderr.strip(), kw)
 
 
+class TestOptions(unittest.TestCase):
+    def test_df_width(self):
+        for v in ("8", "-1", "100", "x", "", "3x"):
+            r = run("--model", "/nonexistent", "--df", v)
+            self.assertEqual(r.returncode, 1, r)
+            self.assertIn("--df must be an integer in [0, 7]", r.stderr)
+        self.assertNotIn("--df must", run("--model", "/nonexistent", "--df", "7").stderr)
+
+    def test_kernel_knobs(self):
+        for k, values in {"QW_MVTK": "0 3 16 -4", "QW_MVTU": "0 3 -1 4096", "QW_TLB": "0 3 8", "QW_TLU": "0 -2 5",
+                          "QW_TLT": "3 -1", "QW_DFVOCAB": "0 15 -1", "QW_ECAP": "-1 1001"}.items():
+            for v in values.split():
+                r = run("serve", "--model", "/nonexistent", env={k: v, "QW_TUNE": "off"})
+                self.assertEqual(r.returncode, 1, (k, v, r))
+                self.assertIn(k, r.stderr, (k, v))
+
+    def test_sampling_edge_cases(self):
+        r = run("selftest-dist")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
