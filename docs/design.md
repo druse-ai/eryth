@@ -35,21 +35,67 @@
     therefore identical for every NT, and a verify pass reproduces sequential decode bit for bit (checked with
     `--draft-test FILE:wrong`).
   - Fast math (`QW_FASTMATH=1`) is about 5% faster but breaks that equivalence.
-- **Per machine.** The GPU name picks the defaults: NSG 2, or 4 on Max/Ultra. `--nsg` overrides it.
+- **Per machine.** The GPU name picks the defaults: NSG 2, or 4 on Max/Ultra. `--nsg` overrides it. A per-chip
+  tune profile, when one matches the GPU, overrides the defaults; see "Per-chip tuning" below.
+- **Decode kernel variants (`QW_DX`, a bit mask, all on by default).** Each variant keeps the per-token arithmetic of
+  the original kernel, so its outputs are bit-identical; `QW_DX=0` gives the original kernels for A/B runs.
+  - 1: `hc_pre` reads its sum-of-squares partials unrolled, all loads in flight at once.
+  - 256: the shared expert's gate/up run as extra threadgroups of the router dispatch, overlapping the routing tail.
+  - 512: `idx_topk` keeps the keys in registers, skips the bits all keys share and picks bins in parallel (the same
+    selection).
+  - 4096: the gated norm is folded into `delta_step`: the last threadgroup of each head runs it.
+  - Tried and dropped (slower or no gain): issuing all loads of a matvec before computing, hoisting loads above the
+    reductions in `hc_pre`/`hc_post`/`out_inject`/`moe_down`, 4 keys per step in `attn_decode`, folding
+    `attn_combine` into `attn_decode`, a concurrent encoder with a barrier after every dispatch, and `hc_pre` plus
+    `hc_post` as one dispatch.
+- **GPU errors.** Every command buffer's completion status is checked; a failed one stops the engine (exit 1)
+  before any state built from it is published, so a server never serves from a half-written state.
 - **Decode changes after the Correctness table below (2026-12-16 evening).** Attention splits the keys into
   blocks of 64 (was 128), and `hc_pre` splits each stream over 4 simdgroups (`QW_HSPLIT`). Both change fp32
   summation order only; decode is 79.8 tok/s at 2k (was 79.3). The mlx-vlm token comparison has not been rerun
   since (no mlx-vlm venv on the M4 Pro).
-- **Speculative decode.** `--spec K` uses prompt lookup (3-gram, then 2-gram) for up to K drafts, verified in one
-  pass of K+1 tokens. The conv rows are committed and the delta-state slot advanced only for accepted tokens; the
-  KV is overwritten by position.
+- **Speculative decode.** Each round verifies the next token plus up to K drafts in one pass of K+1 tokens (K at
+  most 3: a pass may span at most 4 of the 5 delta-state slots). The conv rows are committed and the delta-state slot
+  advanced only for kept tokens; the KV is overwritten by position. Because a verify pass reproduces sequential
+  decode bit for bit, greedy output with drafts is the plain greedy output.
+  - `--spec K`: prompt lookup (3-gram, then 2-gram), greedy only.
+  - `--mtp K --mtp-weights FILE`: drafts from the model's multi-token-prediction (MTP) head, greedy or sampled. See
+    "MTP speculative decoding" below.
+
+## MTP speculative decoding
+
+Qwen4-35B-A3B has a multi-token-prediction block: one more decoder block (QSA attention and MoE behind
+hyper-connections, with its own KV cache) that predicts token p+2 from the target's final hyper-connection state at
+p (before the output mixer) and the embedding of token p+1, followed by its own mixer and the shared LM head. The
+engine runs it as mlx-vlm's `qwen4_exp_mtp` drafter does.
+
+- **Weights.** The common MLX conversions drop the `mtp.*` tensors. `tools/mtp_extract.py --bits 4|8 --out FILE`
+  reads them from the original checkpoint with HTTP range requests (only the bytes of the 31 MTP tensors, 1.7 GB in
+  bf16) and writes one safetensors file in the main model's MLX layout (affine quantization, group 64, the bit width
+  of the main weights; the router and norms stay bf16). It needs mlx and numpy. Load it with `--mtp-weights FILE`
+  (CLI and `serve`).
+- **Cache upkeep.** With the head loaded, every fed position also gets its MTP entry (its KV at that position), in
+  prefill (batched like the chunk) and in decode. The entry of the last fed position waits for the next token, so
+  one pending row is kept between calls and in snapshots.
+- **Drafting.** `--mtp K` (serve: `"mtp": K`, 1-3). Greedy: draft 1 comes from the pending row, the others chain on
+  the MTP block's own output state, all on the GPU with no CPU sync; the verify pass keeps the longest prefix the
+  model agrees with. Sampled: each draft is drawn on the CPU from the MTP head's distribution with the request's
+  sampling settings, and the verify pass applies speculative sampling (accept with probability min(1, p/q), else
+  draw from the residual), so the output follows the model's own distribution.
+- **Checks.** `tools/mtp_check.sh` compares greedy tokens with K = 1-3, with forced-wrong drafts
+  (`QW_MTP_WRONG=1` every draft, `2` a fixed pattern) and with the head loaded but unused, against plain greedy
+  decode. `tools/serve_test.py --mtp-weights FILE` does the same through serve mode (after a restore, a split
+  prefill, a stop) and checks seeded MTP sampling against the exact distribution. `eryth selftest-spec` checks the
+  speculative-sampling step alone on synthetic distributions.
+- `eryth server` does not send `mtp` yet; MTP drafting is in the CLI and the serve protocol.
 
 ## Batched prefill
 
 Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones, and the decode passes, use the
 8-token path. `QW_PREFILL=old|batched` forces one. `prefill` in serve mode takes `"path": "chunk8"|"batched"`.
 
-- **Chunks.** The prompt runs in chunks of up to 2048 tokens (`QW_CMAX`), one command buffer per chunk. Within a
+- **Chunks.** The prompt runs in chunks of up to 2048 tokens (`QW_CMAX`; 4096 with tensor ops), one command buffer
+  per chunk. Within a
   chunk every matmul runs over all its tokens at once:
   - `qmm`: simdgroup-matrix kernel on MLX 4/8-bit weights. 64x64 output tiles (32x64 for experts), K steps of 32,
     weights dequantized to half in threadgroup memory, fp32 accumulation, next K step prefetched during the MMAs.
@@ -84,6 +130,76 @@ Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones
 - **Tried, no gain** (one-off M4 Pro measurements, not in `results.jsonl`): 64-row expert tiles (`QW_BMG64`, 15%
   slower at 2k), 32-row dense tiles, K steps of 64 (`QW_QBK=64`).
 
+## Tensor-op prefill (M5 and later)
+
+On GPUs with neural accelerators (architecture generation 17 and up, macOS 26.2 and later; the same test as MLX's
+`is_nax_available`) the prefill matmuls run as Metal 4 tensor ops (`mpp::tensor_ops::matmul2d`). This is on by
+default there. It covers every `qmm` variant: the routed experts grouped by expert (gate/up with SwiGLU, down), the
+shared expert, the attention, gated-delta and hyper-connection projections, the router and the PLE projections. The
+LM head already runs for the last token only. Decode does not change: it is bandwidth-bound and stays on the matvec
+kernels.
+
+- **Kernel.** `qmmn` in `src/kernels.metal` uses the same tiles, loads and epilogue math as `qmm`:
+  - weights are dequantized to half in threadgroup memory (`s * q + b`, as decode does), and bf16 activations are
+    converted to half, with the hyper-connection norm or PLE gate fused into the load;
+  - each K step is one `matmul2d` over the four simdgroups on threadgroup tensors (64 x 64 tiles, K step 32), with
+    ping-pong tiles and one barrier per step;
+  - accumulation is fp32 (`relaxed_precision` off). The accumulators reach the epilogue through threadgroup memory,
+    at the coordinates the tensor op reports (`get_multidimensional_index`), so no fragment layout is assumed.
+  - The structure follows `m4_matmul.metal` in filliptm/qwen4-35b-a3b-metal-inference `metal4_engine` (MIT).
+- **Build.** The tensor-op kernels compile into a second library at Metal 4.0 (`NAX=1 NAXONLY=1`); every other kernel
+  stays in the Metal 3.2 library, so `--no-nax` (CLI and `serve`) or `QW_NAX=0` changes nothing but the matmuls.
+  `QW_NAX=1` forces the path on other GPUs, for testing only. `info` and the CLI row report `nax`, the CLI row also
+  `gpu_arch`. `build.sh` compiles the Metal 4.0 library offline too when the SDK has Metal 4.
+- **Chunks.** With tensor ops the default prefill chunk is 4096 tokens (`QW_CMAX`) instead of 2048.
+- **M4 and earlier** are not affected: the gate keeps them on the simdgroup-matrix kernels, and that code path is
+  unchanged (same kernels, macros and language version).
+- Speed on the M5 Max will be published with the rerun on the canonical prompt set (`docs/benchmarks.md`).
+  Exactness: [correctness](correctness.md#tensor-op-prefill).
+
+## Per-chip tuning (`eryth tune`)
+
+`eryth tune --model <snapshot dir> [--lock FILE] [--mlx-python PY]` runs `tools/autotune.py` with the binary, from a
+source checkout (the tool drives the reference and exactness tools in `tools/`). It finds the fastest exact launch
+geometry for the GPU it runs on and writes it as a profile that the engine loads at start:
+
+- It sweeps the launch-geometry knobs of the hot kernels one at a time away from the default. Each run gives
+  per-kernel decode times (`--profile`) at depth 4K and the timed prefill of a 4K prompt from the canonical set.
+  Default runs are interleaved every few candidates, and their spread sets the noise floor.
+- It checks every candidate that is faster for exactness. Greedy tokens and top-5 logits must be identical to the
+  default (E1). A knob that changes a summation order must instead match the default's teacher-forced agreement and
+  KL against mlx-vlm (E2, needs `--mlx-python`, a Python with mlx-vlm); without that reference an E2 knob is
+  rejected.
+- It combines the knobs that are both fast and exact, then checks the combination on the 4K and 2K prompts.
+- It confirms the result with an interleaved end-to-end A/B. The tuned knobs are kept only if decode or prefill
+  gains by more than 2 standard errors and neither regresses; otherwise the profile records that the defaults are
+  the fastest measured (`env` empty).
+- Knobs swept: `--nsg` (1, 2, 4, 8), `QW_MDSG`, `QW_GUSG`, `QW_HSPLIT`, `QW_KS`, each `QW_DX` bit, `QW_CMAX`,
+  `QW_QBK` (`QW_NBK` with tensor ops), `QW_BM32`, `QW_NOSPLITK`, `QW_BMG64`. `QW_FASTMATH`, `QW_PRECISE` and
+  `QW_NAXRELAX` change the arithmetic, so they are not tuned.
+
+**Profile format** (`eryth-tune/1`, JSON, `tune/<gpu>-<cores>c-<arch>.json`):
+
+```
+{"schema": "eryth-tune/1", "id": "apple-m4-pro-20c-applegpu-g16s",
+ "chip": {"name": "Apple M4 Pro", "arch": "applegpu_g16s", "gpu_cores": 20, "macos": "...", "kernels_fnv": "..."},
+ "env": {"QW_CMAX": "4096"}, "nsg": 2,
+ "verdict": "...", "exactness": "E1", "created": "...", "tool": "tools/autotune.py", ...}
+```
+
+`chip` is the key (`eryth chip` prints this GPU's); `env` holds the knobs (`QW_*` names from the list above, string or
+number values) and the optional `nsg`; the rest (settings, noise floor, every measurement, the A/B, machine state)
+is evidence and is not read by the engine. No profiles ship with the engine yet: they will be added once measured on
+the canonical prompt set.
+
+**Loading.** Profiles are looked up in this order: `--tune FILE` (CLI and `serve`); else `$QW_TUNE`; else every
+`*.json` in `<binary dir>/tune` and `<binary dir>/../tune` (for `build/eryth`, the checkout's `tune/`). The first
+profile whose GPU name, architecture and core count match is applied; if none matches, the built-in defaults are
+used. Any `QW_*` variable already set, or `--nsg` on the command line, wins over the profile. `--tune off` or
+`QW_TUNE=off` disables profiles. The engine logs `[eryth] tune: applied <id> (...)` with each knob, and warns (but
+still applies the profile) when the macOS version or the kernel source differ from the ones it was measured on.
+Every CLI result row carries `tune` (the profile id, `off` or `none`) and `knobs` (the geometry actually used).
+
 ## 8-bit KV cache (`--kv 8`)
 
 Optional; the default stays bf16 (`--kv 16`), whose numerics are unchanged. `eryth --kv 8`, `eryth serve --kv 8`,
@@ -98,6 +214,9 @@ rows carry `kv_bits`/`bk_bits`.
 - **Indexer.** The QSA block keys (the 4-token means that every decode step scores, so their reads grow with
   depth) are q8_0 too (`bk_bits` 8; `QW_BK8=0` keeps them bf16). The raw per-token indexer keys stay bf16: they are
   only read to build a block mean once per 4 tokens. At 64k this cut `idx_score` from 230 to 182 us per token.
+  A q8_0 block-key row is 136 bytes, so every other row is only 8-byte aligned: `idx_score` reads it with 8-byte
+  (`uint2`) loads. Releases before 0.2.0 used 16-byte loads there, which are misaligned on those rows;
+  `eryth selftest-bk8` checks the kernel against a CPU reference on even and odd blocks.
 - **Bytes per token** (10 attention layers): 23,680 (kv16) -> 13,780 (kv8). `--ctx auto` on the M4 Pro (wired limit
   40 GB): 285,696 -> 490,496 tokens.
 - **Kernels.** The write gathers each 32-value block through threadgroup memory so one lane owns 8 consecutive values

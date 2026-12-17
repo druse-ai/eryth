@@ -7,6 +7,25 @@ hand-written kernels, and a token's whole forward pass runs in one command buffe
 |---|---|---|
 | Qwen4-35B-A3B | MLX 4-bit, 8-bit | 1M tokens (the model's native context) |
 
+## Features
+
+- **Token streaming.** `eryth server` streams OpenAI server-sent events token by token (reasoning, content, tool
+  calls); a client that disconnects or a stop string stops generation at the next token. Underneath, the engine's
+  serve protocol v1 sends each decoded token as it completes and takes a `cancel` ([docs/protocol.md](docs/protocol.md)).
+- **M5 neural accelerators.** On GPUs with neural accelerators (M5 and later, macOS 26.2+) the prefill matmuls run as
+  Metal 4 tensor ops, on by default; `--no-nax` turns them off. Earlier GPUs keep the simdgroup-matrix kernels
+  unchanged ([docs/design.md](docs/design.md#tensor-op-prefill-m5-and-later)).
+- **MTP speculative decoding.** `--mtp K --mtp-weights FILE` drafts up to 3 tokens per pass with the model's own
+  multi-token-prediction head and verifies them in one pass; greedy output is the plain greedy output token for
+  token, sampled output follows the model's distribution. `tools/mtp_extract.py` makes the head's weights file
+  (the common MLX conversions drop it). Also in serve mode (`"mtp": K`).
+- **Exact prompt cache.** The server reuses earlier prompts through engine snapshots, and a cached prompt gives the
+  same logits as a fresh prefill ([docs/correctness.md](docs/correctness.md#prompt-caching)).
+- **8-bit KV cache.** `--kv 8` stores the cache in q8_0, 13,780 bytes per token instead of 23,680.
+- **Per-chip tuning.** `eryth tune --model DIR` (from a source checkout) searches the kernel launch geometry for the
+  GPU it runs on, keeps only knobs that are exact and faster end to end, and writes a profile the engine loads at
+  start; `eryth chip` prints the GPU's key ([docs/design.md](docs/design.md#per-chip-tuning-eryth-tune)).
+
 ## Performance
 
 ![Decode and prefill tok/s on the M4 Max, eryth vs mlx-vlm and llama.cpp](docs/perf-m4max.svg)
@@ -63,6 +82,8 @@ It needs macOS on Apple Silicon, the clang++ from Xcode's Command Line Tools and
 ```
 ./build.sh
 build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128
+build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 --mtp 2 --mtp-weights mtp-4bit.safetensors
+build/eryth tune --model <snapshot dir>                    # per-chip tune profile into tune/
 build/eryth serve --model <snapshot dir> --ctx auto        # JSON lines on stdin/stdout, docs/protocol.md
 build/eryth server --model <snapshot dir> --port 8105      # OpenAI-compatible server, docs/server.md
 server/setup.sh                                            # server tests (mock engine, no GPU)
@@ -79,7 +100,8 @@ sudo sysctl iogpu.wired_limit_mb=40960      # 48 GB Mac
 ## Limits
 
 - One model so far, one request at a time, text only (no vision encoder).
-- The multi-token-prediction head is not used yet.
+- `eryth server` does not use MTP drafting yet (the CLI and the serve protocol do).
+- Prompt-lookup speculation (`--spec`) breaks even on prose and reasoning text.
 
 ## Roadmap
 

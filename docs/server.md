@@ -54,17 +54,16 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   sent as content), a chunk with `finish_reason`, with `stream_options.include_usage` a chunk with `usage`, then
   `timings` on the last chunk (plus `engine_streamed`, `ttft_ms`, `stream_per_second`, `stream_deltas`,
   `cancelled`) and `[DONE]`.
-  - **The engine bundled in this branch speaks protocol v0: it does not stream.** With it, `stream: true` still
-    gets a valid event stream, but all deltas arrive together after generation ends; `engine_streamed` is false
-    and `ttft_ms` and `stream_per_second` are null (they would only time the server's own parsing). A stop string
-    or a client disconnect cannot stop a v0 engine early.
-  - Token-by-token streaming needs an engine with protocol v1 (`generate` with `stream` sends each decoded token,
-    plus `cancel`), which is not part of this branch yet. The server reads the engine's `info` (`"stream": true` or
-    `"protocol": 1`) and otherwise finds out from the first streamed reply.
-  - With a v1 engine: text is detokenized incrementally without splitting UTF-8 characters, and held back while it
-    could still become a stop string or a tag. The deltas add up to the non-streaming answer. A stop string stops
-    the engine early, and a client that disconnects (while queued, prefilling or generating) or stops reading stops
-    generation at the next token with the engine's `cancel`.
+  - The engine speaks protocol v1 (eryth 0.2.0): `generate` with `stream` sends each decoded token as its pass
+    completes, and `cancel` stops it. The server reads the engine's `info` (`"stream": true` or `"protocol": 1`)
+    and otherwise finds out from the first streamed reply.
+  - Text is detokenized incrementally without splitting UTF-8 characters, and held back while it could still
+    become a stop string or a tag. The deltas add up to the non-streaming answer. A stop string stops the engine
+    early, and a client that disconnects (while queued, prefilling or generating) or stops reading stops generation
+    at the next token with the engine's `cancel`.
+  - With a v0 engine (eryth 0.1, through `--engine`), `stream: true` still gets a valid event stream, but all deltas
+    arrive together after generation ends; `engine_streamed` is false and `ttft_ms` and `stream_per_second` are null
+    (they would only time the server's own parsing), and a stop string or a disconnect cannot stop it early.
   - The 200 and the event-stream headers go out with the first generated token (or with the final reply), so an
     error before the first token is a plain JSON error with its status; a later one is an `error` event.
   - One known difference from the non-streaming parse: a malformed tool call after earlier ones were already sent
@@ -85,7 +84,8 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   - Snapshot memory: an engine that manages a snapshot budget reports every snapshot's current size
     (`snapshot_bytes`) in its replies and may evict snapshots; the server follows those sizes (`--snapshot-gb`
     uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
-    request goes on. The bundled engine does not report sizes; then the size at snapshot time is used.
+    request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
+    engine that does not, the size at snapshot time is used.
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed).
 - **Timings.** Every reply carries llama-server-style `timings`, measured by the engine:
