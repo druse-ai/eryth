@@ -9,7 +9,7 @@ The server runs the same binary's `serve` as its engine process and speaks [the 
 
 ```
 eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engine CMD] [--stats-log FILE]
-             [--cache-generated] [--max-queue N] [--spec N | --mtp K --mtp-weights FILE]
+             [--cache-generated] [--max-queue N] [--spec N | --mtp K] [--mtp-weights FILE] [--exact-plain]
 ```
 
 It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
@@ -86,11 +86,13 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
     uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
     request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
     engine that does not, the size at snapshot time is used.
-- **Speculative decoding.** `--mtp K --mtp-weights FILE` starts the engine with the model's MTP head
-  (`tools/mtp_extract.py`) and sends `"mtp": K` (1-3) with every request: greedy replies are the plain greedy
-  replies, sampled ones follow the model's distribution. `--spec N` sends prompt-lookup drafting instead (greedy
-  requests only); the two are exclusive. With either, `timings` carries `draft_n` and `draft_n_accepted`. DFlash
-  drafting is not available through the server (CLI only).
+- **Speculative decoding, by default.** The engine loads the MTP head `eryth drafters --model DIR` made (or
+  `--mtp-weights FILE`) and drafts with it in every request (fast exact decoding: 2 drafts per pass at 4 bits on M5,
+  else 1): greedy replies are the plain greedy replies, sampled ones follow the model's distribution. `--mtp K`
+  sends `"mtp": K` (1-3) with every request instead; `--exact-plain` turns drafting off. `--spec N` sends
+  prompt-lookup drafting instead (greedy requests only); `--spec` and `--mtp` are exclusive. Whenever a reply was
+  drafted, `timings` carries `draft_n` and `draft_n_accepted`. DFlash drafting is not available through the server
+  (CLI only).
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed).
 - **Timings.** Every reply carries llama-server-style `timings`, measured by the engine:

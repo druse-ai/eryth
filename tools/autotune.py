@@ -6,7 +6,7 @@ that eryth loads at start (see `apply_tune` in src/engine.mm and docs/design.md 
   tools/autotune.py --exe build/eryth --model DIR ...
 
 Stdlib only. Every engine run is its own process (the knobs are compile-time macros of the kernels), started with
-QW_TUNE=off so no existing profile leaks in, and wrapped in `lockf --lock` when given.
+QW_TUNE=off so no existing profile leaks in, and wrapped in `lockf -k` of each --lock file when given.
 
 Phases:
   0. reference: the default config's greedy tokens and per-step top-5 logits (--dump-logits) on the bench prompt
@@ -132,8 +132,8 @@ class Runner:
         e.update(env)
         e.update(extra_env or {})
         cmd = (exe_args or [self.a.exe]) + args + (["--nsg", str(nsg)] if nsg else [])
-        if self.a.lock:
-            cmd = ["lockf", self.a.lock] + cmd
+        for lk in reversed(self.a.lock or []):  # outermost first, as given; -k keeps the file (plain lockf deletes
+            cmd = ["lockf", "-k", lk] + cmd     # it on exit, and the next locker would lock a different file)
         t0 = time.time()
         p = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=timeout)
         dt = time.time() - t0
@@ -144,7 +144,8 @@ class Runner:
     def common(self, full_ctx=False):
         # sweep and exactness runs use a small KV (--bench-ctx; allocating the native context costs ~10 s per run and
         # does not change kernel times: only the KV row stride depends on it); the A/B runs use --ctx
-        return ["--model", self.a.model, "--ctx", self.a.ctx if full_ctx else str(self.a.bench_ctx)]
+        # --exact-plain: kernel launch knobs are tuned on plain decoding (no drafter weights loaded)
+        return ["--model", self.a.model, "--ctx", self.a.ctx if full_ctx else str(self.a.bench_ctx), "--exact-plain"]
 
 
 PROF_HEAD = re.compile(r"\[profile\] pass nt=1 pos=\d+: (\d+) dispatches, sum of kernel times ([\d.]+) us, span ([\d.]+) us")
@@ -251,7 +252,8 @@ def main():
     ap.add_argument("--ctx", default="auto", help="eryth --ctx of the A/B runs (auto: native context capped by memory)")
     ap.add_argument("--bench-ctx", type=int, default=8192, help="--ctx of the sweep and exactness runs")
     ap.add_argument("--out", help="profile path (default <engine>/tune/<chip id>.json)")
-    ap.add_argument("--lock", help="lockf this file around every GPU run (a lock file shared with other GPU jobs)")
+    ap.add_argument("--lock", action="append", help="lockf -k this file around every GPU run (a lock file shared with "
+                    "other GPU jobs); repeat for several, outermost first")
     ap.add_argument("--mlx-python", help="python with mlx-vlm: enables the E2 gate (teacher-forced KL vs mlx-vlm)")
     ap.add_argument("--mlx-ref", help="existing tools/ref.py tfdir output for --ids (skips making one)")
     ap.add_argument("--passes", type=int, default=3, help="measured decode profile passes per run")

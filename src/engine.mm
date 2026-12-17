@@ -3,6 +3,7 @@
 // (hyper-connections, gated delta net, QSA sparse attention, PLE n-gram embedding, MoE) with own
 // command-buffer encoding: one compute encoder per pass, no CPU sync inside a pass.
 #import <Foundation/Foundation.h>
+#include <simd/simd.h>
 #import <Metal/Metal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -19,6 +20,10 @@
 #include <string>
 #include <vector>
 #include <map>
+#ifndef ERYTH_TILE
+#define ERYTH_TILE 0  // TILE mode (QW_DX 0x1000000 / 0x2000000) and the certified head (--fast-head 2); both negative
+#endif                // results kept for tree drafting (docs/design.md, fast exact mode). Build with -DERYTH_TILE=1.
+#include <unordered_map>
 #include <algorithm>
 #include <thread>
 #include <random>
@@ -903,9 +908,21 @@ struct Engine {
                                 @"GUSG" : @(gusg), @"GUR" : @(gur), @"MDSG" : @(mdsg), @"HSPLIT" : @(hsplit), @"KV8" : @(kvbits == 8 ? 1 : 0), @"KS" : @(kspl), @"BK8" : @(bk8 ? 1 : 0), @"QBK" : @(qbk)}.mutableCopy;
     // decode kernel variants (bit mask, QW_DX overrides; see DX in kernels.metal)
     macros[@"DX"] = @(dx);
+    macros[@"ERYTH_TILE"] = @(ERYTH_TILE);  // TILE mode and the certified head (compile-time, default 0)
+#if !ERYTH_TILE
+    if (dx & 0x3000000) die("QW_DX 0x1000000/0x2000000 (TILE mode) needs a build with -DERYTH_TILE=1");
+    if (fhead == 2) die("--fast-head 2 (certified head) needs a build with -DERYTH_TILE=1");
+#endif
+    if (puniq) macros[@"PUNIQ"] = @1;
+    if (mvh) macros[@"MVH"] = @1;  // weight words converted once per chunk for NT > 1 (same values; QW_MVH or --fast)
+    if (ecap > 0) macros[@"ECAP"] = @(ecap);
+    if (fhead) { macros[@"FHEAD"] = @1; macros[@"FHB"] = @(bits >= 8 ? 4 : 2); }  // approximate pre-head (lossy)  // fast mode: drop lone low-weight experts of verify rows (lossy)  // parallel unique-expert list in route_tg (same list; QW_PUNIQ or --fast)
     if (getenv("QW_MVTG")) macros[@"MVTG"] = @(atoi(getenv("QW_MVTG")));  // tile in place in all mv (DX & 0x800000)
     if (getenv("QW_MVTK")) macros[@"MVTK"] = @(atoi(getenv("QW_MVTK")));  // mm4 tile: K split (DX & 0x800000)
     if (getenv("QW_MVTU")) macros[@"MVTU"] = @(atoi(getenv("QW_MVTU")));  // mv_tile unroll (DX & 0x800000)
+    macros[@"TLB"] = @(tlb);  // TILE mode (DX & 0x1000000): 8-row blocks per simdgroup (QW_TLB)
+    if (getenv("QW_TLU")) macros[@"TLU"] = @(atoi(getenv("QW_TLU")));  // TILE mode: groups in flight (QW_TLU)
+    if (getenv("QW_TLT")) macros[@"TLT"] = @(atoi(getenv("QW_TLT")));  // TILE mode: MMA input type (QW_TLT)
     std::vector<std::string> nv;
     std::vector<id<MTLLibrary>> nl;
     auto build = [&](NSDictionary* m, MTLLanguageVersion lv) {
@@ -1189,6 +1206,101 @@ struct Engine {
   StepP sp;
   int nt;
   std::string sfx() { return "_" + std::to_string(nt); }
+  // row split (default 1; QW_RSPLIT=0 or --fast-rsplit 0 turns it off): a pass of nt > R rows runs hc_pre, hc_post and
+  // out_inject as nt/R threadgroup rows of the R-row kernel (grid y), when R divides nt. Every token row's arithmetic
+  // is the same as in the nt-row kernel (the kernels are row-invariant), so tokens and logits do not change; small
+  // kernels whose cost grew with nt (per-row compute in few threadgroups) spread over the GPU instead. Default since
+  // 2026-12-17: plain 1-token decode unchanged within noise on M5 Max and M4 Pro, verify passes 5-10% cheaper
+  // (docs/design.md, fast exact mode).
+  int rsplit = getenv("QW_RSPLIT") ? atoi(getenv("QW_RSPLIT")) : 1;
+  // parallel sorted unique-expert list in route_tg (default 1; QW_PUNIQ=0 turns it off): the same list, built by all
+  // threads instead of one
+  int puniq = getenv("QW_PUNIQ") ? atoi(getenv("QW_PUNIQ")) : 1;
+  int mvh = getenv("QW_MVH") ? atoi(getenv("QW_MVH")) : 0;
+  // TILE mode (DX & 0x1000000): 8-row simdgroup-matrix blocks per simdgroup in the tiled dense kernels (1, 2 or 4)
+  int tlb = getenv("QW_TLB") ? atoi(getenv("QW_TLB")) : 2;
+  // TILE mode on M5+: the tiled kernels that have a tensor-op variant use it (QW_TLNX=1; needs tensor ops)
+  int tlnx = getenv("QW_TLNX") ? atoi(getenv("QW_TLNX")) : 0;
+  int ecap = getenv("QW_ECAP") ? atoi(getenv("QW_ECAP")) : 0;  // thousandths of the routing weight (ECAP)
+  // approximate head (lossy, --fast-head): a 4-bit (8-bit model) or 2-bit (4-bit model) copy of lm_head scores the
+  // vocab, the candidates within fh_delta logits of its maximum get exact logits (kernels.metal head_rescore)
+  int fhead = getenv("QW_FHEAD") ? atoi(getenv("QW_FHEAD")) : 0;
+  double fh_delta = getenv("QW_FHDELTA") ? atof(getenv("QW_FHDELTA")) : -1;  // -1: 4.0 (4-bit copy), 12.0 (2-bit: 8.0 missed once on prose 2K)
+  id<MTLBuffer> fhW = nil, fhS = nil, fhB = nil, fhAlog = nil, fhStats = nil;
+  // fhead 2 (certified head, exact): per vocab row the bound coefficient of kernels.metal head_cert, and device
+  // scratch for its candidate ids and exact logits (NTMAX x vocab each)
+  id<MTLBuffer> fhCerr = nil, fhCand = nil, fhCval = nil;
+  double fh_build_s = 0;
+  void fhead_build() {
+    const double t0 = now_s();
+    const int PB = bits >= 8 ? 4 : 2, SB = lmhead.bits ? lmhead.bits : bits;
+    const size_t G = HID / 64, wps = (size_t)HID * SB / 32, wpd = (size_t)HID * PB / 32;
+    if (fh_delta < 0) fh_delta = PB == 4 ? 4.0 : 12.0;
+    fhW = mk((size_t)VOCAB * wpd * 4, true); fhS = mk((size_t)VOCAB * G * 2, true); fhB = mk((size_t)VOCAB * G * 2, true);
+    fhAlog = mk((size_t)NTMAX * VOCAB * 4); fhStats = mk(64, true);
+    float* cerr = nullptr;
+    if (fhead == 2) {
+      fhCerr = mk((size_t)VOCAB * 4, true); fhCand = mk((size_t)NTMAX * VOCAB * 4); fhCval = mk((size_t)NTMAX * VOCAB * 4);
+      cerr = (float*)fhCerr.contents;
+    }
+    memset(fhStats.contents, 0, 64);
+    if (!lmhead.buf.contents || !lmhead.sbuf.contents || !lmhead.bbuf.contents) die("--fast-head: lm_head is not CPU-visible");
+    if (lmhead.bits && lmhead.bits != bits) die("--fast-head: lm_head is %d-bit, the model %d-bit", lmhead.bits, bits);
+    const uint32_t* sw = (const uint32_t*)((const uint8_t*)lmhead.buf.contents + lmhead.w);
+    const uint16_t* ss = (const uint16_t*)((const uint8_t*)lmhead.sbuf.contents + lmhead.s);
+    const uint16_t* sb = (const uint16_t*)((const uint8_t*)lmhead.bbuf.contents + lmhead.b);
+    uint32_t* dw = (uint32_t*)fhW.contents; uint16_t* ds = (uint16_t*)fhS.contents; uint16_t* db = (uint16_t*)fhB.contents;
+    auto bf2f = [](uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; };
+    auto f2bf = [](float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7fff + ((u >> 16) & 1); return (uint16_t)(u >> 16); };
+    const uint32_t smask = (1u << SB) - 1, qmax = (1u << PB) - 1;
+    const int NTH = 16;
+    std::vector<std::thread> th;
+    for (int k = 0; k < NTH; ++k)
+      th.emplace_back([&, k]() {
+        for (size_t r = k; r < (size_t)VOCAB; r += NTH) {
+          memset(dw + r * wpd, 0, wpd * 4);
+          double e2 = 0, a2 = 0, q2 = 0;
+          for (size_t g = 0; g < G; ++g) {
+            float v[64], mn = INFINITY, mx = -INFINITY;
+            const float sc = bf2f(ss[r * G + g]), bi = bf2f(sb[r * G + g]);
+            for (int d = 0; d < 64; ++d) {
+              const size_t i = g * 64 + d;
+              const uint32_t q = (sw[r * wps + i * SB / 32] >> ((i % (32 / SB)) * SB)) & smask;
+              v[d] = fmaf(sc, (float)q, bi);
+              mn = std::min(mn, v[d]); mx = std::max(mx, v[d]);
+            }
+            const uint16_t s16 = f2bf(mx > mn ? (mx - mn) / qmax : 1e-6f), b16 = f2bf(mn);
+            ds[r * G + g] = s16; db[r * G + g] = b16;
+            const float s2 = bf2f(s16), b2 = bf2f(b16);
+            for (int d = 0; d < 64; ++d) {
+              const size_t i = g * 64 + d;
+              const long q = std::lround((v[d] - b2) / s2);
+              const uint32_t qc = (uint32_t)std::min<long>(std::max<long>(q, 0), qmax);
+              dw[r * wpd + i * PB / 32] |= qc << ((i % (32 / PB)) * PB);
+              if (cerr) {  // head_cert bound terms, float64: the exact affine value and the copy's
+                const uint32_t q0 = (sw[r * wps + i * SB / 32] >> ((i % (32 / SB)) * SB)) & smask;
+                const double we = (double)sc * q0 + bi, wq = (double)s2 * qc + b2;
+                e2 += (we - wq) * (we - wq);
+                const double ae = std::fabs((double)sc * q0) + std::fabs((double)bi), aq = std::fabs((double)s2 * qc) + std::fabs((double)b2);
+                a2 += ae * ae; q2 += aq * aq;
+              }
+            }
+          }
+          if (cerr) cerr[r] = std::nextafter((float)((std::sqrt(e2) + 3e-4 * (std::sqrt(a2) + std::sqrt(q2))) * (1 + 1e-6)), INFINITY);
+        }
+      });
+    for (auto& t : th) t.join();
+    fh_build_s = now_s() - t0;
+    fprintf(stderr, "[eryth] fast head: %d-bit copy of lm_head (%.0f MB) built in %.2fs, delta %.2f\n", PB,
+            (double)VOCAB * (wpd * 4 + G * 4) / 1e6, fh_build_s, fh_delta);
+  }
+  // tiled: a TILE-mode kernel (DX & 0x1000000) reads each weight once for all nt rows, so it is not split
+  void go_rows(const std::string& k, int tgs, int threads, bool tiled = false) {
+    if (rsplit > 0 && nt > rsplit && nt % rsplit == 0 && !(tiled && (dx & 0x1000000)))
+      dispatch(k + "_" + std::to_string(rsplit), MTLSizeMake(tgs, nt / rsplit, 1), MTLSizeMake(threads, 1, 1), false);
+    else
+      go(k + sfx(), tgs, threads);
+  }
   void setq(const QMat& m, int i) {
     bind(m.buf, m.w, i); bind(m.sbuf, m.s, i + 1); bind(m.bbuf, m.b, i + 2);
   }
@@ -1301,10 +1413,10 @@ struct Engine {
     if (inj.rows) setq(inj, 5); else setq(down, 5);
     bind(proj, 0, 8); bind(rinv, 0, 9);
     bytes(&nrows, 4, 10); bind(ssq, 0, 11); uint32_t np = nossq ? 0 : ssq_np; bytes(&np, 4, 12); bind(hcx, 0, 13);
-    go("hc_pre" + sfx(), (nrows + 3) / 4, 128 * hsplit);
+    go_rows("hc_pre", (dx & 0x1000000) ? (nrows + 7) / 8 : (nrows + 3) / 4, 128 * hsplit, true);  // TILE: 8 rows per TG
     bind((dx & 0x100000) ? hcx : proj, 0, 0); bind(H, hoff, 1); bind(rinv, 0, 2);
     setsm(norm, 3); setq(up, 4); bind(out, 0, 7);
-    go("hc_post" + sfx(), HID / 2 / 4, 128);
+    go_rows("hc_post", HID / 2 / 4, 128, (dx & 0x100000) != 0);  // TILE mode: 8 outputs per TG, the same grid
   }
   // rows per simdgroup of mm4 and lm_head: 8 with the tile matvec (DX & 0x800000), whose row blocks must not straddle
   // two matrices
@@ -1334,8 +1446,10 @@ struct Engine {
   void out_inject(int xm, id<MTLBuffer> x, size_t normw, const QMat& w) {
     bind(x, 0, 0); bind(zb, 0, 1); setsm(xm ? normw : 0, 2);
     setq(w, 3); bind(H, 0, 6); bind((dx & 0x100000) ? hcx : proj, 0, 7); bind(ssq, 0, 8);
-    go("out_inject_" + std::to_string(xm) + sfx(), HID / 4, 32 * 4);
-    ssq_np = HID / 4;
+    const bool tl = (dx & 0x1000000) && xm == 0;  // TILE mode: 8 rows (and sum-of-squares partial) per threadgroup
+    if (xm == 0) go_rows("out_inject_0", tl ? HID / 8 : HID / 4, 32 * 4, true);
+    else go("out_inject_" + std::to_string(xm) + sfx(), HID / 4, 32 * 4);
+    ssq_np = tl ? HID / 8 : HID / 4;
   }
 
   void layer(int li) { block(L[li], li); }
@@ -1366,7 +1480,11 @@ struct Engine {
       bind(conv_out, 0, 15);
       bind(dpend, (size_t)l.lin_idx * NTMAX * CONVD * bf, 16);
       bind(zb, 0, 17); bind(ba, 0, 18); step_bytes(19);
-      go("delta_in" + sfx(), (CONVD + VALD + 64) / 4 / nsg + ((CONVD + VALD + 64) / 4 % nsg ? 1 : 0), 32 * nsg);
+      if ((dx & 0x1000000) && nax && tlnx) go("delta_in_nx" + sfx(), (CONVD + VALD + 64) / 64, 128);  // tensor ops, 64 rows/TG
+      else {
+        const int rs = (dx & 0x1000000) ? 8 * tlb : 4;  // TILE mode: 8 tlb rows per simdgroup
+        go("delta_in" + sfx(), (CONVD + VALD + 64) / rs / nsg + ((CONVD + VALD + 64) / rs % nsg ? 1 : 0), 32 * nsg);
+      }
       bind(conv_out, 0, 0); bind(ba, 0, 1); setsm(l.d_A, 2); setsm(l.d_dt, 3);
       size_t SL = (size_t)NVH * 128 * 128 * 4;
       bind(dstate, (size_t)l.lin_idx * NSLOT * SL, 4);
@@ -1418,17 +1536,17 @@ struct Engine {
     // dx & 256: the shared expert's gate/up runs as FFN/4/nsg extra threadgroups of the router dispatch
     setq(l.sg_, 11); setq(l.su, 14); bind(hout, 0, 17);
     go(std::string("router_") + (l.router_dense ? "1" : "0") + sfx(),
-       (NE / 4 + 1 + nsg - 1) / nsg + ((dx & 256) ? FFN / 4 / nsg : 0), 32 * nsg);
+       (NE / 4 + 1 + nsg - 1) / nsg + ((dx & 256) ? FFN / ((dx & 0x1000000) ? 8 : 4) / nsg : 0), 32 * nsg);
     // gate/up (routing was computed by the router's last threadgroup)
     bind(mixed, 0, 0); bind(route, ro, 1);
     setq(l.eg, 2); setq(l.eu, 5); setq(l.sg_, 8); setq(l.su, 11);
     bind(hout, 0, 14);
-    int rbk = FFN / (gusg * gur);
+    int rbk = FFN / (gusg * ((dx & 0x2000000) ? 8 : gur));  // TILE MoE (DX & 0x2000000): 8 gate/up rows per simdgroup
     go("moe_gate_up" + sfx(), (TOPK * nt + ((dx & 256) ? 0 : 1)) * rbk, 32 * gusg);
     bind(hout, 0, 0); bind(route, ro, 1); setq(l.ed, 2); setq(l.sd, 5);
     bind(H, 0, 8); bind((dx & 0x100000) ? hcx : proj, 0, 9); bind(ssq, 0, 10);
-    go("moe_down" + sfx(), HID / 4, 32 * mdsg);
-    ssq_np = HID / 4;
+    go("moe_down" + sfx(), (dx & 0x2000000) ? HID / 8 : HID / 4, 32 * mdsg);  // TILE MoE: 8 rows per threadgroup
+    ssq_np = (dx & 0x2000000) ? HID / 8 : HID / 4;
     if (li == probe_layer) snap(2);
     if (li >= 0) dump_h(H, (size_t)(nt - 1) * HCD * 2, 2 * li + 1);
   }
@@ -1476,12 +1594,29 @@ struct Engine {
       QMat jd; jd.rows = 0;
       hc(mix_down, jd, mix_up, mix_norm, fx);
       uint32_t voc = VOCAB;
+      if (fhead && fhW) {  // approximate pre-head, then exact logits for the candidates (lossy, --fast-head)
+        StepP s2 = sp; s2.write_logits = 1;
+        bind(fx, 0, 0); bind(fhW, 0, 1); bind(fhS, 0, 2); bind(fhB, 0, 3); bind(part, 0, 4);
+        bind(fhAlog, 0, 5); bytes(&s2, sizeof(s2), 6); bytes(&voc, 4, 7);
+        go("lm_headq" + sfx(), lm_ntg, 32 * nsg);
+        uint32_t ntg = lm_ntg; float dl = (float)fh_delta;
+        bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4); bind(fhAlog, 0, 5); bind(logits, 0, 6); step_bytes(7);
+        bytes(&ntg, 4, 8); bytes(&dl, 4, 9); bind(amax, out_slot * 32, 10); bind(fhStats, 0, 11); bytes(&voc, 4, 12);
+        if (fhead == 2) {  // certified candidates (exact)
+          bind(fx, 0, 0); setq(lmhead, 1); bind(fhAlog, 0, 4); bind(logits, 0, 5); step_bytes(6);
+          bind(amax, out_slot * 32, 7); bind(fhStats, 0, 8); bytes(&voc, 4, 9); bind(fhCerr, 0, 10);
+          bind(fhCand, 0, 11); bind(fhCval, 0, 12);
+          go("head_cert", nt, 1024);
+        } else
+        go("head_rescore", nt, 1024);
+      } else {
       bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4);
       bind(logits, 0, 5); step_bytes(6); bytes(&voc, 4, 7);
       go("lm_head" + sfx(), lm_ntg, 32 * nsg);
       uint32_t ntg = lm_ntg;
       bind(part, 0, 0); bind(amax, out_slot * 32, 1); bytes(&ntg, 4, 2);
       go("argmax_final", nt, 1024);
+      }
     }
     if (!profile) [enc endEncoding];
     // host-side bookkeeping for the next pass (caller fixes cur/pending for verify passes)
@@ -1718,8 +1853,13 @@ struct Engine {
       // call gives the same bits as A then B)
       int ntile = (q.N + 63) / 64, ks = 1;
       const int kstep = nax ? nbk : 32;  // each K slice a whole number of K steps
-      while (ntile * ks < 16 && q.K / (ks * 2) >= 256 && (q.K / (ks * 2)) % kstep == 0) ks *= 2;
-      if (ks > 1 && (size_t)ks * CMAX * q.N * 4 > PART_BYTES) die("split-K partials exceed %zu bytes", PART_BYTES);
+      // fast verify (pverify, 1..8 rows): one row tile, so split K much further to fill the GPU (fvk_tg threadgroups,
+      // K slices down to fvk_min); the partials then hold only C rows
+      const int tg_goal = pverify ? fvk_tg : 16, kmin = pverify ? fvk_min : 256;
+      const size_t prow = pverify ? (size_t)q.M : (size_t)CMAX;
+      while (ntile * ks < tg_goal && q.K / (ks * 2) >= kmin && (q.K / (ks * 2)) % kstep == 0 &&
+             (size_t)ks * 2 * prow * q.N * 4 <= PART_BYTES) ks *= 2;
+      if (ks > 1 && (size_t)ks * prow * q.N * 4 > PART_BYTES) die("split-K partials exceed %zu bytes", PART_BYTES);
       q2.ks = ks;
     }
     bind(X, xo, 0); setq(w, 1);
@@ -1759,35 +1899,51 @@ struct Engine {
   }
   void layer_p(int li, int C, int pos0, uint32_t& npart) { block_p(L[li], li, C, pos0, npart); }
   void block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
+    // li = -1: the MTP layer (encode_prefill_mtp); it has no DFlash tap (df_slot_of[-1] would read outside the array)
     const size_t bf = 2;
     if (li == PLE_LAYER) {
       bind(hist, 0, 0); bind(pleTabs, 0, 1); bind(pEmb, 0, 2); step_bytes(3); bytes(&pleP, sizeof(pleP), 4);
       go("ple_embed_4096", C * 16, 32);
       qmm("qmm_x", 64, pEmb, 0, ple_key, nullptr, pPk, 0, qp(C, ple_key.rows, HID, HID, ple_key.rows));
       qmm("qmm_x", 64, pEmb, 0, ple_val, nullptr, pPv, 0, qp(C, ple_val.rows, HID, HID, ple_val.rows));
+      // fast verify (pverify): the PLE conv rows stay pending in ppend (the next pass's commit folds the kept ones)
+      id<MTLBuffer> pend_b = pverify ? ppend : pPend;
       bind(pPk, 0, 0); bind(pPv, 0, 1); bind(pH, 0, 2); setsm(ple_mk, 3); setsm(ple_mq, 4); setsm(ple_mc, 5);
-      bind(pPend, 0, 6); bind(pSg, 0, 7);
+      bind(pend_b, 0, 6); bind(pSg, 0, 7);
       go("ple_a_p", C, 1024);
-      bind(pPv, 0, 0); bind(pH, 0, 1); setsm(ple_cw, 2); bind(pconv, 0, 3); bind(pPend, 0, 4); bind(pSg, 0, 5); bind(pSsq, 0, 6);
+      bind(pPv, 0, 0); bind(pH, 0, 1); setsm(ple_cw, 2); bind(pconv, 0, 3); bind(pend_b, 0, 4); bind(pSg, 0, 5); bind(pSsq, 0, 6);
       go("ple_b_p", C, 1024);
-      uint32_t c = C, w = 9, width = HCD;
-      bind(pconv, 0, 0); bind(pPend, 0, 1); bytes(&c, 4, 2); bytes(&w, 4, 3); bytes(&width, 4, 4);
-      go_threads("cstate_p", HCD, 256);
+      if (!pverify) {
+        uint32_t c = C, w = 9, width = HCD;
+        bind(pconv, 0, 0); bind(pPend, 0, 1); bytes(&c, 4, 2); bytes(&w, 4, 3); bytes(&width, 4, 4);
+        go_threads("cstate_p", HCD, 256);
+      }
       npart = 1;
     }
-    if (has_df && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode == 1) df_capture(pH, pos0, C, HCD, df_slot_of[li], true);
+    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode == 1) df_capture(pH, pos0, C, HCD, df_slot_of[li], true);
     hc_p(C, npart, l.hcA_down, l.hcA_inj, l.hcA_up, l.hcA_norm, pMixed);
-    if (has_df && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode != 1) df_capture(pMixed, pos0, C, HID, df_slot_of[li], false);
+    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode != 1) df_capture(pMixed, pos0, C, HID, df_slot_of[li], false);
     if (l.linear) {
-      qmm("qmm_x", 64, pMixed, 0, l.qkv, nullptr, pQkv, 0, qp(C, CONVD, HID, HID, CONVD));
+      // fast verify (pverify): the qkv rows go straight to the decode path's pending conv rows (dpend), and the conv
+      // state is not advanced here (the next pass's commit folds the kept rows, as after a decode verify pass)
+      id<MTLBuffer> qkv_b = pverify ? dpend : pQkv;
+      const size_t qkv_o = pverify ? (size_t)l.lin_idx * NTMAX * CONVD * bf : 0;
+      qmm("qmm_x", 64, pMixed, 0, l.qkv, nullptr, qkv_b, qkv_o, qp(C, CONVD, HID, HID, CONVD));
       qmm("qmm_x", 64, pMixed, 0, l.z, nullptr, pZ, 0, qp(C, VALD, HID, HID, VALD));
-      qmm("qmm_pair", 64, pMixed, 0, l.b, &l.a, pBa, 0, qp(C, NVH, HID, HID, 64));  // b -> cols 0..31, a -> 32..63
+      if (pverify) {  // fast verify: two split-K matmuls fill the GPU better than one 64-column pair tile
+        qmm("qmm_x", 64, pMixed, 0, l.b, nullptr, pBa, 0, qp(C, NVH, HID, HID, 64));
+        qmm("qmm_x", 64, pMixed, 0, l.a, nullptr, pBa, NVH * bf, qp(C, NVH, HID, HID, 64));
+      } else {
+        qmm("qmm_pair", 64, pMixed, 0, l.b, &l.a, pBa, 0, qp(C, NVH, HID, HID, 64));  // b -> cols 0..31, a -> 32..63
+      }
       size_t co = (size_t)l.lin_idx * 3 * CONVD * bf;
-      bind(pQkv, 0, 0); bind(dconv, co, 1); setsm(l.d_convw, 2); bind(pConv, 0, 3);
+      bind(qkv_b, qkv_o, 0); bind(dconv, co, 1); setsm(l.d_convw, 2); bind(pConv, 0, 3);
       go_threads("dconv_p", C * CONVD, 256);
-      uint32_t c = C, w = 3, width = CONVD;
-      bind(dconv, co, 0); bind(pQkv, 0, 1); bytes(&c, 4, 2); bytes(&w, 4, 3); bytes(&width, 4, 4);
-      go_threads("cstate_p", CONVD, 256);
+      if (!pverify) {
+        uint32_t c = C, w = 3, width = CONVD;
+        bind(dconv, co, 0); bind(pQkv, 0, 1); bytes(&c, 4, 2); bytes(&w, 4, 3); bytes(&width, 4, 4);
+        go_threads("cstate_p", CONVD, 256);
+      }
       size_t SL = (size_t)NVH * 128 * 128 * 4;
       bind(pConv, 0, 0); bind(pBa, 0, 1); setsm(l.d_A, 2); setsm(l.d_dt, 3);
       bind(dstate, (size_t)l.lin_idx * NSLOT * SL, 4); bind(pY, 0, 5); step_bytes(6);
@@ -1853,7 +2009,15 @@ struct Engine {
     go("moe_group_p", 1, 1024);
     // gate/up + SwiGLU: shared expert into slot 8, routed experts grouped
     QPh q = qp(C, FFN, HID, HID, FFN); q.ymul = TOPK + 1; q.yadd = TOPK;
-    qmm("qmm_gu", 64, pMixed, 0, l.sg_, &l.su, pHout, 0, q);
+    if (pverify) {  // fast verify: gate and up as split-K matmuls (16 pair tiles alone leave the GPU idle)
+      if (!pFvGU) pFvGU = mk((size_t)NTMAX * 2 * FFN * 4);
+      qmm("qmm_f", 64, pMixed, 0, l.sg_, nullptr, pFvGU, 0, qp(C, FFN, HID, HID, 2 * FFN));
+      qmm("qmm_f", 64, pMixed, 0, l.su, nullptr, pFvGU, FFN * 4, qp(C, FFN, HID, HID, 2 * FFN));
+      bind(pFvGU, 0, 0); bind(pHout, 0, 1); bytes(&q, sizeof(q), 2);
+      go_threads("swiglu_p", C * FFN, 256);
+    } else {
+      qmm("qmm_gu", 64, pMixed, 0, l.sg_, &l.su, pHout, 0, q);
+    }
     QPh g = qp(0, FFN, HID, HID, FFN); g.xdiv = TOPK + 1;
     g.ew = (uint64_t)FFN * (HID * bits / 32); g.es = (uint64_t)FFN * (HID / 64);
     qmm(bm_e == 64 ? "qmm_gug64" : "qmm_gug", bm_e, pMixed, 0, l.eg, &l.eu, pHout, 0, g, 0, 0);
@@ -1918,6 +2082,112 @@ struct Engine {
     cur = (cur + 1) % NSLOT;
     enc_s += now_s() - t0;
   }
+  // ------------------------------------------------------------ fast mode (--fast; lossy, off by default)
+  // Fast verify (QW_FASTVP=1): a DFlash verify pass of C = 1 + drafts rows (C <= NTMAX) through the batched prefill
+  // kernels, whose matmuls read each weight once for all rows (the decode kernels' per-row arithmetic is what makes
+  // an exact 8-row pass cost 3.6-4.5x a 1-row pass). Rollback works as after a decode verify pass: the delta state
+  // is written to one slot per row (smode 0), the conv and PLE rows stay pending in dpend/ppend for the next pass's
+  // commit, KV is overwritten by position. The head runs on every row (logits + argmax into amax[out_slot]).
+  // The prefill matmuls sum in a different order than the decode matvecs, so a verified row is not bit-identical
+  // to sequential decode: near-ties can resolve differently. That is the lossy part.
+  bool pverify = false;
+  id<MTLBuffer> pFvGU = nil;  // fast verify: fp32 shared-expert gate/up rows
+  int fast_head = getenv("QW_FASTHEAD") ? atoi(getenv("QW_FASTHEAD")) : 1;  // 1: batched head (qmm_f + argmax_rows)
+  int fvk_tg = getenv("QW_FVKTG") ? atoi(getenv("QW_FVKTG")) : 512;   // fast verify: split-K threadgroup goal
+  int fvk_min = getenv("QW_FVKMIN") ? atoi(getenv("QW_FVKMIN")) : 128;  // fast verify: smallest K slice
+  void encode_verify_p(id<MTLCommandBuffer> cb, int C, int pos0, int out_slot) {
+    if (C < 1 || C > NTMAX) die("fast verify: %d rows", C);
+    double t0 = now_s();
+    ensure_pbuf();
+    nt = C;
+    sp = StepP{pos0, C, cur, 0, NSLOT, 0, maxctx, 0, pending_commit, NTMAX};
+    pcb = cb;
+    if (!profile) {  // --profile (QW_PROFVP): one encoder per dispatch, opened by dispatch()
+      enc = [cb computeCommandEncoder];
+      [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
+    }
+    if (pending_commit > 0) {
+      uint32_t nl = nlin;
+      bind(dconv, 0, 0); bind(dpend, 0, 1); bind(pconv, 0, 2); bind(ppend, 0, 3); step_bytes(4); bytes(&nl, 4, 5);
+      go_threads("commit", (nlin + 1) * CONVD, 256);
+    }
+    pending_commit = 0;
+    sp.commit_m = 0;
+    setq(embed, 0); bind(tok_in, tok_off, 3); bind(tok_in, tok_off, 4); bind(hist, 0, 5); bind(pH, 0, 6); step_bytes(7);
+    bind(pSsq, 0, 8);
+    go_threads("embed_4096", C * HID, 256);
+    uint32_t npart = HID / 256;
+    pverify = true;
+    for (int li = 0; li < NLAYER; ++li) layer_p(li, C, pos0, npart);
+    pverify = false;
+    if (!profile) [enc endEncoding];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromBuffer:pH sourceOffset:0 toBuffer:H destinationOffset:0 size:(size_t)C * HCD * 2];
+    [bl copyFromBuffer:pSsq sourceOffset:0 toBuffer:ssq destinationOffset:0 size:(size_t)C * 4 * 512 * 4];
+    [bl endEncoding];
+    if (!profile) {
+      enc = [cb computeCommandEncoder];
+      [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
+    }
+    sp = StepP{pos0, C, cur, 0, NSLOT, 0, maxctx, 1, 0, NTMAX};
+    ssq_np = npart;
+    QMat jd; jd.rows = 0;
+    hc(mix_down, jd, mix_up, mix_norm, fx);
+    uint32_t voc = VOCAB;
+    if (fast_head) {  // the head as one batched matmul (fp32 logits rows), then an argmax per row
+      qmm("qmm_f", 64, fx, 0, lmhead, nullptr, logits, 0, qp(C, VOCAB, HID, HID, VOCAB));
+      bind(logits, 0, 0); bind(amax, out_slot * 32, 1); bytes(&voc, 4, 2);
+      go("argmax_rows", C, 1024);
+    } else {
+      bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4); bind(logits, 0, 5); step_bytes(6); bytes(&voc, 4, 7);
+      go("lm_head" + sfx(), lm_ntg, 32 * nsg);
+      uint32_t ntg = lm_ntg;
+      bind(part, 0, 0); bind(amax, out_slot * 32, 1); bytes(&ntg, 4, 2);
+      go("argmax_final", C, 1024);
+    }
+    if (!profile) [enc endEncoding];
+    pending_commit = C;  // the caller sets the kept count and the delta-state slot, as for encode_pass smode 0
+    enc_s += now_s() - t0;
+  }
+  // relaxed acceptance (QW_FASTACC = margin in logits, 0 = exact argmax): draft d at verify row r is kept when the
+  // target's logit for d is within the margin of the row's maximum (the same normalizer, so a log-prob margin)
+  int fast_vp = getenv("QW_FASTVP") ? atoi(getenv("QW_FASTVP")) : 0;
+  double fast_margin = getenv("QW_FASTACC") ? atof(getenv("QW_FASTACC")) : 0.0;
+  int fast_relaxed = 0;  // drafts kept that were not the verify row's argmax
+  double fast_slope = getenv("QW_FASTSLOPE") ? atof(getenv("QW_FASTSLOPE")) : 0.12;
+  // near-tie guard (QW_FASTGUARD = tau in logits, 0 = off): a fast-verified row whose top-2 logit gap is below tau may
+  // have its argmax flipped by the batched kernels' summation order, so its token is not taken from the fast pass:
+  // the round keeps the rows before it and the next step decides that token with an exact decode pass
+  double fast_guard = getenv("QW_FASTGUARD") ? atof(getenv("QW_FASTGUARD")) : 0.0;
+  int fast_guarded = 0;  // rounds cut by the guard (each followed by one exact decode step)
+  // prompt lookup in DFlash rounds (pld_n > 0, --fast-pld N): when the last N tokens (2 or 3) occurred earlier in the
+  // prompt or output, the round drafts the up to pld_k tokens that followed that earlier occurrence instead of running
+  // the drafter. Lossless (a draft only decides what the verify pass checks); saves the drafter pass on those rounds.
+  int pld_n = getenv("QW_PLD") ? atoi(getenv("QW_PLD")) : 0;
+  int pld_k = getenv("QW_PLDK") ? atoi(getenv("QW_PLDK")) : 4;
+  int pld_rounds = 0, pld_drafted = 0, pld_accepted = 0;
+  // max - second max of a logits row (0 when the maximum is tied); 16 lanes of (max, second), ~30 us per row on M5
+  static float top2_gap(const float* L) {
+    simd_float16 a = -INFINITY, b = -INFINITY;
+    int i = 0;
+    for (; i + 16 <= VOCAB; i += 16) {
+      simd_float16 v;
+      memcpy(&v, L + i, sizeof(v));
+      b = simd_max(b, simd_min(a, v)); a = simd_max(a, v);
+    }
+    float A = simd_reduce_max(a), S = simd_reduce_max(b);
+    int na = 0;
+    for (int j = 0; j < 16; ++j) { if (a[j] == A) ++na; else S = std::max(S, a[j]); }
+    for (; i < VOCAB; ++i) { const float v = L[i]; if (v > A) { S = A; A = v; na = 1; } else if (v == A) ++na; else S = std::max(S, v); }
+    return na > 1 ? 0.f : A - S;
+  }
+  bool draft_ok(const int* va, const int* ti, const float* lg, int r) const {
+    if (va[r] == ti[1 + r]) return true;
+    if (fast_margin <= 0) return false;
+    const float* L = lg + (size_t)r * VOCAB;
+    return L[ti[1 + r]] >= L[va[r]] - (float)fast_margin;
+  }
+
   // MTP entries of a prefill chunk, batched like the chunk: row t pairs the target state at pos0+t (pH) with token
   // pos0+t+1. The prompt's last row waits in hkeep for the token after it.
   void encode_prefill_mtp(int C, int pos0, int next_tok) {
@@ -2246,6 +2516,31 @@ struct Engine {
       gpu_wait(cb);
       if (cb.error) die("%s failed: %s", what, cb.error.localizedDescription.UTF8String);
     };
+    // prompt lookup (pld_n): history = live_toks + out; pl_map maps each N-gram that has a next token to the position
+    // after its latest occurrence, indexed as tokens arrive
+    const bool pld = pld_n >= 2 && pld_n <= 3 && pld_k > 0 && !df_wrong && !df_split && !(df_auto && has_mtp);
+    std::vector<int> pl_h;
+    std::unordered_map<uint64_t, int> pl_map;
+    size_t pl_done = 0;  // N-grams ending before pl_done - 1 are indexed
+    auto pl_key = [&](size_t end) {  // the N-gram ending at pl_h[end]
+      uint64_t k = 0;
+      for (int i = pld_n - 1; i >= 0; --i) k = (k << 21) | (uint64_t)(uint32_t)pl_h[end - i];
+      return k;
+    };
+    auto pl_find = [&](int maxd) -> int {  // drafts into ti[1..], returns their count
+      while (pl_h.size() < live_toks.size() + out.size()) {
+        const size_t j = pl_h.size();
+        pl_h.push_back(j < live_toks.size() ? live_toks[j] : out[j - live_toks.size()]);
+      }
+      for (; pl_done + 1 < pl_h.size(); ++pl_done)
+        if (pl_done + 1 >= (size_t)pld_n) pl_map[pl_key(pl_done)] = (int)pl_done + 1;
+      if (pl_h.size() < (size_t)pld_n + 1 || maxd <= 0) return 0;
+      auto it = pl_map.find(pl_key(pl_h.size() - 1));
+      if (it == pl_map.end()) return 0;
+      int d = 0;
+      for (size_t p = it->second; d < maxd && p < pl_h.size(); ++p) ti[1 + d++] = pl_h[p];
+      return d;
+    };
     // Auto mode (df_auto, --draft auto, with an MTP head loaded): DFlash or MTP (spec_loop with mtp=1) per run. The
     // first df_autop rounds probe both, keeping both drafters' contexts complete (the verify pass captures the
     // drafter's tapped rows; the MTP entries of every kept position are entered as spec_loop does: pending rows in
@@ -2284,10 +2579,14 @@ struct Engine {
     double q[7], csum[NTMAX + 2] = {0};
     int ccnt[NTMAX + 2] = {0}, rnd = 0, idle = 0, gap = 16;
     bool probed = false;
+    int force_plain = 0;  // fast mode: the near-tie guard asks for one exact decode step
     for (int i = 0; i < 7; ++i) q[i] = qprior[i];
-    const double slope = bits >= 8 ? 0.37 : 0.5;
+    // extra verify-row cost per draft before 3 rounds of a width are measured; fast verify (batched kernels) is
+    // much flatter (QW_FASTSLOPE)
+    const double slope = fast_vp ? fast_slope : bits >= 8 ? 0.37 : 0.5;
     auto pick = [&]() -> int {
       if (!df_adapt) return K;
+      if (force_plain) { use_m = false; return 0; }
       use_m = probing && rnd >= 4 && rnd % 4 == 0;  // an MTP probe round
       if (use_m) return 1;
       if (rnd < 3) return rnd == 0 ? K : rnd == 1 ? 0 : std::min(1, K);
@@ -2353,14 +2652,20 @@ struct Engine {
         mk = false; pend = 0; mtp_pend = 0;  // DFlash: MTP state is now stale
       }
       const double tr0 = now_s();
-      const int nd = std::min(pick(), maxn - (int)out.size());
       ti[0] = out.back();
+      // prompt lookup first (not on a guard step): a match replaces this round's DFlash drafts
+      const int pl_nd = pld && !force_plain ? pl_find(std::min({pld_k, NTMAX - 1, maxn - (int)out.size()})) : 0;
+      const bool pl = pl_nd > 0;
+      if (pl) use_m = false;
+      const int nd = pl ? pl_nd : std::min(pick(), maxn - (int)out.size());
       if (nd == 0 && df_adapt && !df_wrong && !df_split) {
         // No drafts: run plain decode steps (smode 1, two in flight, each chained on the previous step's GPU argmax,
         // as live_generate's greedy loop) until the next probe is due, capturing their tapped rows as pending drafter
         // context. Step i feeds out[base + i]; as in the plain loop, a step may feed a stop token (the final feed).
         const int base = (int)out.size() - 1;
-        const int B = rnd < 3 ? 4 : std::max(1, std::min({gap - idle, 32, 64 - 1}));
+        const int B = force_plain ? 1 : rnd < 3 ? 4 : std::max(1, std::min({gap - idle, 32, 64 - 1}));
+        const bool forced = force_plain;
+        force_plain = 0;
         id<MTLCommandBuffer> fl[32];
         double gsum = 0;
         int issued = 0, done = 0, pushed = 0;
@@ -2406,8 +2711,11 @@ struct Engine {
         if (mk) { pend = 1; ptok = {out.back()}; }
         gs.passes += issued; gs.gpu_verify_s += gsum; gs.gpu_verify_at[1] += gsum; gs.verify_n[1] += issued;
         csum[0] += (now_s() - tr0) * 1e3; ccnt[0] += issued;  // wall ms per step
-        rnd += issued; idle += issued;
-        for (int k = 0; k < 7; ++k) q[k] += (1.0 - std::pow(0.98, issued)) * (qprior[k] - q[k]);
+        rnd += issued;
+        if (!forced) {  // a guard step is not a stretch without drafts: the width estimates stay as they are
+          idle += issued;
+          for (int k = 0; k < 7; ++k) q[k] += (1.0 - std::pow(0.98, issued)) * (qprior[k] - q[k]);
+        }
         if (issued > pushed) {  // the last step fed the final token (a stop or token maxn): its logits are nextlog
           nextlog.assign(lg, lg + VOCAB);
           break;
@@ -2421,7 +2729,7 @@ struct Engine {
       id<MTLCommandBuffer> cbd = [queue commandBufferWithUnretainedReferences];
       // The drafter's context is updated lazily: rounds without drafts leave their captured rows pending in dfCapP
       // (contiguous from inj_pos) and the next drafting round enters them all, 8 rows per matmul instead of 1.
-      const bool dfd = nd > 0 && !use_m;  // a DFlash draft this round
+      const bool dfd = nd > 0 && !use_m && !pl;  // a DFlash draft this round
       id<MTLCommandBuffer> cbm = nil;     // DFlash probe round: MTP entries and shadow draft
       if (probing && !use_m && pend) {
         cbm = [queue commandBufferWithUnretainedReferences];
@@ -2442,7 +2750,9 @@ struct Engine {
       id<MTLCommandBuffer> cb = split ? [queue commandBufferWithUnretainedReferences] : cbd;
       if (!inj_n) inj_pos = pos + fed;
       df_from = inj_pos; df_dst = dfCapP;  // verify rows land after the pending ones
-      encode_pass(cb, 1 + nd, pos + fed, 0, false, 0, 1, true, true);
+      // fast mode: drafting rounds verify through the batched kernels (lossy); MTP probe rounds (auto) stay exact
+      if (fast_vp && nd > 0 && !mk) encode_verify_p(cb, 1 + nd, pos + fed, 1);
+      else encode_pass(cb, 1 + nd, pos + fed, 0, false, 0, 1, true, true);
       df_from = INT_MAX;
       if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * HCD * 2); end(); }
       [cb commit];
@@ -2455,7 +2765,7 @@ struct Engine {
       ++gs.passes;
       const int* va = (const int*)amax.contents + 8;  // the verify pass's argmax per row
       int n = 0;
-      while (n < nd && va[n] == ti[1 + n]) ++n;
+      while (n < nd && draft_ok(va, ti, lg, n)) { fast_relaxed += va[n] != ti[1 + n]; ++n; }
       ++rnd;
       if (cbm) {
         wait(cbm, "mtp");
@@ -2464,13 +2774,18 @@ struct Engine {
       }
       if (use_m) {
         pm_ms += (now_s() - tr0) * 1e3; ++pm_n; ++sh_n; sh_ok += n; df_mtp_rounds++;
+      } else if (pl) {  // prompt-lookup rounds stay out of the width estimates
+        ++pld_rounds; pld_drafted += nd; pld_accepted += n;
       } else {
         idle = nd ? 0 : idle + 1;
-        csum[nd] += (now_s() - tr0) * 1e3; ccnt[nd]++;  // wall ms of the round: GPU time plus the CPU sync gap
+        // wall ms of the round: GPU time plus the CPU sync gap. Not the first round (rnd 1 here): it carries the
+        // drafter's first-use cost (up to 2x a steady round on M5 Max), and as the only sample of width K it set dr
+        // and kept 8-bit DFlash on plain decode for most of a run (1.09 vs 2.65 tokens per round, code 2K)
+        if (rnd > 1) { csum[nd] += (now_s() - tr0) * 1e3; ccnt[nd]++; }
         if (probing && rnd > 3) { pd_ms += (now_s() - tr0) * 1e3; pd_tok += 1 + n; }  // not the first rounds
       }
       for (int k = 0; k < 7; ++k) {
-        if (use_m) break;
+        if (use_m || pl) break;
         if (k < nd && k <= n) q[k] += df_alpha * ((k < n ? 1.0 : 0.0) - q[k]);  // offered after k accepted drafts
         else q[k] += 0.02 * (qprior[k] - q[k]);
       }
@@ -2478,18 +2793,30 @@ struct Engine {
       gs.drafted += nd;
       for (int i = 0; i < nd; ++i) gs.drafted_at[i]++;
       for (int i = 0; i < n; ++i) gs.accepted_at[i]++;
-      int keep = n;
+      // fast mode near-tie guard: the first used row (0..n) whose top-2 gap is under tau ends the round before its token
+      int g = -1;
+      if (fast_guard > 0 && (fast_vp || ecap > 0) && nd > 0 && !mk && df_adapt)
+        for (int r = 0; r <= n; ++r) if (top2_gap(lg + (size_t)r * VOCAB) < (float)fast_guard) { g = r; break; }
+      int keep = g >= 0 ? g : n;
       bool stopped = false;
-      for (int i = 0; i < n; ++i) if (is_stop(ti[1 + i])) { keep = i + 1; stopped = true; break; }
+      for (int i = 0; i < keep; ++i) if (is_stop(ti[1 + i])) { keep = i + 1; stopped = true; break; }
       gs.accepted += keep;
       const double tnow = now_s();
       for (int i = 0; i < keep; ++i) { out.push_back(ti[1 + i]); gs.tok_t.push_back(tnow); }
-      const int m = 1 + keep;
+      // cut by the guard: the last kept draft stays unfed (rows 0..keep-1 are kept) and the next round is one exact
+      // decode step that feeds it and decides the token the fast pass was unsure of
+      const bool cut = g >= 0 && !stopped && (int)out.size() < maxn;
+      const int m = cut ? keep : 1 + keep;
       pending_commit = m;
       cur = (cur0 + m) % NSLOT;
       inj_n += m;
       fed += m;
       if (mk) { pend = m; ptok.assign(ti + 1, ti + 1 + keep); }
+      if (cut) {
+        ++fast_guarded; force_plain = 1;
+        if (stream_out(out, stop_at)) maxn = (int)out.size();
+        continue;
+      }
       if (stopped || (int)out.size() >= maxn) {
         if (stopped) stop_at = (int)out.size() - 1;
         nextlog.assign(lg + (size_t)(m - 1) * VOCAB, lg + (size_t)m * VOCAB);
@@ -2635,8 +2962,8 @@ struct Engine {
       ++gs.passes;
       const int* am = (const int*)amax.contents + 8;
       int n = 0, next = -1;
-      if (greedy) {
-        while (n < nd && am[n] == ti[1 + n]) ++n;
+      if (greedy) {  // fast_margin > 0 (--fast-accept): also keep a draft within the margin of the row's top logit
+        while (n < nd && draft_ok(am, ti, lg, n)) { fast_relaxed += am[n] != ti[1 + n]; ++n; }
         next = am[n];
       } else {
         for (; n < nd; ++n) {
@@ -2956,10 +3283,12 @@ static int tune_main(int argc, char** argv) {
   return 1;
 }
 
+#include "drafters.inc"
+
 static int serve_main(int argc, char** argv) {
   std::string model, mtpw, tune;
   int nsg = 0, ctx = 0, kv = 16;
-  bool nonax = false;
+  bool nonax = false, plain = false, quiet = false;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     auto nx = [&]() { if (i + 1 >= argc) die("missing value for %s", a.c_str()); return std::string(argv[++i]); };
@@ -2970,15 +3299,25 @@ static int serve_main(int argc, char** argv) {
     else if (a == "--mtp-weights") mtpw = nx();
     else if (a == "--no-nax") nonax = true;
     else if (a == "--tune") tune = nx();
+    else if (a == "--exact-plain" || a == "--no-fast-exact") plain = true;
+    else if (a == "--fast-exact") plain = false;
+    else if (a == "--quiet") quiet = true;
     else die("unknown arg %s", a.c_str());
   }
-  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--no-nax] [--tune FILE|off]");
+  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain] [--quiet] [--no-nax] [--tune FILE|off]");
+  // fast exact decoding (default): the MTP head found by find_drafters (src/drafters.inc) unless given, and MTP drafts
+  // for every generate that asks for neither `mtp` nor `spec`; --exact-plain: plain decoding unless asked
+  if (mtpw.empty() && !plain) mtpw = find_drafters(model).mtp;
   apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
   Engine e;
   e.kvbits = kv;
   e.mtp_path = mtpw;
   if (nonax) e.nax_req = 0;
   e.init(model, nsg, ctx);
+  // MTP drafts per pass by default: 2 at 4 bits on M5 (tensor ops), else 1 (docs/design.md, fast exact mode)
+  const int mtp_dflt = plain || !e.has_mtp ? 0 : e.bits < 8 && e.nax ? 2 : 1;
+  if (!plain && !e.has_mtp && !quiet) drafter_hint();
+  if (e.has_mtp && !quiet) fprintf(stderr, "[eryth] MTP head %s; default drafts per pass %d\n", mtpw.c_str(), mtp_dflt);
   double tw = now_s();
   page_in(e);
   fprintf(stderr, "[eryth] weights paged in %.2fs; serving (ctx %d)\n", now_s() - tw, e.maxctx);
@@ -3038,10 +3377,10 @@ static int serve_main(int argc, char** argv) {
         for (size_t i = 0; i < e.snaps.size(); ++i) { if (i) sn += ","; sn += jstr(e.snaps[i].name); }
         sn += "]";
         snprintf(buf, sizeof(buf), "{\"ok\": true, \"model\": %s, \"bits\": %d, \"vocab\": %d, \"ctx\": %d, \"n_tokens\": %d, "
-                 "\"kv_bits\": %d, \"bk_bits\": %d, \"kv_bytes_per_token\": %zu, \"nax\": %s, \"mtp\": %s, "
+                 "\"kv_bits\": %d, \"bk_bits\": %d, \"kv_bytes_per_token\": %zu, \"nax\": %s, \"mtp\": %s, \"mtp_default\": %d, "
                  "\"protocol\": 1, \"stream\": true, \"gpu_alloc_bytes\": %zu, \"snapshot_budget_bytes\": %zu, \"snapshots\": ",
                  jstr(mname).c_str(), e.bits, VOCAB, e.maxctx, e.n_tokens, e.kvbits, e.bk8 ? 8 : 16, e.kv_bytes_per_token(),
-                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", (size_t)e.dev.currentAllocatedSize, e.snap_budget());
+                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", mtp_dflt, (size_t)e.dev.currentAllocatedSize, e.snap_budget());
         reply = buf + sn + "}";
       } else if (cmd == "reset") {
         e.flush_commit();
@@ -3091,7 +3430,8 @@ static int serve_main(int argc, char** argv) {
           p.seed = sd >= 0 ? (uint64_t)sd : (uint64_t)std::random_device{}();
           int maxn = (int)inum("max_tokens", 256, 0, INT32_MAX);
           bool hit = false;
-          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", 0, 0, 3);
+          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", -1, 0, 3);
+          if (mtp < 0) mtp = spec > 0 ? 0 : mtp_dflt;  // not asked: the default (fast exact) unless prompt lookup is
           p.top_k = (int)inum("top_k", 0, 0, INT32_MAX);
           std::vector<int> stop_ids = ints("stop_ids");
           if (!(p.temperature >= 0.f) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p >= 0.f && p.min_p <= 1.f)) {
@@ -3348,12 +3688,15 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
   if (argc > 1 && std::string(argv[1]) == "chip") { printf("%s\n", chip_json(chip_info()).c_str()); return 0; }
   if (argc > 1 && std::string(argv[1]) == "tune") return tune_main(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "drafters") return drafters_main(argc, argv);
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;
     std::string draft_test, ref_tokens, results_path, tag;  // "FILE" (drafts are the true tokens) or "FILE:wrong" (drafts always wrong)
     std::string mtpw, tune, dfdir;
     int dfk = -1, dfauto = 0;
+    int fast = 0, fastx = 1, fastvp = -1, tfw = 8, fastecap = -1, fastrs = -1, fastpu = -1, fasthead = -1, fastmvh = -1, fastpld = -1; double fastacc = -1, fastguard = -1;
+    std::string tf_path, tf_out;  // --tf: teacher-force these ids after the prompt, logits of every row to --tf-out
     int gen = 128, spec = 0, nsg = 0, ctx = 32768, warmup = 1024, kv = 16, mtpk = 0, vbench = 0;
     bool bw = false, quiet = false, prof = false, nonax = false;
     for (int i = 1; i < argc; ++i) {
@@ -3369,6 +3712,22 @@ int main(int argc, char** argv) {
       else if (a == "--df") dfk = atoi(nx().c_str());
       else if (a == "--draft") { std::string v = nx(); if (v != "auto") die("--draft: only 'auto'"); dfauto = 1; }
       else if (a == "--draft-test") draft_test = nx();
+      else if (a == "--fast-exact") fastx = 1;  // the default since 0.2.2
+      else if (a == "--exact-plain" || a == "--no-fast-exact") fastx = 0;
+      else if (a == "--fast-verify") fastvp = atoi(nx().c_str());
+      else if (a == "--fast-accept") fastacc = atof(nx().c_str());
+      else if (a == "--fast-guard") fastguard = atof(nx().c_str());
+      else if (a == "--fast-ecap") fastecap = atoi(nx().c_str());
+      else if (a == "--fast-rsplit") fastrs = atoi(nx().c_str());
+      else if (a == "--fast-puniq") fastpu = atoi(nx().c_str());
+      else if (a == "--fast-head") fasthead = atoi(nx().c_str());
+      else if (a == "--fast-mvh") fastmvh = atoi(nx().c_str());
+      else if (a == "--fast-pld") fastpld = atoi(nx().c_str());
+      else if (a == "--fast-pld-k") setenv("QW_PLDK", nx().c_str(), 1);
+      else if (a == "--fast-head-delta") setenv("QW_FHDELTA", nx().c_str(), 1);
+      else if (a == "--tf") tf_path = nx();
+      else if (a == "--tf-out") tf_out = nx();
+      else if (a == "--tf-width") tfw = atoi(nx().c_str());
       else if (a == "--ref-tokens") ref_tokens = nx();
       else if (a == "--results") results_path = nx();
       else if (a == "--tag") tag = nx();
@@ -3390,8 +3749,8 @@ int main(int argc, char** argv) {
     }
     if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--ctx N] [--spec K] [--mtp K --mtp-weights FILE]\n"
                            "  [--dflash DIR [--df K] [--draft auto]] [--nsg N] [--kv 8|16] [--out FILE] [--dump-logits FILE]\n"
-                           "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off]\n"
-                           "  eryth serve ... | eryth chip | eryth tune --model DIR [autotune.py args]");
+                           "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--exact-plain] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
+                           "  eryth serve ... | eryth chip | eryth tune --model DIR [autotune.py args] | eryth drafters --model DIR");
     if (mtpk > 0 && mtpw.empty()) die("--mtp K needs --mtp-weights FILE (tools/mtp_extract.py)");
     if (mtpk > 3) die("--mtp max 3 (verify passes of up to 4 tokens)");
     if (mtpk > 0 && spec > 0) die("--mtp and --spec are exclusive");
@@ -3400,10 +3759,48 @@ int main(int argc, char** argv) {
     apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
     Engine e;
     e.kvbits = kv;
+    // lossy knobs (off; not in any preset): batched verify of DFlash drafts (--fast-verify / QW_FASTVP), relaxed
+    // acceptance (--fast-accept / QW_FASTACC). `fast` stays 0: the lossy --fast preset is not in this release.
+    // batched prefill-kernel verify: off in the preset (1-row 28-36 ms vs 5-8 ms exact; dispatch-bound)
+    if (fastvp >= 0) e.fast_vp = fastvp;
+    if (fast || fastacc >= 0) e.fast_margin = fastacc >= 0 ? fastacc : 0.0;
+    if (fast || fastguard >= 0) e.fast_guard = fastguard >= 0 ? fastguard : 0.0;
+    // exact speedups (same tokens and logits): row split of hc_pre/hc_post/out_inject, parallel unique-expert list
+    // --fast-exact: only levers whose tokens equal plain greedy decoding by construction (docs/design.md):
+    // row split, parallel unique list, MTP chain of 2 at 4 bits on M5
+    if (fast || fastx || fastrs >= 0) e.rsplit = fastrs >= 0 ? fastrs : 1;
+    if (fast || fastx || fastpu >= 0) e.puniq = fastpu >= 0 ? fastpu : 1;
+    // lossy: drop lone low-weight experts of draft rows in verify passes (thousandths of the routing weight)
+    if (fast || fastecap >= 0) e.ecap = fastecap >= 0 ? fastecap : 0;
+    // the certified head (--fast-head 2) is exact but not in --fast-exact: its worst-case bound covered the whole vocab
+    if (fast || fastx || fasthead >= 0) e.fhead = fasthead >= 0 ? fasthead : fastx ? 0 : 1;
+    if (fast || fastmvh >= 0) e.mvh = fastmvh >= 0 ? fastmvh : 0;
+    if (fast || fastpld >= 0) e.pld_n = fastpld >= 0 ? fastpld : 0;
+    if (getenv("QW_FHDELTA")) e.fh_delta = atof(getenv("QW_FHDELTA"));
+    // fast exact decoding (default): drafter weights not given are looked up (find_drafters, src/drafters.inc), but only
+    // what the drafter rule below would use: at 4 bits the MTP head (DFlash only without one), at 8 bits DFlash (the
+    // MTP head only without one); each costs GPU memory, so context. --exact-plain loads only what is given and drafts
+    // only when asked (--mtp K, --df K).
+    // Diagnostic runs (logit or layer dumps, profiles, verify benches, teacher forcing, probes, draft tests, --bw) look
+    // nothing up: they measure or dump the plain pass, and the logit dump is written by the plain loop only.
+    const bool diag = !dump_logits.empty() || !dump_layers.empty() || prof || vbench > 0 || !tf_path.empty() || probe >= 0 ||
+                      !draft_test.empty() || bw;
+    bool df_found = false;
+    if (fastx && spec == 0 && !diag && (mtpw.empty() || dfdir.empty())) {
+      DrafterPaths d = find_drafters(model);
+      const int mb = model_bits(model, false);
+      if (mtpw.empty() && dfk < 0 && !(mb == 8 && dfdir.empty() && !d.dflash.empty() && mtpk == 0)) mtpw = d.mtp;
+      if (dfdir.empty() && mtpk == 0 && !(mb < 8 && !mtpw.empty())) { dfdir = d.dflash; df_found = !dfdir.empty(); }
+    }
     e.mtp_path = mtpw;
     e.df_path = dfdir;
     if (nonax) e.nax_req = 0;
     e.init(model, nsg, ctx);
+    if (e.fhead == 2 && (e.dx & 0x800000)) {  // head_cert rescores with lm_head's mv path, not the tiled one
+      fprintf(stderr, "[eryth] certified head: this tune uses the tiled lm_head (DX 0x800000), so the exact head\n");
+      e.fhead = 0;
+    }
+    if (e.fhead) e.fhead_build();
     if (bw) { bw_test(e); if (ids_path.empty()) return 0; }
     std::vector<int> prompt = read_ids(ids_path);
     if ((long)prompt.size() + gen + 8 > e.maxctx) die("prompt %zu + gen %d exceeds the context %d", prompt.size(), gen, e.maxctx);
@@ -3452,18 +3849,32 @@ int main(int argc, char** argv) {
     std::string prefill_path = (e.prefill_mode == 2 || (e.prefill_mode == 0 && (int)prompt.size() >= e.PMIN)) &&
                                !e.dump_layers && e.probe_layer < 0 ? "batched" : "chunk8";
     double t0 = now_s();
-    if (e.has_df) e.df_k = dfk < 0 ? std::min(3, e.df_B - 1) : dfk;  // default 3: wider drafts did not pay on M5 Max
+    if (e.has_df) e.df_k = dfk < 0 ? (fastx ? std::min(3, e.df_B - 1) : 0) : dfk;  // default 3: wider did not pay on M5 Max
+    // a DFlash drafter found (not named) for a 4-bit model on a GPU without tensor ops, and no MTP head: plain decoding,
+    // which was faster (M4 Max, canon 2K: 165 vs 150 tok/s with DFlash; presets record)
+    if (df_found && dfk < 0 && e.bits < 8 && !e.nax && !e.has_mtp) e.df_k = 0;
+    if (e.has_df && dfk < 0 && (fast || e.fast_vp)) e.df_k = std::min(getenv("QW_FASTK") ? atoi(getenv("QW_FASTK")) : (e.fast_vp ? 7 : 3), e.df_B - 1);
+    if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet) drafter_hint();
     if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
     e.df_auto = dfauto;
     // Both drafters loaded, no width or mode asked for: 8-bit drafts with DFlash (adaptive), 4-bit with MTP, 1 token.
     // On M5 Max that rule was within 3% of the better of the two in 14 of 18 cells and above --draft auto's probe
     // (geomean 137.7 vs 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4; docs/design.md).
     const char* draft_choice = dfauto ? "auto" : "explicit";
-    if (e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0) {
-      if (e.bits < 8) { mtpk = 1; e.df_k = 0; draft_choice = "rule-mtp1"; }
+    if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
+      // --fast / --fast-exact at 4 bits on M5 (tensor ops): a chain of 2 MTP drafts (cheaper verify rows made 2 pay:
+      // 228 vs 221 tok/s for 1, 204 for 3, M5 Max canon 2K); on M4 Pro a chain of 2 lost (106 vs 116 tok/s, 2K)
+      // (docs/design.md, fast exact mode)
+      const bool m2 = (fast || fastx) && e.nax;
+      if (e.bits < 8) { mtpk = m2 ? 2 : 1; e.df_k = 0; draft_choice = m2 ? "rule-mtp2" : "rule-mtp1"; }
       else draft_choice = "rule-dflash";
+    } else if (fastx && e.has_mtp && !e.has_df && mtpk == 0 && spec == 0) {  // MTP head only: the same chain lengths
+      mtpk = (e.bits < 8 && e.nax) ? 2 : 1;
+      draft_choice = mtpk == 2 ? "rule-mtp2" : "rule-mtp1";
+    } else if (fastx && e.has_df && !e.has_mtp && dfk < 0 && !dfauto && spec == 0) {  // DFlash only, width not asked for
+      draft_choice = e.df_k > 0 ? "rule-dflash" : "rule-plain";
     }
-    int first = e.prefill(prompt, 0, fl != nullptr || mtpk > 0 || vbench > 0 || e.df_k > 0);
+    int first = e.prefill(prompt, 0, fl != nullptr || mtpk > 0 || vbench > 0 || e.df_k > 0 || !tf_path.empty());
     double t1 = now_s();
     e.dump_layers = false;
     if (!dump_layers.empty()) {
@@ -3485,6 +3896,11 @@ int main(int argc, char** argv) {
       int pn = getenv("QW_PROFN") ? atoi(getenv("QW_PROFN")) : 2;  // nt=1 profile passes (the first is a warm-up)
       for (int k = 0; k < pn; ++k) e.profile_pass(1, (int)prompt.size());
       if (!getenv("QW_PROFN")) for (int k = 2; k <= (getenv("QW_PROFK") ? atoi(getenv("QW_PROFK")) : 4); ++k) e.profile_pass(k, (int)prompt.size());
+      if (getenv("QW_PROFVP"))  // fast verify passes of 1, 4 and 8 rows (the first a warm-up)
+        for (int k : {1, 1, 4, 8}) {
+          e.pending_commit = 0;
+          e.profile_run([&](id<MTLCommandBuffer> cb) { e.encode_verify_p(cb, k, (int)prompt.size(), 1); }, "fast verify", k, (int)prompt.size());
+        }
       if (e.has_df) {  // drafter: a draft pass of 1, 2, 3, 7 tokens after the prompt (first one a warm-up), entering 3 rows
         ((int*)e.tok_in.contents)[0] = prompt.back();
         for (int nd : {2, 1, 2, 3, 7})
@@ -3511,6 +3927,7 @@ int main(int argc, char** argv) {
       std::string rows_ms = "{", rows_u = "{", rows_x = "{";
       double ms1 = 0;
       const int widths[] = {1, 2, 3, 4, 5, 6, 7, 8, 16};
+      int agree_n = 0, agree_ok = 0;
       for (int w : widths) {
         std::vector<double> t;
         double usum = 0; int un = 0;
@@ -3521,10 +3938,13 @@ int main(int argc, char** argv) {
             memcpy(e.tok_in.contents, cont.data() + 8 * h, c * 4);
             const int cur0 = e.cur;
             id<MTLCommandBuffer> cb = [e.queue commandBuffer];
-            e.encode_pass(cb, c, pos + 8 * h, 0, false, 0, 1, true, true);
+            if (e.fast_vp) e.encode_verify_p(cb, c, pos + 8 * h, 1);  // --fast: the batched verify pass
+            else e.encode_pass(cb, c, pos + 8 * h, 0, false, 0, 1, true, true);
             [cb commit];
             e.wait_ok(cb, "verify bench");
             g += cb.GPUEndTime - cb.GPUStartTime;
+            if (r == vbench)  // rows whose argmax is the greedy continuation's next token (all of them when exact)
+              for (int t = 0; t < c && 8 * h + t + 1 < (int)cont.size(); ++t) { agree_n++; agree_ok += ((const int*)e.amax.contents)[8 + t] == cont[8 * h + t + 1]; }
             if (r == vbench && h == 0) {  // u(nt) of the first pass: route records of the 40 MoE layers
               for (int li = 0; li < NLAYER; ++li) { usum += *(const int*)((const char*)e.route.contents + (size_t)li * ROUTE_STRIDE + 544); ++un; }
             }
@@ -3541,7 +3961,8 @@ int main(int argc, char** argv) {
         snprintf(b, sizeof(b), "%s\"%d\": %.3f", w == 1 ? "" : ", ", w, ms); rows_ms += b;
         snprintf(b, sizeof(b), "%s\"%d\": %.2f", w == 1 ? "" : ", ", w, un ? usum / un : 0.0); rows_u += b;
         snprintf(b, sizeof(b), "%s\"%d\": %.3f", w == 1 ? "" : ", ", w, ms / ms1); rows_x += b;
-        fprintf(stderr, "[verify] nt %2d: %.3f ms (%.2fx nt=1), u %.1f experts/layer\n", w, ms, ms / ms1, un ? usum / un : 0.0);
+        fprintf(stderr, "[verify] nt %2d: %.3f ms (%.2fx nt=1), u %.1f experts/layer, rows = greedy %d/%d\n", w, ms, ms / ms1,
+                un ? usum / un : 0.0, agree_ok, agree_n);
       }
       rows_ms += "}"; rows_u += "}"; rows_x += "}";
       char host[256] = {0}; gethostname(host, sizeof(host) - 1);
@@ -3552,16 +3973,61 @@ int main(int argc, char** argv) {
                "{\"run_id\": \"eryth-verify-%ld-%d\", \"ts\": \"%s\", \"kind\": \"eryth-verify\", \"machine\": %s, \"gpu\": %s, "
                "\"bits\": %d, \"nsg\": %d, \"ids\": %s, \"tag\": %s, \"prompt\": %zu, \"ctx\": %d, \"kv_bits\": %d, \"nax\": %s, "
                "\"gpu_arch\": %s, \"reps\": %d, \"prefill_tps\": %.2f, \"gpu_ms_by_nt\": %s, \"x_nt1_by_nt\": %s, "
-               "\"experts_per_layer_by_nt\": %s, \"note\": \"smode-0 verify pass at the prompt end, median GPU time; "
-               "rows = the engine's greedy continuation; 16 = two chained passes of 8\"}",
+               "\"experts_per_layer_by_nt\": %s, \"fast_verify\": %d, \"rows_eq_greedy\": [%d, %d], \"note\": \"smode-0 verify pass at the prompt end, median GPU time; "
+               "rows = the engine's greedy continuation; 16 = two chained passes of 8; fast_verify: experts_per_layer not "
+               "recorded (the batched route records are elsewhere)\"}",
                (long)now_t, (int)getpid(), ts, jstr(host).c_str(), jstr(e.dev.name.UTF8String).c_str(), e.bits, e.nsg,
                jstr(ids_base).c_str(), jstr(tag).c_str(), prompt.size(), e.maxctx, e.kvbits, e.nax ? "true" : "false",
-               jstr(e.gpu_arch).c_str(), vbench, prompt.size() / (t1 - t0), rows_ms.c_str(), rows_x.c_str(), rows_u.c_str());
+               jstr(e.gpu_arch).c_str(), vbench, prompt.size() / (t1 - t0), rows_ms.c_str(), rows_x.c_str(), rows_u.c_str(),
+               e.fast_vp, agree_ok, agree_n);
       printf("%s\n", row);
       if (!results_path.empty() && results_path != "-") {
         FILE* rf = fopen(results_path.c_str(), "a");
         if (rf) { fprintf(rf, "%s\n", row); fclose(rf); }
       }
+      return 0;
+    }
+    if (!tf_path.empty()) {
+      // Teacher forcing (quality checks of fast mode): the ids in --tf follow the prompt. Row i of --tf-out holds the
+      // logits that predict tf[i]: row 0 from the prefill, the others from passes of --tf-width rows fed tf[0..n-2],
+      // every row kept. With fast verify (--fast / --fast-verify 1) the passes are fast verify passes, else decode
+      // verify passes (equal to sequential decode). Format as tools race_quality.py ref.fvk: uint32 0x314B5646,
+      // uint32 vocab, then float32 rows.
+      std::vector<int> tf = read_ids(tf_path);
+      if (tf.empty() || tf_out.empty()) die("--tf needs ids and --tf-out FILE");
+      if (tfw < 1 || tfw > NTMAX) die("--tf-width must be 1..%d", NTMAX);
+      if ((long)prompt.size() + (long)tf.size() + 8 > e.maxctx) die("--tf: prompt + %zu ids exceed the context", tf.size());
+      FILE* f = fopen(tf_out.c_str(), "wb");
+      if (!f) die("--tf-out %s: %s", tf_out.c_str(), strerror(errno));
+      const uint32_t hdr[2] = {0x314B5646u, (uint32_t)VOCAB};
+      fwrite(hdr, 4, 2, f);
+      fwrite((const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB, 4, VOCAB, f);
+      int tpos = (int)prompt.size(), rows = 1, passes = 0, top1 = (int)(Engine::argmax_first((const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB) == tf[0]);
+      e.pending_commit = 0;
+      double g = 0, tt0 = now_s();
+      for (size_t i = 0; i + 1 < tf.size();) {
+        const int c = (int)std::min((size_t)tfw, tf.size() - 1 - i);
+        memcpy(e.tok_in.contents, tf.data() + i, c * 4);
+        const int cur0 = e.cur;
+        id<MTLCommandBuffer> cb = [e.queue commandBuffer];
+        if (e.fast_vp) e.encode_verify_p(cb, c, tpos, 1);
+        else e.encode_pass(cb, c, tpos, 0, false, 0, 1, true, true);
+        [cb commit];
+        Engine::wait_ok(cb, "teacher forcing");
+        g += cb.GPUEndTime - cb.GPUStartTime;
+        const float* lg = (const float*)e.logits.contents;
+        fwrite(lg, 4, (size_t)c * VOCAB, f);
+        for (int r = 0; r < c; ++r) top1 += ((const int*)e.amax.contents)[8 + r] == tf[i + 1 + r];
+        e.pending_commit = c; e.cur = (cur0 + c) % NSLOT;
+        tpos += c; rows += c; i += c; ++passes;
+      }
+      fclose(f);
+      printf("{\"kind\": \"eryth-tf\", \"ids\": %s, \"tf\": %s, \"prompt\": %zu, \"rows\": %d, \"width\": %d, "
+             "\"fast_verify\": %d, \"kv_bits\": %d, \"bits\": %d, \"top1_eq_tf\": %d, \"passes\": %d, \"gpu_ms_per_pass\": %.3f, "
+             "\"s\": %.2f, \"gpu\": %s}\n",
+             jstr(ids_path.substr(ids_path.find_last_of('/') + 1)).c_str(), jstr(tf_path.substr(tf_path.find_last_of('/') + 1)).c_str(),
+             prompt.size(), rows, tfw, e.fast_vp, e.kvbits, e.bits, top1, passes, passes ? 1e3 * g / passes : 0.0,
+             now_s() - tt0, jstr(e.dev.name.UTF8String).c_str());
       return 0;
     }
     std::vector<int> out = {first};
@@ -3742,7 +4208,7 @@ int main(int argc, char** argv) {
                da.c_str(), aa.c_str(), vn.c_str(), vm.c_str(), rounds ? 1e3 * g.gpu_draft_s / rounds : 0.0,
                rounds ? 1e3 * g.gpu_verify_s / rounds : 0.0, e.mtp_wrong);
       srow = srow.substr(0, srow.size() - 1) + b2;
-      if (e.has_df && e.df_k == 0) {  // drafter loaded, MTP chosen (draft rule)
+      if (e.df_k == 0) {  // MTP drafts: given (explicit) or chosen by the draft rule
         srow = srow.substr(0, srow.size() - 1) + ", \"draft_choice\": \"" + draft_choice + "\"}";
       }
       if (e.df_k > 0) {
@@ -3757,6 +4223,22 @@ int main(int argc, char** argv) {
                  e.df_auto_rate[0], e.df_auto_rate[1], e.df_autop, draft_choice);
         srow = srow.substr(0, srow.size() - 1) + b3;
       }
+    } else if (!strcmp(draft_choice, "rule-plain")) {  // a drafter was found but the rule decodes plainly
+      srow = srow.substr(0, srow.size() - 1) + ", \"draft_choice\": \"rule-plain\"}";
+    }
+    {  // fast mode knobs (docs/design.md, fast exact mode); all off/zero on the exact path
+      char bf[768];
+      snprintf(bf, sizeof(bf), ", \"fast\": %d, \"fast_verify\": %d, \"fast_accept\": %.4f, \"fast_relaxed\": %d, \"fast_slope\": %.3f, "
+               "\"fast_guard\": %.4f, \"fast_guarded\": %d, \"rsplit\": %d, \"puniq\": %d, \"ecap\": %d, \"fast_head\": %d, "
+               "\"fast_exact\": %d, \"fh_delta\": %.3f, \"fh_rows\": %u, \"fh_cand_mean\": %.2f, \"fh_cand_max\": %u, \"fh_overflow\": %u, \"fh_build_s\": %.2f, \"mvh\": %d, "
+               "\"pld\": %d, \"pld_k\": %d, \"pld_rounds\": %d, \"pld_drafted\": %d, \"pld_accepted\": %d}",
+               fast, e.fast_vp, e.fast_margin, e.fast_relaxed, e.fast_slope, e.fast_guard, e.fast_guarded, e.rsplit, e.puniq, e.ecap,
+               e.fhead, fastx, e.fhead == 1 ? e.fh_delta : 0.0, e.fhStats ? ((uint32_t*)e.fhStats.contents)[0] : 0u,
+               e.fhStats && ((uint32_t*)e.fhStats.contents)[0] ? (double)((uint32_t*)e.fhStats.contents)[1] / ((uint32_t*)e.fhStats.contents)[0] : 0.0,
+               e.fhStats ? ((uint32_t*)e.fhStats.contents)[3] : 0u,
+               e.fhStats ? ((uint32_t*)e.fhStats.contents)[2] : 0u, e.fh_build_s, e.mvh,
+               e.pld_n, e.pld_n ? e.pld_k : 0, e.pld_rounds, e.pld_drafted, e.pld_accepted);
+      srow = srow.substr(0, srow.size() - 1) + bf;
     }
     printf("%s\n", srow.c_str());
     if (results_path.empty()) {

@@ -39,8 +39,8 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 
 | weights | publisher | license | used for |
 |---|---|---|---|
-| [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), revision `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` | RadixArk | Apache-2.0 | `--dflash DIR`: the DFlash 2 block drafter (5 layers, block of 8). eryth quantizes its linears at load. |
-| `mtp.*` tensors of the original checkpoint, [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Qwen | Apache-2.0 | `--mtp-weights FILE`: the multi-token-prediction head. `tools/mtp_extract.py` reads only these tensors and writes them in the MLX layout. |
+| [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), revision `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` | RadixArk | Apache-2.0 | `--dflash DIR`, or found where `eryth drafters --with-dflash` downloads it: the DFlash 2 block drafter (5 layers, block of 8). eryth quantizes its linears at load. |
+| `mtp.*` tensors of the original checkpoint, [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Qwen | Apache-2.0 | `--mtp-weights FILE`, or found where `eryth drafters` writes it: the multi-token-prediction head. `eryth drafters` (and `tools/mtp_extract.py`) read only these tensors and write them in the MLX layout, on the user's Mac. |
 | MLX conversions of Qwen4-35B-A3B (for example mlx-community's 4-bit and 8-bit) | their publishers | the model's license | the model itself |
 
 The canonical benchmark prompts (`tools/prompts.py`, `tools/df_prompts.py`) are built from public-domain books of the

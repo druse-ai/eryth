@@ -176,6 +176,91 @@ tapped target layers (19, 23, 27, 31, 35). It is greedy only, and in the CLI onl
   thinking block, so `tools/df_prompts.py` also cuts two raw continuations from the same pinned sources (CPython code
   and a PG-19 novel, no chat template) at 2K, 16K and 64K; their hashes are in `tools/prompt_set/df_manifest.json`.
 
+## Fast exact decoding (the default)
+
+Since 0.2.2 eryth decodes in fast exact mode by default: it uses only levers whose tokens equal plain greedy decoding
+by construction, and it drafts whenever it has drafter weights. `--exact-plain` (alias `--no-fast-exact`) turns
+drafting off; `--fast-exact`, the 0.2.1 flag, is accepted and changes nothing.
+
+- **Where the drafters come from.** Given on the command line (`--mtp-weights FILE`, `--dflash DIR`), or found in
+  the model dir's subdirectories, then in `~/.cache/eryth` (`$ERYTH_CACHE`) and its subdirectories: an MTP head is a
+  `.safetensors` file with `mtp.fc_embedding.weight` whose metadata gives the model's bits, a DFlash drafter a dir
+  with `model.safetensors` and a `config.json` that has `dflash_config`. Only what the drafter rule uses is loaded
+  (each costs GPU memory, so context): at 4 bits the MTP head (DFlash only without one), at 8 bits DFlash (the MTP
+  head only without one). With `--exact-plain` nothing is looked up. `eryth drafters --model DIR --list` prints
+  what the lookup finds for a model.
+- **`eryth drafters --model DIR [--with-dflash]`** makes them on the user's Mac, no Python: the 31 `mtp.*` tensors
+  of `Qwen/Qwen4-35B-A3B` (revision c93e56b8) by HTTP range requests (1.7 GB bf16), quantized to the model's bits
+  with MLX's affine scheme (group 64) in the layout `tools/mtp_extract.py` writes, into
+  `~/.cache/eryth/mtp/qwen4-35b-a3b-mtp-<bits>bit.safetensors`; the file gets that name only once the SHA-256 over
+  its tensors equals that of `tools/mtp_extract.py`'s output. `--with-dflash` adds every file of
+  `RadixArk/Qwen4-35B-A3B-Dflash2` at revision 162f0a55 in `~/.cache/eryth/dflash2/`, each checked by size and
+  SHA-256. We do not redistribute either.
+- **Without drafter weights** eryth prints one line to stderr (`--quiet` silences it) and decodes plain:
+  `eryth: no drafter weights found; eryth drafters --model DIR makes decoding ~20% faster with identical output`.
+- **The drafter rule** (no `--mtp K`, `--df K` or `--draft auto` given):
+  - both drafters: DFlash at 8 bits; at 4 bits a chain of 2 MTP drafts on GPUs with tensor ops (M5 and later), one
+    MTP draft elsewhere (on an M4 Pro a chain of 2 lost to a chain of 1, because verify rows cost more there);
+  - the MTP head only: the same MTP chain lengths, at both bit widths;
+  - DFlash only: DFlash, adaptive width up to 3; but a DFlash drafter that was found (not named) with a 4-bit model
+    on a GPU without tensor ops gives plain decoding, which was faster there (M4 Max, canon 2K: 165 vs 150 tok/s).
+- **Serve mode and the server.** `eryth serve` loads the MTP head it finds and drafts with it in every `generate`
+  that has neither `mtp` nor `spec` (2 per pass at 4 bits on M5, else 1; `info` reports it as `mtp_default`).
+  `"mtp": 0` asks for plain decoding. `eryth server` runs the engine that way; `eryth server --exact-plain` passes
+  `--exact-plain` to it. Greedy output is the plain greedy output; sampled output follows the model's distribution,
+  but a seed can give different tokens than plain sampling with that seed.
+- Prompt lookup (`--spec K`) is not combined with the default drafting: with `--spec`, nothing is looked up. Neither
+  do diagnostic runs (`--dump-logits`, `--dump-layers`, `--profile`, `--verify-bench`, `--tf`, `--probe`,
+  `--draft-test`, `--bw`): they measure or dump the plain pass.
+
+Two of its levers are on by default in every mode since 0.2.2, because they change no arithmetic and plain 1-token
+decode stayed the same within noise:
+- **Row split** (`QW_RSPLIT`, `--fast-rsplit 0|1`). A verify pass of nt rows runs hc_pre, hc_post and out_inject as
+  nt threadgroup rows of the 1-row kernel (grid y), instead of one nt-row kernel.
+  - Exact: the decode kernels are row-invariant, so each token row runs the same instructions in the same order
+    whatever nt is. This is the property that makes verify equal sequential decode.
+  - Why it helps: these kernels do per-row work in few threadgroups, and the split spreads that work over the GPU.
+    Verify passes get 5-10% cheaper.
+- **Parallel unique-expert list** (`QW_PUNIQ`, `--fast-puniq 0|1`). For nt > 1, all threads build the sorted list
+  of experts the pass's rows picked (flags per expert id, then a prefix sum), instead of one thread's insertion sort.
+  It is the same sorted set; only the order of work changes.
+
+`QW_RSPLIT=0` / `QW_PUNIQ=0` restore the previous kernels.
+
+Bug fixed in 0.2.2 (all paths). With the MTP head loaded, the prefill's MTP layer (`block_p` with layer index -1)
+read `df_slot_of[-1]`, outside the array, and could overwrite the DFlash drafter's captured context. Tokens were
+never affected, because drafts only decide what the verify pass checks. DFlash acceptance with `--mtp-weights` loaded
+was lower than it should have been, at 8 bits on code most of all.
+
+Fixed in 0.2.2: DFlash's adaptive width no longer counts the first drafting round in its cost model. That round
+carries the drafter's first-use cost (up to twice a steady round). As the only sample of the widest width, it could
+make every width look worse than plain decode for the rest of a run. 8-bit DFlash on code then ran at 1.1-2.3 tokens
+per round instead of 2.65, varying from run to run.
+
+Measurement tools:
+- `--tf IDS --tf-out FILE` teacher-forces IDS after the prompt and writes every row's logits (FVK1 format).
+  `tools/fvk_kl.py` turns that into full-vocabulary KL and top-1 agreement against a reference.
+- `tools/tok_agree.py` gives the first divergence and the positional agreement of an output against a reference.
+- `--verify-bench REPS` times verify passes of 1-8 and 16 rows (`rows_eq_greedy` checks them against sequential decode).
+- `--profile` times each kernel of the 1-row pass and of verify passes up to `QW_PROFK` rows (default 4).
+- `tools/metal_check.mm` compiles the kernels with given macros without loading a model.
+
+Opt-in knobs that are not exact are off and in no preset:
+- `--fast-accept M`: keep a draft within M logits of the row's top;
+- `--fast-head 1`: an approximate lm_head pre-pass;
+- `--fast-ecap`;
+- `--fast-verify`: batched verify through the prefill kernels;
+- `--fast-mvh`.
+
+`--fast-pld N` (prompt lookup in DFlash rounds) is exact but only wins on prose.
+
+The tiled verify path (8x8 simdgroup-matrix tiles at every row count, `QW_DX` bits 0x1000000 / 0x2000000) and the
+certified head (`--fast-head 2`) compile only with `-DERYTH_TILE=1`. Both are exact against their own plain greedy
+decode, but they lose end to end:
+- A tile costs about what the scalar kernel costs at 3-4 token rows, on M5 Max and M4 Pro alike. Today's drafters
+  accept 2-2.7 tokens per round, so the tile does not pay.
+- The certified head's worst-case bound made every vocabulary row a candidate.
+
 ## Batched prefill
 
 Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones, and the decode passes, use the

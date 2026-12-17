@@ -131,7 +131,7 @@ for d in $DEPTHS; do
   if has eryth; then
     extra=(); [[ -s $REF ]] && extra=(--ref-tokens "$REF")
     row eryth-$d ./build/eryth --model "$MLX" --ids "$IDS" --gen "$GEN" ${NSG:+--nsg $NSG} \
-      --ctx "$d" --kv "$KV" --warmup 1024 --out "$OUT/eryth_$d.txt" --quiet --results - \
+      --ctx "$d" --kv "$KV" --warmup 1024 --out "$OUT/eryth_$d.txt" --quiet --results - --exact-plain \
       --tag compare ${extra[@]+"${extra[@]}"}
   fi
   if has llamabench; then
