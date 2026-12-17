@@ -92,6 +92,38 @@ The two M5 Max runs part ways at the 10th generated token: the tensor ops change
 this model moves the logits by O(1) nats at depth (see "Prefill exactness" below), and mlx-vlm agrees with each of
 them equally often.
 
+## Checks of the 0.2.1 engine
+
+Run on 2026-12-17 on the 0.2.1 source. M4 Pro: MacBook Pro Mac16,7 (10P + 4E CPU, 20-core GPU), 48 GB, 273 GB/s
+rated, macOS 26.7.3, `iogpu.wired_limit_mb` 40960; 4-bit mlx-community weights (snapshot 8f55c01). M5 Max: Mac Studio
+Mac17,14 (6 Super + 12 Performance CPU cores, 40-core GPU), 128 GB, 614 GB/s rated, macOS 27.2, `iogpu.wired_limit_mb`
+122880; 8-bit mlx-community weights (snapshot b53e4e4), the DFlash 2 drafter at revision 162f0a55 and the 8-bit MTP
+head. Prompts: the 2K prompt of the canonical set (`ids_2048.txt`, 1,792 tokens) and the 2K code continuation of
+`tools/df_prompts.py` (`code_2048.txt`, 1,792 tokens; both tools rebuilt the files with the hashes in
+`tools/prompt_set/`). Pass/fail and agreement checks; no speed from these runs is published.
+
+| check | tool | machine | result |
+|---|---|---|---|
+| greedy tokens and top-5 logit dumps, 128 steps, against the 0.2.0 engine (every decode change since is meant to be bit-identical) | CLI `--out`, `--dump-logits` | M4 Pro | both files byte-identical |
+| greedy tokens teacher-forced through mlx-vlm 0.8.5 | `tools/check.sh` | M4 Pro | 123/128 agree, max logprob gap 0.75 (as 0.2.0) |
+| DFlash, adaptive width (default), 256 tokens, against plain greedy | `--dflash DIR --ref-tokens` | M5 Max | 256/256 on code and on the chat prompt |
+| DFlash with corrupted drafts (`QW_DF_WRONG=2`) | same | M5 Max | 256/256 on both |
+| default draft rule with both drafters loaded (8-bit: DFlash), and `--draft auto` | same, plus `--mtp-weights` | M5 Max | 256/256 on both prompts, both modes; the row records `draft_choice` `rule-dflash` and `auto` |
+| MTP drafts K = 1, 2, 3, forced-wrong drafts, head loaded but unused | `tools/mtp_check.sh`, 64 tokens | M4 Pro | all 7 runs: tokens identical to plain greedy |
+| serve mode, including streaming and MTP (as for 0.2.0) | `tools/serve_test.py --mtp-weights` | M4 Pro | 35/35 pass; split prefill max \|dlogprob\| 0; MTP sampling TV 0.013 (plain sampling 0.020) |
+| prompt cache: 5 batched splits and a restore vs one batched prefill | `tools/cache_exact_test.py` | M4 Pro | next-token logits byte-identical in all 5; snapshot budget and eviction pass |
+| CLI regression checks | `tools/cli_check.sh` | M4 Pro | 18/18 pass |
+| server tests on the mock engine, against this binary (new: `--mtp` and `--mtp-weights` reach the engine, draft counts in `timings`) | `server/setup.sh` | M4 Pro | 64 tests OK (1 skipped: needs an external harness) |
+| `eryth server` on the real engine: streaming, disconnect | `tools/stream_check.py` | M4 Pro | 6/6 pass |
+| `eryth server` on the real engine: tool-call round trip; fixed greedy chats streamed and not, then the same chats with `--mtp 2 --mtp-weights` | `server/smoke.py`, `server/chat_check.py --stream --against` | M4 Pro | pass; with MTP all 6 replies equal the plain server's (148 tokens drafted, 127 kept) |
+| the wheel: `uv build --wheel`, installed into a fresh venv | `eryth --version`, `python -m eryth --version` | M4 Pro | `eryth 0.2.1` from both |
+
+When they were made, the decode changes of 0.2.1 were also checked on an M4 Max: greedy tokens and top-5 logit
+dumps, 128 steps, byte-identical before and after each change at 2K, 16K and 64K, and with `--mtp 1`. DFlash was
+checked on the M5 Max at 2K, 16K and 64K, 4-bit and 8-bit, on the code, prose and chat prompts: 256/256 against plain
+in all 18 cells, with corrupted drafts too, and with the row-invariant tile matvec (`QW_DX` bit 0x800000) at fixed
+widths 3 and 7.
+
 ## Tensor-op prefill
 
 The tensor-op matmuls (M5 and later, `docs/design.md`) accumulate in fp32 with `relaxed_precision` off, from the
@@ -104,7 +136,8 @@ simdgroup-matrix path does (table above).
 
 A verify pass runs the same per-token arithmetic as a decode pass (`MTLMathModeSafe`, no reassociation, the same
 kernels for every number of tokens per pass), so greedy output with drafts is the plain greedy output bit for bit,
-whatever the drafts are: right, wrong, or from prompt lookup or the MTP head (table above). Sampled MTP uses
+whatever the drafts are: right, wrong, or from prompt lookup, the MTP head or the DFlash drafter (tables above and
+below). Sampled MTP uses
 speculative sampling (accept a draft with probability min(1, p/q), otherwise draw from max(0, p - q) renormalized),
 whose output is distributed as the model's own; `eryth selftest-spec` checks that step on synthetic distributions
 and `tools/serve_test.py` on the model.

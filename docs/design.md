@@ -5,6 +5,12 @@
 - **One command buffer per pass.** Nothing syncs on the CPU inside a token.
   - Plain decode keeps two passes in flight. Each pass reads its input token from the previous pass's GPU argmax.
   - About 460 dispatches per token at depth < 2k, about 480 with sparse attention.
+  - The CPU waits for a pass by polling the command buffer's status, yielding between polls (`QW_SPIN`, default 1),
+    instead of sleeping in `waitUntilCompleted`, as mometal does. With the CPU asleep the same kernels run slower,
+    presumably because the SoC lowers its fabric and memory clocks, and the decode kernels are mostly latency-bound
+    small matvecs. On an M4 Max (Mac16,6, 40-core GPU) a 2K decode pass took 6.70 ms of GPU time with the CPU asleep
+    and 6.01 ms polling: same kernels, same tokens. The cost is one CPU core while the GPU works. `QW_SPIN=0`
+    sleeps; waits longer than 50 ms (prefill chunks) sleep after the first 50 ms; `QW_SPIN=2` spins without that cap.
 - **Quantized matvec.** MLX-style affine dot:
   - x is prescaled by 16^-i (4-bit) or 256^-i (8-bit), so the masked, unshifted weight word multiplies directly.
   - The group scale and bias are applied once per 16 values.
@@ -44,10 +50,32 @@
   - 512: `idx_topk` keeps the keys in registers, skips the bits all keys share and picks bins in parallel (the same
     selection).
   - 4096: the gated norm is folded into `delta_step`: the last threadgroup of each head runs it.
+  - 0x20000: one-token routing by rank in one simdgroup: a bound from the 8th largest logit, compaction, then each
+    candidate's rank, instead of 8 sequential `simd_max` rounds and an insertion sort. Same experts, same order.
+  - 0x100000: `hc_pre` also writes the projection's SiLUs and injection gates once per token, for `hc_post`,
+    `out_inject` and `moe_down`, which recomputed them.
+  - 0x200000: `attn_decode` (bf16 KV) stages each block of 8 K and V rows in threadgroup memory, loaded once for the
+    8 q-head simdgroups that share a KV head instead of once per simdgroup. Key order, dot-product order,
+    `simd_sum` and the online-softmax update are unchanged.
+  - 0x400000: `moe_gate_up` in a verify pass (more than one token) computes each expert only for the tokens routed
+    to it (compacted rows), as `moe_down` already did, instead of for every token of the pass.
+  - `QW_GUR` (default 2, was 4): rows per simdgroup in `moe_gate_up`, with the same per-row arithmetic.
+    `QW_DX=0x1301 QW_GUR=4` gives the 0.2.0 kernels.
+  - 0x800000, off by default: the matvecs `mv` and `mv_gu` as 8-token simdgroup-matrix tiles (`mv_tile`), so their
+    cost in a verify pass of up to 8 tokens stays close to one token's. An output row of a simdgroup MMA does not depend on
+    the other rows (`tools/row_invariance.mm` checks this on the GPU), so verify passes still equal sequential
+    decode, but the summation order differs from the default kernels, so the outputs differ from them. It is slower
+    for one token on every chip measured, which is why it is off; `tools/qmv8_bench.mm` is the standalone
+    prototype.
   - Tried and dropped (slower or no gain): issuing all loads of a matvec before computing, hoisting loads above the
     reductions in `hc_pre`/`hc_post`/`out_inject`/`moe_down`, 4 keys per step in `attn_decode`, folding
     `attn_combine` into `attn_decode`, a concurrent encoder with a barrier after every dispatch, and `hc_pre` plus
-    `hc_post` as one dispatch.
+    `hc_post` as one dispatch. Also one router row per simdgroup, routing as its own dispatch, `moe_down` by slots
+    for one token, other row and simdgroup counts in `hc_pre`, `hc_post`, `out_inject` and the shared expert, weight
+    buffers without hazard tracking, and a new encoder at every stage change.
+  - `QW_MAXTG=1` (experiment, off): decode pipelines built on first use with `maxTotalThreadsPerThreadgroup` set to
+    their dispatch size. Slightly faster on an M4 Max, exact, but only when built lazily (the same pipelines built at
+    init gain nothing, for reasons not understood), and the first request would pay the builds.
 - **GPU errors.** Every command buffer's completion status is checked; a failed one stops the engine (exit 1)
   before any state built from it is published, so a server never serves from a half-written state.
 - **Decode changes after the Correctness table below (2026-12-16 evening).** Attention splits the keys into
@@ -61,6 +89,7 @@
   - `--spec K`: prompt lookup (3-gram, then 2-gram), greedy only.
   - `--mtp K --mtp-weights FILE`: drafts from the model's multi-token-prediction (MTP) head, greedy or sampled. See
     "MTP speculative decoding" below.
+  - `--dflash DIR`: drafts from a DFlash 2 block drafter, greedy, CLI only. See "DFlash speculative decoding" below.
 
 ## MTP speculative decoding
 
@@ -87,7 +116,65 @@ engine runs it as mlx-vlm's `qwen4_exp_mtp` drafter does.
   decode. `tools/serve_test.py --mtp-weights FILE` does the same through serve mode (after a restore, a split
   prefill, a stop) and checks seeded MTP sampling against the exact distribution. `eryth selftest-spec` checks the
   speculative-sampling step alone on synthetic distributions.
-- `eryth server` does not send `mtp` yet; MTP drafting is in the CLI and the serve protocol.
+- **Server.** `eryth server --mtp K --mtp-weights FILE` starts the engine with the head and sends `"mtp": K` with
+  every request; replies then carry `draft_n` and `draft_n_accepted` in `timings`.
+
+## DFlash speculative decoding
+
+`--dflash DIR` loads a DFlash 2 block drafter: [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+(Apache-2.0; `THIRD_PARTY.md`). It is a separate 5-layer model (sliding-window attention over its own KV ring of
+2,048 positions) that drafts a block of up to 7 tokens in one pass from the last emitted token and the features of 5
+tapped target layers (19, 23, 27, 31, 35). It is greedy only, and in the CLI only (not in serve mode or `eryth server`).
+
+- **Getting it.** Download the repository at a pinned revision; `DIR` is the directory holding its `config.json` and
+  `model.safetensors`:
+
+  ```
+  hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir dflash2
+  build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 256 --dflash dflash2
+  ```
+
+  The checkpoint is bf16. At load the engine quantizes its linears to the main model's bit width (affine, group
+  64), so the drafter runs on the decode matvec kernels; `QW_DFBITS=4` uses 4 bits with 8-bit main weights.
+- **A round.** Enter the rows the last verify pass kept into the drafter's KV ring, draft up to K tokens in one
+  drafter pass, then verify the anchor and the drafts in one target pass, which also captures the tapped features
+  of its rows for the drafter. The longest prefix the target agrees with, plus the target's next token, is kept.
+  Everything runs in one command buffer per round (the drafts reach the verify pass's embedding on the GPU).
+- **Lossless.** The verify pass runs the decode kernels, whose per-row arithmetic does not depend on the pass width,
+  so the output is the plain greedy output token for token, whatever the drafts are.
+- **Adaptive width** (default; `QW_DFADAPT=0` drafts K every round). A verify pass of 8 rows costs several times a
+  1-row pass, mostly in the MoE (more distinct experts per layer), so drafting 7 every round is slower than plain
+  decode on most text. Each round picks the number of drafts, 0 to K (`--df K`, default 3), that maximizes the
+  expected tokens per millisecond. The expectation uses running acceptance rates per draft position
+  (`QW_DFALPHA`, default 0.03) and the measured wall time of rounds of each width. Drafting continues while its
+  estimate is within `QW_DFHYST` (0.9) of plain decode's, since a switch to plain decode lasts until the next probe.
+  Stretches without drafts run as pipelined plain decode, and a probe round with drafts is retried after a gap that
+  doubles while drafting does not pay. Only the number of drafts changes; every kept token
+  is still the verify pass's argmax.
+- **Lazy drafter context.** Rounds without drafts leave their captured rows pending, and the next drafting round
+  enters them all at once (8 rows per matmul instead of 1).
+- **Draft vocabulary.** The drafter's LM head scores only token ids below 65,536 (`QW_DFVOCAB`); a draft outside that
+  range is never proposed, which costs acceptance only, never exactness.
+- **Taps.** `QW_DFTAP` picks where a tapped layer's feature is read. 0 (default, as mometal and
+  filliptm/qwen4-35b-a3b-metal-inference read it): layer L's output as layer L+1's attention-side hyper-connection
+  mix sees it. 1: the mean of the 4 streams entering layer L (the MLX port). 2: the mix at layer L. Mode 0 gave the
+  best acceptance.
+- **Candidate selector** (`QW_DFSEL=1`, off): the checkpoint's selector (top-16 candidates per slot rescored with its
+  hidden projection, a greedy walk as in SGLang's `CandidateSelector`). It helped only at width 7.
+- **Choosing between DFlash and MTP.** With both `--dflash DIR` and `--mtp-weights FILE` loaded and neither `--mtp K`
+  nor `--df K` given, the engine uses a fixed rule: 8-bit main weights draft with DFlash (adaptive), 4-bit weights
+  with MTP, 1 draft per pass. On an M5 Max this was within 3% of the better of the two in 14 of 18 measured cells
+  (2 bit widths x code, prose and chat prompts x 2K, 16K and 64K). `--draft auto` instead probes both for 24 rounds (`QW_DFAUTOP`) and
+  continues with the faster one; it picked the better mode in 14 of 18 cells, but its probe costs a few percent, so the
+  rule is the default. The CLI row records `draft_choice`.
+- **Other knobs** (environment): `QW_DFSPLIT=1` separate draft and verify command buffers (to time them apart);
+  `QW_DF_WRONG=2` corrupts the drafts (an exactness test).
+- **Checks.** Lossless tests compare `--dflash` output with plain greedy decode through `--ref-tokens FILE` (the
+  row's `tokens_matched_vs_ref`): fixed widths, adaptive width, corrupted drafts, the default rule and `--draft auto`
+  ([correctness](correctness.md#speculative-decoding)). `--verify-bench N` times target passes of 1 to 16 rows.
+- **Prompts.** Draft acceptance depends on what is generated. The canonical prompts are chat prompts that open a
+  thinking block, so `tools/df_prompts.py` also cuts two raw continuations from the same pinned sources (CPython code
+  and a PG-19 novel, no chat template) at 2K, 16K and 64K; their hashes are in `tools/prompt_set/df_manifest.json`.
 
 ## Batched prefill
 

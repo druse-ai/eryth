@@ -18,7 +18,14 @@ hand-written kernels, and a token's whole forward pass runs in one command buffe
 - **MTP speculative decoding.** `--mtp K --mtp-weights FILE` drafts up to 3 tokens per pass with the model's own
   multi-token-prediction head and verifies them in one pass; greedy output is the plain greedy output token for
   token, sampled output follows the model's distribution. `tools/mtp_extract.py` makes the head's weights file
-  (the common MLX conversions drop it). Also in serve mode (`"mtp": K`).
+  (the common MLX conversions drop it). Also in serve mode (`"mtp": K`) and in `eryth server`
+  (`--mtp K --mtp-weights FILE`).
+- **DFlash speculative decoding.** `--dflash DIR` drafts with a DFlash 2 block drafter
+  ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), downloaded separately)
+  and verifies the drafts in one pass. The number of drafts adapts every round to what is accepted and what a round
+  costs, down to none; the output is the plain greedy output token for token. With both drafters loaded, 8-bit
+  weights draft with DFlash and 4-bit weights with MTP; `--draft auto` measures both and picks one
+  ([docs/design.md](docs/design.md#dflash-speculative-decoding)).
 - **Exact prompt cache.** The server reuses earlier prompts through engine snapshots, and a cached prompt gives the
   same logits as a fresh prefill ([docs/correctness.md](docs/correctness.md#prompt-caching)).
 - **8-bit KV cache.** `--kv 8` stores the cache in q8_0, 13,780 bytes per token instead of 23,680.
@@ -83,6 +90,7 @@ It needs macOS on Apple Silicon, the clang++ from Xcode's Command Line Tools and
 ./build.sh
 build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128
 build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 --mtp 2 --mtp-weights mtp-4bit.safetensors
+build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 --dflash dflash2
 build/eryth tune --model <snapshot dir>                    # per-chip tune profile into tune/
 build/eryth serve --model <snapshot dir> --ctx auto        # JSON lines on stdin/stdout, docs/protocol.md
 build/eryth server --model <snapshot dir> --port 8105      # OpenAI-compatible server, docs/server.md
@@ -97,10 +105,22 @@ limit to RAM minus 8 GB first:
 sudo sysctl iogpu.wired_limit_mb=40960      # 48 GB Mac
 ```
 
+### Draft models
+
+Both are optional and neither ships with eryth (`THIRD_PARTY.md` has their licenses):
+
+```
+# MTP head: read from the original Qwen/Qwen4-35B-A3B checkpoint (HTTP range requests, about 1.7 GB), quantized
+# to the main weights' bit width; needs mlx and numpy
+python tools/mtp_extract.py --bits 4 --out mtp-4bit.safetensors
+# DFlash 2 drafter (Apache-2.0), at the revision eryth was tested with
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir dflash2
+```
+
 ## Limits
 
 - One model so far, one request at a time, text only (no vision encoder).
-- `eryth server` does not use MTP drafting yet (the CLI and the serve protocol do).
+- DFlash drafting is greedy and CLI only (not in serve mode or `eryth server`, which can use MTP drafting).
 - Prompt-lookup speculation (`--spec`) breaks even on prose and reasoning text.
 
 ## Roadmap
@@ -109,4 +129,5 @@ See [ROADMAP.md](ROADMAP.md).
 
 ## License
 
-MIT. Not affiliated with Qwen or Alibaba.
+MIT. Not affiliated with Qwen or Alibaba. Code and ideas taken from other projects, and the third-party draft
+weights, are credited in [THIRD_PARTY.md](THIRD_PARTY.md).
