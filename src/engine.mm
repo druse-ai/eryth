@@ -3803,6 +3803,120 @@ static int selftest_store(const std::string& path) {
   return 0;
 }
 
+// Routing and token selection on activations that are not numbers (small kernels on random weights, no model): every
+// expert and token id they hand on must be in range, since the next kernels index weights with it. The same kernels on
+// ordinary input: ids in range, the same for 1- and 8-row passes and the batched prefill, and a hash of all results
+// to compare builds (the optional argument is a kernels.metal to run instead of the built-in one).
+static int selftest_nan(const char* file) {
+  @autoreleasepool {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) die("no Metal device");
+    NSString* src = file ? [NSString stringWithContentsOfFile:@(file) encoding:NSUTF8StringEncoding error:nil]
+                         : [[NSString alloc] initWithBytes:kernels_metal length:kernels_metal_len encoding:NSUTF8StringEncoding];
+    if (!src) die("cannot read %s", file);
+    const int nsg = 2, dxv = 0x721301;
+    MTLCompileOptions* opt = [MTLCompileOptions new];
+    opt.preprocessorMacros = @{@"MODEL_BITS" : @4, @"NSG" : @(nsg), @"EXP" : @0, @"GUSG" : @4, @"GUR" : @2, @"MDSG" : @8, @"HSPLIT" : @4,
+                               @"KV8" : @0, @"KS" : @64, @"BK8" : @0, @"QBK" : @32, @"DX" : @(dxv), @"PUNIQ" : @1};
+    opt.languageVersion = MTLLanguageVersion3_2;
+    opt.mathMode = MTLMathModeSafe;
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opt error:&err];
+    if (!lib) die("metal compile failed: %s", err.localizedDescription.UTF8String);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    auto run = [&](const char* kn, std::vector<id<MTLBuffer>> bufs, std::vector<uint32_t> consts, int tgs, int threads) {
+      id<MTLFunction> f = [lib newFunctionWithName:@(kn)];
+      id<MTLComputePipelineState> ps = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+      if (!ps) die("no pipeline %s", kn);
+      id<MTLCommandBuffer> cb = [q commandBuffer];
+      id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+      [en setComputePipelineState:ps];
+      for (size_t i = 0; i < bufs.size(); ++i) [en setBuffer:bufs[i] offset:0 atIndex:i];
+      for (size_t i = 0; i < consts.size(); ++i) [en setBytes:&consts[i] length:4 atIndex:bufs.size() + i];
+      [en dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+      [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted) die("%s failed", kn);
+    };
+    auto buf = [&](size_t n) {
+      id<MTLBuffer> b = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+      if (!b) die("alloc failed");
+      memset(b.contents, 0, n);
+      return b;
+    };
+    std::mt19937 g(11);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    auto bf = [](float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)(u >> 16); };
+    auto fill = [&](id<MTLBuffer> b, float scale) { for (size_t i = 0; i < b.length / 2; ++i) ((uint16_t*)b.contents)[i] = bf(scale * nd(g)); };
+    const int R = NTMAX;
+    id<MTLBuffer> X = buf((size_t)R * HID * 2), D = buf((size_t)NE * HID * 2), W = buf((size_t)FFN * HID / 2),
+                  S = buf((size_t)FFN * HID / 64 * 2), B = buf((size_t)FFN * HID / 64 * 2);
+    fill(X, 1.f); fill(D, 0.03f); fill(S, 0.01f); fill(B, 0.01f);
+    for (size_t i = 0; i < W.length / 4; ++i) ((uint32_t*)W.contents)[i] = g();
+    uint64_t hash = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t n) { for (size_t i = 0; i < n; ++i) hash = (hash ^ ((const uint8_t*)p)[i]) * 1099511628211ull; };
+    struct RouteH { int e[8][8]; float sc[8][8]; float sh[8]; int nu; int uniq[65]; };
+    int fail = 0;
+    auto report = [&](bool ok, const std::string& what) { fail += !ok; printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str()); };
+    const int ntg = (NE / 4 + 1 + nsg - 1) / nsg + ((dxv & 256) ? FFN / 4 / nsg : 0);
+    for (int bad : {0, 1}) {
+      const std::string tag = bad ? " (NaN rows)" : "";
+      // the router: one 8-row pass, then each row alone
+      std::vector<std::vector<int>> ids(R);
+      id<MTLBuffer> lg8 = nil;
+      if (bad) for (int t : {0, 3, 7}) ((uint16_t*)X.contents)[t * HID + 5] = 0x7fc0;
+      for (int width : {R, 1}) {
+        bool ok = true, same = true;
+        for (int t0 = 0; t0 < R; t0 += width) {
+          id<MTLBuffer> x = buf((size_t)width * HID * 2), lg = buf((size_t)width * (NE + 1) * 4), rt = buf(ROUTE_STRIDE),
+                        done = buf(16), ho = buf((size_t)width * (TOPK + 1) * FFN * 2);
+          memcpy(x.contents, (uint8_t*)X.contents + (size_t)t0 * HID * 2, x.length);
+          memset(rt.contents, 0xa5, ROUTE_STRIDE);
+          run(width == 1 ? "router_1_1" : "router_1_8", {x, D, W, S, B, W, S, B, lg, rt, done, W, S, B, W, S, B, ho}, {}, ntg, 32 * nsg);
+          const RouteH& r = *(const RouteH*)rt.contents;
+          std::vector<int> all;
+          for (int t = 0; t < width; ++t) {
+            std::vector<int> e(r.e[t], r.e[t] + TOPK);
+            for (int i : e) ok &= i >= 0 && i < NE;
+            all.insert(all.end(), e.begin(), e.end());
+            if (width > 1) ids[t] = e; else same &= e == ids[t0];
+            if (!bad) { mix(r.e[t], 32); mix(r.sc[t], 32); mix(&r.sh[t], 4); }
+          }
+          std::sort(all.begin(), all.end()); all.erase(std::unique(all.begin(), all.end()), all.end());
+          ok &= r.nu == (int)all.size() && std::equal(all.begin(), all.end(), r.uniq);
+          if (width > 1) lg8 = lg;
+        }
+        report(ok, "router, passes of " + std::to_string(width) + ": ids in range, unique list right" + tag);
+        if (width == 1) report(same, "router: 1-row passes route as the 8-row pass" + tag);
+      }
+      id<MTLBuffer> re = buf(R * TOPK * 4), rsc = buf(R * TOPK * 4), rsh = buf(R * 4);
+      run("route_p", {lg8, re, rsc, rsh}, {(uint32_t)R}, 1, 256);
+      bool same = true;
+      for (int t = 0; t < R; ++t) for (int j = 0; j < TOPK; ++j) same &= ((int*)re.contents)[t * TOPK + j] == ids[t][j];
+      report(same, "route_p (prefill): the same ids" + tag);
+      // token selection over a vocabulary of 70000: the argmax kernels and the drafter's top 16
+      const int V = 70000;
+      id<MTLBuffer> lv = buf((size_t)2 * V * 4), part = buf((size_t)2 * V * 8), o1 = buf(16), o2 = buf(16), cand = buf(2 * 16 * 4), un = buf(2 * 16 * 4);
+      float* l = (float*)lv.contents;
+      int want[2] = {0, 0};
+      for (int t = 0; t < 2; ++t) {
+        for (int i = 0; i < V; ++i) { l[t * V + i] = bad ? NAN : nd(g); if (l[t * V + i] > l[t * V + want[t]]) want[t] = i; }
+        for (int i = 0; i < V; ++i) { ((float*)part.contents)[2 * (t * V + i)] = bad ? -INFINITY : l[t * V + i]; ((float*)part.contents)[2 * (t * V + i) + 1] = bad ? 3.0e38f : i; }
+      }
+      run("argmax_rows", {lv, o1}, {(uint32_t)V}, 2, 1024);
+      run("argmax_final", {part, o2}, {(uint32_t)V}, 2, 1024);
+      run("df_topk", {lv, cand, un}, {(uint32_t)V}, 2, 1024);
+      const int *a = (int*)o1.contents, *b = (int*)o2.contents, *c = (int*)cand.contents;
+      report(a[0] == want[0] && a[1] == want[1] && b[0] == want[0] && b[1] == want[1], "argmax_rows, argmax_final: the first maximum, 0 without one" + tag);
+      bool ok = c[0] == want[0] && c[16] == want[1];
+      for (int i = 0; i < 32; ++i) ok &= c[i] >= 0 && c[i] < V;
+      report(ok, "df_topk: ids in range" + tag);
+      if (!bad) { mix(re.contents, re.length); mix(rsc.contents, rsc.length); mix(rsh.contents, rsh.length); mix(c, 128); mix(un.contents, 128); mix(a, 8); mix(b, 8); }
+    }
+    printf("hash of the results on ordinary input: %016llx\n", hash);
+    return fail ? 1 : 0;
+  }
+}
+
 // KV8 indexer block keys (no model): q8_0 rows of IHD int8 + IHD/32 halves = 136 bytes, so every odd block starts 8
 // bytes off a 16-byte boundary. idx_score (decode _1 and prefill _8) over random blocks must equal a scalar CPU
 // dequantization for odd and even blocks alike.
@@ -3897,6 +4011,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
   if (argc > 1 && std::string(argv[1]) == "selftest-dist") return selftest_dist();
+  if (argc > 1 && std::string(argv[1]) == "selftest-nan") return selftest_nan(argc > 2 ? argv[2] : nullptr);
   if (argc == 3 && std::string(argv[1]) == "selftest-store") return selftest_store(argv[2]);
   if (argc == 3 && std::string(argv[1]) == "selftest-dflash") {  // DIR: the checks on a drafter's config.json
     Engine e; e.df_path = argv[2]; e.df_config();

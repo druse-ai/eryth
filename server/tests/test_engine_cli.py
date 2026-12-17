@@ -200,6 +200,13 @@ class TestOptions(unittest.TestCase):
         r = run("selftest-dist")
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    @unittest.skipIf(os.environ.get("CI"), "runs small kernels on the GPU")
+    def test_ids_from_nan_activations_stay_in_range(self):
+        r = run("selftest-nan")
+        if "no Metal device" in r.stderr:
+            self.skipTest("no Metal device")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

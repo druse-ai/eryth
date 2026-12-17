@@ -12,6 +12,7 @@ run() { $L "$@" --model $M --quiet --results - --warmup 0 > $T/last.out 2> $T/la
 ok "selftest-bk8" "$L $FIX selftest-bk8 > $T/bk8.txt; r=\$?; cat $T/bk8.txt; [ \$r = 0 ]"
 ok "selftest-spec" "$L $FIX selftest-spec > /dev/null"
 ok "selftest-dist" "$L $FIX selftest-dist > /dev/null"
+ok "selftest-nan" "$L $FIX selftest-nan > /dev/null"
 run $FIX --ids $I --gen 16 --ctx 4096 --out $T/g_fix.txt --dump-logits $T/d_fix.txt
 if [ -n "$BASE" ]; then  # same tokens and top-5 logit values as the old build
   run $BASE --ids $I --gen 16 --ctx 4096 --out $T/g_base.txt --dump-logits $T/d_base.txt
