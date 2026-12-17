@@ -2,14 +2,20 @@
 """Sample a Mac's state while a benchmark runs, so every result says what else the machine was doing.
 
   machine_state.py sample OUT.jsonl [--interval 5] [--until-pid PID] [--label TEXT]
-      First line: host facts (name, model id, chip, CPU and GPU core counts, memory, GPU wired limit, macOS, uptime).
+      First line: host facts (model id, chip, CPU and GPU core counts, memory, GPU wired limit, macOS, uptime; the
+      host name only with MACHINE_STATE_HOSTNAME=1).
       Then every --interval s: load average, memory pressure free %, swap, wired and compressed GB, GPU device and
       renderer utilisation % and GPU memory in use (ioreg, no sudo), thermal/performance warnings (pmset), disk MB/s
-      (iostat), and the top 6 processes by CPU. Stops when --until-pid exits (or on SIGTERM/SIGINT).
-  machine_state.py summary OUT.jsonl [--ignore REGEX]
+      (iostat), and the top 6 processes by CPU with their full command lines (so OUT.jsonl is a local file, not one
+      to publish). Stops when --until-pid exits (or on SIGTERM/SIGINT).
+  machine_state.py summary OUT.jsonl [--ignore REGEX] [--full-cmd]
       One JSON line: duration, max load, min memory free %, max swap, mean/max GPU %, max disk MB/s, any thermal
-      warning, and every process that is not ours (--ignore matches our own commands) and used >= 20% CPU in any
-      sample: the contention a result has to be read with.
+      warning, and every process that is not ours (--ignore matches our own full command lines) and used >= 20% CPU
+      in any sample: the contention a result has to be read with. Processes are named by program only (`mds_stores`,
+      `python3 script.py`), without paths or arguments, unless --full-cmd. This summary goes into published rows.
+
+Limits: only the 6 busiest processes of each 5 s sample are seen, so short bursts between samples and GPU or disk
+work by other processes that uses little CPU are not detected. GPU % is the whole GPU, the benchmark included.
 
 Python 3.9+ standard library only (macOS's /usr/bin/python3 is 3.9).
 """
@@ -31,7 +37,7 @@ def sh(cmd, timeout=10):
 
 
 def host_facts(label):
-    return {"kind": "host", "t": time.time(), "label": label, "host": sh("scutil --get LocalHostName").strip(),
+    f = {"kind": "host", "t": time.time(), "label": label,
             "chip": sh("sysctl -n machdep.cpu.brand_string").strip(),
             "model_id": sh("sysctl -n hw.model").strip(),
             # perflevel names differ by chip: Performance/Efficiency on M4, Super/Performance on M5
@@ -41,6 +47,28 @@ def host_facts(label):
             "gpu_wired_limit_mb": sh("sysctl -n iogpu.wired_limit_mb").strip(),
             "mem_gb": round(int(sh("sysctl -n hw.memsize") or 0) / 2**30, 1),
             "macos": sh("sw_vers -productVersion").strip(), "uptime": sh("uptime").strip()}
+    if os.environ.get("MACHINE_STATE_HOSTNAME") == "1":
+        f["host"] = sh("scutil --get LocalHostName").strip()
+    return f
+
+
+def describe(f):
+    """One-line hardware description for a row's `machine` field, without the host name."""
+    return (f"{f['model_id']}, {f['chip']} ({f['cpu_cores']} CPU cores, {f['gpu_cores']}-core GPU), {f['mem_gb']:g} GB, "
+            f"macOS {f['macos']}, iogpu.wired_limit_mb={f['gpu_wired_limit_mb']}")
+
+
+def short_cmd(cmd):
+    """Program name without path or arguments; for an interpreter, also its script or module name."""
+    w = cmd.split()
+    if not w:
+        return cmd
+    name = os.path.basename(w[0])
+    if re.match(r"(python|bash|sh|zsh|node|perl|ruby)[\d.]*$", name):
+        rest = [x for x in w[1:] if not x.startswith("-")]
+        if rest:
+            name += " " + os.path.basename(rest[0])
+    return name
 
 
 def vm():
@@ -114,7 +142,7 @@ def do_summary(a):
     for s in ss:
         for p in s.get("top", []):
             if p["cpu"] >= 20 and not own.search(p["cmd"]) and not (ign and ign.search(p["cmd"])):
-                k = p["cmd"][:100]
+                k = p["cmd"][:100] if a.full_cmd else short_cmd(p["cmd"])
                 foreign[k] = max(foreign.get(k, 0), p["cpu"])
     g = [s["gpu_pct"] for s in ss if "gpu_pct" in s]
     out = {"samples": len(ss), "duration_s": round(ss[-1]["t"] - ss[0]["t"]),
@@ -134,6 +162,7 @@ def main():
     p = sub.add_parser("sample"); p.add_argument("out"); p.add_argument("--interval", type=float, default=5)
     p.add_argument("--until-pid", type=int); p.add_argument("--label", default="")
     p = sub.add_parser("summary"); p.add_argument("out"); p.add_argument("--ignore")
+    p.add_argument("--full-cmd", action="store_true", help="name processes by full command line (may hold paths)")
     a = ap.parse_args()
     do_sample(a) if a.cmd == "sample" else do_summary(a)
 
