@@ -185,6 +185,10 @@ Every row was run through `tools/bench.sh`, which samples the machine every 5 s 
 summary into the row as `machine_state`. A row is marked `"contended": true` when any process other than the
 benchmark's own used 20% CPU or more in any sample. The processes are listed in
 `machine_state.foreign_procs_cpu_ge20`: macOS services by name, other processes as `other user process`.
+The sampler also records temperatures and power without sudo (CPU/GPU from the SMC, PMU and SSD from IOKit HID, fan
+RPM, thermal pressure, SMC system watts, battery or mains, and an optional ambient/wall-watts JSON endpoint set in
+`MACHINE_STATE_AMBIENT_URL`); the summary adds min/mean/max of each under `thermal_power` and `energy_j` for tokens
+per joule. Rows recorded before this change do not have these keys.
 
 On the M4 Max the machine was rebooted with no GUI login, the macOS analysers `spotlightknowledged`,
 `mediaanalysisd`, `photoanalysisd` and `cloudphotod` were disabled, and other user jobs were stopped. Before every
