@@ -592,6 +592,20 @@ def do_summary(a):
     print(json.dumps(out))
 
 
+def background_qos():
+    """Run the sampler (and the ioreg/pmset/ps it spawns) at macOS background priority: efficiency cores, throttled
+    I/O, so it does not take CPU time from the benchmark it watches. Same as `taskpolicy -b`. Best effort."""
+    try:
+        if hasattr(os, "PRIO_DARWIN_PROCESS"):
+            os.setpriority(os.PRIO_DARWIN_PROCESS, 0, os.PRIO_DARWIN_BG)
+        else:
+            import ctypes
+            ctypes.CDLL(None).setpriority(4, 0, 0x1000)  # PRIO_DARWIN_PROCESS, self, PRIO_DARWIN_BG
+        return True
+    except Exception:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -600,7 +614,11 @@ def main():
     p = sub.add_parser("summary"); p.add_argument("out"); p.add_argument("--ignore")
     p.add_argument("--full-cmd", action="store_true", help="name processes by full command line (may hold paths)")
     a = ap.parse_args()
-    do_sample(a) if a.cmd == "sample" else do_summary(a)
+    if a.cmd == "sample":
+        background_qos()
+        do_sample(a)
+    else:
+        do_summary(a)
 
 
 if __name__ == "__main__":
