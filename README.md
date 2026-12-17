@@ -1,6 +1,6 @@
 # eryth
 
-eryth is a Metal inference engine for large language models on Apple Silicon, from Smaltine AI. Each model gets
+eryth is a Metal inference engine for large language models on Apple Silicon, from Druse AI. Each model gets
 hand-written kernels, and a token's whole forward pass runs in one command buffer with no CPU sync inside it.
 
 | Model | Weights | Context |
@@ -27,7 +27,7 @@ machine specs, prefill, 8-bit KV cache and 1M-token runs are in [docs/benchmarks
 macOS 15 or later on Apple Silicon:
 
 ```
-brew install smaltine/tap/eryth     # or: uv tool install eryth / pip install eryth
+brew install druse-ai/tap/eryth     # or: uv tool install eryth / pip install eryth
 eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server, docs/server.md
 eryth serve --model <snapshot dir> --ctx auto      # the engine itself, JSON lines, docs/protocol.md
 ```

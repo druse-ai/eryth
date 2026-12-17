@@ -1,5 +1,5 @@
 # Build the eryth sdist and macOS arm64 wheel; publish them to PyPI when a GitHub release is published.
-# PyPI side: trusted publisher for project "eryth", owner smaltine, repo eryth, workflow release.yml, environment pypi.
+# PyPI side: trusted publisher for project "eryth", owner druse-ai, repo eryth, workflow release.yml, environment pypi.
 name: release
 on:
   release:

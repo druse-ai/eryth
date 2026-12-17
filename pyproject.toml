@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 [project]
 name = "eryth"
 version = "0.1.0"
-description = "Metal inference engine for LLMs on Apple Silicon, from smaltine.ai"
+description = "Metal inference engine for LLMs on Apple Silicon, from druse.ai"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -25,8 +25,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://smaltine.ai"
-Source = "https://github.com/smaltine/eryth"
+Homepage = "https://druse.ai"
+Source = "https://github.com/druse-ai/eryth"
 
 [project.scripts]
 eryth = "eryth.cli:main"
