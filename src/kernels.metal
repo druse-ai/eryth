@@ -5,6 +5,9 @@
 // Rounding: the reference (mlx-vlm) keeps activations in bf16 between ops; rb() marks those points.
 #include <metal_stdlib>
 using namespace metal;
+#ifndef ERYTH_TILE
+#define ERYTH_TILE 0  // TILE mode (DX & 0x1000000 / 0x2000000) and the certified head: off in normal builds (-DERYTH_TILE=1)
+#endif
 #if NAX  // Metal 4 tensor ops (neural accelerators, M5 and later); compiled into a separate library by engine.mm
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -19,6 +22,18 @@ using namespace mpp::tensor_ops;
 #endif
 #ifndef MODEL_BITS
 #define MODEL_BITS 4
+#endif
+#ifndef PUNIQ
+#define PUNIQ 0
+#endif
+// fast mode, lossy (engine.mm ecap, --fast-ecap): in a pass of NT > 1 rows, an expert that only one row t >= 1
+// picked, with renormalised weight below ECAP / 1000, is dropped from that row (its other weights renormalised), so
+// its weights are not read for that pass. Row 0 (the token after the last accepted one) is never changed.
+#ifndef ECAP
+#define ECAP 0
+#endif
+#ifndef FHEAD
+#define FHEAD 0
 #endif
 
 #define HID 2048
@@ -85,6 +100,7 @@ template <int BITS> inline float prescale16(thread const float* x, thread float*
   for (int i = 0; i < 16; ++i) {
     sum += x[i];
     if (BITS == 4) xs[i] = x[i] * (1.0f / float(1u << (4 * (i % 8))));
+    else if (BITS == 2) xs[i] = x[i] * (1.0f / float(1u << (2 * i)));  // FHEAD pre-head only
     else xs[i] = x[i] * (1.0f / float(1u << (8 * (i % 4))));
   }
   return sum;
@@ -94,14 +110,33 @@ template <int BITS> inline float qdot16(thread const uint* w, thread const float
   if (BITS == 4) {
     for (int j = 0; j < 2; ++j)
       for (int k = 0; k < 8; ++k) a = fma(xs[8 * j + k], float(w[j] & (15u << (4 * k))), a);
+  } else if (BITS == 2) {
+    for (int k = 0; k < 16; ++k) a = fma(xs[k], float(w[0] & (3u << (2 * k))), a);
   } else {
     for (int j = 0; j < 4; ++j)
       for (int k = 0; k < 4; ++k) a = fma(xs[4 * j + k], float(w[j] & (255u << (8 * k))), a);
   }
   return a;
 }
+// MVH (engine.mm mvh, --fast-mvh): for NT > 1 the integer-to-float conversion of the masked weight words is done
+// once per weight chunk instead of once per token row; qdot16f then runs the same fma chain on the same values, so
+// every output is bit-identical to qdot16's
+#ifndef MVH
+#define MVH 0
+#endif
+template <int BITS> inline void wexp(thread const uint* w, thread float* wf) {
+  for (int i = 0; i < 16; ++i)
+    wf[i] = BITS == 4 ? float(w[i / 8] & (15u << (4 * (i % 8)))) : BITS == 2 ? float(w[0] & (3u << (2 * i)))
+                      : float(w[i / 4] & (255u << (8 * (i % 4))));
+}
+inline float qdot16f(thread const float* wf, thread const float* xs) {
+  float a = 0.f;
+  for (int i = 0; i < 16; ++i) a = fma(xs[i], wf[i], a);
+  return a;
+}
 template <int BITS> inline void ldw(device const uint* p, thread uint* w) {
   if (BITS == 4) { uint2 v = *(device const uint2*)p; w[0] = v.x; w[1] = v.y; }
+  else if (BITS == 2) w[0] = *p;
   else { uint4 v = *(device const uint4*)p; w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w; }
 }
 // dequantised 16 values (for kernels that keep weights in registers across many inputs)
@@ -130,6 +165,16 @@ struct XIdx {
     for (int i = 0; i < 16; ++i) o[i] = float(p[i]);
   }
 };
+#if ERYTH_TILE  // TILE MoE loader
+// as XIdx, up to 16 tokens (TILE mode)
+struct XIdxL {
+  device const bfloat* x; uint stride; ulong tmap;
+  inline void load(uint k, uint kk, thread float* o) const {
+    device const bfloat* p = x + ((tmap >> (4 * k)) & 15u) * stride + kk;
+    for (int i = 0; i < 16; ++i) o[i] = float(p[i]);
+  }
+};
+#endif  // ERYTH_TILE
 struct XF32 {
   threadgroup const float* x; uint stride;
   inline void load(uint t, uint k, thread float* o) const {
@@ -223,6 +268,80 @@ inline void mv_tile(device const uint* W, device const bfloat* S, device const b
     }
   }
 }
+#if ERYTH_TILE
+// TILE mode (DX & 0x1000000): NB blocks of 8 rows x NT tokens per simdgroup, sharing each group's activation loads
+// and sums. Every block runs exactly mv_tile's MMA sequence (same tiles, same column order, same s/b epilogue), so a
+// row's value does not depend on NB, on the other blocks or on the other tokens. Rows past nvalid are clamped reads
+// whose outputs are not reported. out(r, t, y) is called by the lane that owns row r (0..8 NB) of token t.
+#ifndef TLB
+#define TLB 2  // TILE mode: 8-row blocks per simdgroup (QW_TLB; 1, 2 or 4)
+#endif
+#ifndef TLU
+#define TLU 2  // TILE mode: groups of 64 columns in flight per simdgroup (QW_TLU)
+#endif
+#ifndef TLT
+#define TLT 0  // TILE mode: MMA input type, 0 float, 2 bfloat (QW_TLT; activations are bf16-rounded and quantized
+#endif         // values small integers, so bfloat inputs are exact and only the MMA's internal sums could differ)
+#if TLT == 2
+typedef simdgroup_bfloat8x8 tl_in8x8; typedef bfloat tl_in;
+#elif TLT == 1
+typedef simdgroup_half8x8 tl_in8x8; typedef half tl_in;
+#else
+typedef simdgroup_float8x8 tl_in8x8; typedef float tl_in;
+#endif
+template <int BITS, int NT, int NB, typename XL, typename F>
+inline void mv_tilen(device const uint* W, device const bfloat* S, device const bfloat* B, uint wpr, uint G, uint K,
+                     uint nvalid, thread const XL& xl, uint lane, int n, F out) {
+  const uint ng = K / 64;
+  const ushort qid = lane / 4, sm = (qid & 4) + (lane / 2) % 4, sn = (qid & 2) * 2 + (lane % 2) * 2;
+  uint ra[NB], rb_[NB];
+  for (int b = 0; b < NB; ++b) { ra[b] = min(8u * b + sn, nvalid - 1); rb_[b] = min(8u * b + sn + 1, nvalid - 1); }
+  constexpr int U = TLU;
+  auto qv = [&](uint2 w, int i) -> float {
+    return BITS == 8 ? float((w[i / 4] >> (8 * (i % 4))) & 255u) : float((w.x >> (4 * i)) & 15u);
+  };
+  auto ldq = [&](device const uint* w) -> uint2 { return BITS == 8 ? *(device const uint2*)w : uint2(*w, 0u); };
+  for (int tb = 0; tb < NT; tb += 8) {
+    const bool live = tb + sm < min(n, NT);
+    float y0[NB], y1[NB];
+    for (int b = 0; b < NB; ++b) { y0[b] = 0.f; y1[b] = 0.f; }
+    for (uint g0 = 0; g0 < ng; g0 += U) {
+      uint2 w0[U][NB], w1[U][NB];
+      for (int u = 0; u < U; ++u) {
+        const uint g = min(g0 + u, ng - 1), wo = (g * 64 + 8 * sm) * BITS / 32;
+        for (int b = 0; b < NB; ++b) { w0[u][b] = ldq(W + ra[b] * wpr + wo); w1[u][b] = ldq(W + rb_[b] * wpr + wo); }
+      }
+      for (int u = 0; u < U; ++u) {
+        const uint g = g0 + u;
+        if (g >= ng) break;
+        float xa[16];
+        if (live) xl.load(tb + sm, g * 64 + 8 * sn, xa);
+        else for (int i = 0; i < 16; ++i) xa[i] = 0.f;
+        float xs = 0.f;
+        for (int i = 0; i < 16; ++i) xs += xa[i];
+        xs += simd_shuffle_xor(xs, 1);
+        xs += simd_shuffle_xor(xs, 8);
+        simdgroup_float8x8 c[NB];
+        tl_in8x8 am, bm;
+        for (int b = 0; b < NB; ++b) c[b] = simdgroup_float8x8(0.f);
+        for (int t = 0; t < 8; ++t) {
+          am.thread_elements()[0] = tl_in(xa[t]); am.thread_elements()[1] = tl_in(xa[8 + t]);
+          for (int b = 0; b < NB; ++b) {
+            bm.thread_elements()[0] = tl_in(qv(w0[u][b], t)); bm.thread_elements()[1] = tl_in(qv(w1[u][b], t));
+            simdgroup_multiply_accumulate(c[b], am, bm, c[b]);
+          }
+        }
+        for (int b = 0; b < NB; ++b) {
+          y0[b] += fma(float(S[ra[b] * G + g]), c[b].thread_elements()[0], float(B[ra[b] * G + g]) * xs);
+          y1[b] += fma(float(S[rb_[b] * G + g]), c[b].thread_elements()[1], float(B[rb_[b] * G + g]) * xs);
+        }
+      }
+    }
+    if (tb + sm < NT)
+      for (int b = 0; b < NB; ++b) { out(8 * b + sn, tb + sm, y0[b]); out(8 * b + sn + 1, tb + sm, y1[b]); }
+  }
+}
+#endif  // ERYTH_TILE
 // mv_tile into mv's accumulators (the lane that owns (r, t) adds its value, the others add nothing)
 template <int R, int NT> struct TileAcc {
   thread float (&a)[R][NT]; thread float (&a2)[R][NT];
@@ -251,11 +370,14 @@ inline void mv(device const uint* W, device const bfloat* S, device const bfloat
       sc[r] = float(S[rr * G + (c >> 2)]); bs[r] = float(B[rr * G + (c >> 2)]);
       ldw<BITS>(W + rr * wpr + c * (BITS / 2), w[r]);
     }
+    constexpr bool HV = MVH && NT > 1;
+    float wf[HV ? R : 1][16];
+    if (HV) for (int r = 0; r < R; ++r) wexp<BITS>(w[r], wf[r]);
     for (int t = 0; t < NT; ++t) {
       float x[16], xs[16];
       xl.load(t, c * 16, x);
       float xsum = prescale16<BITS>(x, xs);
-      for (int r = 0; r < R; ++r) acc[r][t] += fma(sc[r], qdot16<BITS>(w[r], xs), bs[r] * xsum);
+      for (int r = 0; r < R; ++r) acc[r][t] += fma(sc[r], HV ? qdot16f(wf[r], xs) : qdot16<BITS>(w[r], xs), bs[r] * xsum);
     }
   }
 }
@@ -279,14 +401,18 @@ inline void mv_gu(device const uint* GW, device const bfloat* GS, device const b
       ldw<BITS>(GW + r * wpr + c * (BITS / 2), wg[r]);
       ldw<BITS>(UW + r * wpr + c * (BITS / 2), wu[r]);
     }
+    constexpr bool HV = MVH && NT > 1;
+    float wfg[HV ? R : 1][16], wfu[HV ? R : 1][16];
+    if (HV && n > 1) for (int r = 0; r < R; ++r) { wexp<BITS>(wg[r], wfg[r]); wexp<BITS>(wu[r], wfu[r]); }
+    const bool h = HV && n > 1;
     for (int t = 0; t < NT; ++t) {
       if (t < n) {
         float x[16], xs[16];
         xl.load(t, c * 16, x);
         float xsum = prescale16<BITS>(x, xs);
         for (int r = 0; r < R; ++r) {
-          ag[r][t] += fma(sg_[r], qdot16<BITS>(wg[r], xs), bg[r] * xsum);
-          au[r][t] += fma(su[r], qdot16<BITS>(wu[r], xs), bu[r] * xsum);
+          ag[r][t] += fma(sg_[r], h ? qdot16f(wfg[r], xs) : qdot16<BITS>(wg[r], xs), bg[r] * xsum);
+          au[r][t] += fma(su[r], h ? qdot16f(wfu[r], xs) : qdot16<BITS>(wu[r], xs), bu[r] * xsum);
         }
       }
     }
@@ -362,7 +488,7 @@ template <int BITS, int NT> kernel void embed(EMBED_ARGS) {
   device const uint* JW [[buffer(5)]], device const bfloat* JS [[buffer(6)]], device const bfloat* JB [[buffer(7)]], \
   device float* proj [[buffer(8)]], device float* rinv_out [[buffer(9)]], constant uint& nrows [[buffer(10)]], \
   device const float* ssq [[buffer(11)]], constant uint& npart [[buffer(12)]], device float* hcx [[buffer(13)]], \
-  uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+  uint2 tg2 [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
   uint lane [[thread_index_in_simdgroup]]
 struct XHC {
   device const bfloat* h; device const float* m; float r[8];
@@ -374,7 +500,79 @@ struct XHC {
 #ifndef HSPLIT
 #define HSPLIT 4   // simdgroups per stream in hc_pre (each takes 1/HSPLIT of the stream's 2048 columns)
 #endif
+// Row split (grid y > 1, engine.mm rsplit): threadgroup row y takes token rows y*NT.., so an NT-row pass runs as
+// nt/NT parallel groups of the NT-row kernel; every row's arithmetic is the same, only addresses move.
+#if ERYTH_TILE
+// TILE mode loader: x = rb(h * rinv[t] * mult) for 16 consecutive columns of one stream (as XHC, any NT)
+template <int NT> struct XHCN {
+  device const bfloat* h; device const float* m; float r[NT];
+  inline void load(uint t, uint k, thread float* o) const {
+    device const bfloat* p = h + t * HCD + k;
+    float rt = 0.f;
+    for (int j = 0; j < NT; ++j) if ((uint)j == t) rt = r[j];
+    for (int i = 0; i < 16; ++i) o[i] = rb(float(p[i]) * rt * m[k + i]);
+  }
+};
+// TILE mode hc_pre: one threadgroup = 8 rows; its 4 HSPLIT simdgroups (stream s, column part) each run mv_tilen
+// over their 2048 / HSPLIT columns, and the partial sums are added in simdgroup order (fixed: same for every NT).
+template <int BITS, int NT>
+inline void hc_pre_tile(device const bfloat* H, device const float* mult, device const uint* DW, device const bfloat* DS,
+                        device const bfloat* DB, device const uint* JW, device const bfloat* JS, device const bfloat* JB,
+                        device float* proj, device float* rinv_out, uint nrows, device const float* ssq, uint npart,
+                        device float* hcx, uint2 tg2, uint sg, uint lane, threadgroup float* red) {
+  const uint tg = tg2.x;
+  const uint s = sg / HSPLIT, part = sg % HSPLIT;
+  const uint row0 = tg * 8;
+  XHCN<NT> xl;
+  for (int t = 0; t < NT; ++t) {
+    float a = 0.f;
+    if (npart && npart <= SSQS) {
+      float pv[SSQS / 32];
+      for (uint j = 0; j < SSQS / 32; ++j) pv[j] = lane + 32 * j < npart ? ssq[(t * 4 + s) * SSQS + lane + 32 * j] : 0.f;
+      for (uint j = 0; j < SSQS / 32; ++j) if (lane + 32 * j < npart) a += pv[j];
+    } else if (npart) for (uint k = lane; k < npart; k += 32) a += ssq[(t * 4 + s) * SSQS + k];
+    else for (uint k = lane; k < HID; k += 32) { float v = float(H[t * HCD + s * HID + k]); a += v * v; }
+    xl.r[t] = rsqrt(simd_sum(a) / float(HID) + EPS);
+  }
+  if (tg == 0 && part == 0 && lane == 0) for (int t = 0; t < NT; ++t) rinv_out[t * 4 + s] = xl.r[t];
+  const uint nvalid = min(8u, nrows - row0);
+  constexpr uint KP = HID / HSPLIT;
+  const uint wpr = HCD * BITS / 32, G = HCD / 64;
+  device const uint* W; device const bfloat* Sx; device const bfloat* Bx; uint rl;
+  if (row0 < LR) { W = DW; Sx = DS; Bx = DB; rl = row0; } else { W = JW; Sx = JS; Bx = JB; rl = row0 - LR; }
+  const uint c0 = s * HID + part * KP;
+  W += rl * wpr + c0 * BITS / 32; Sx += rl * G + c0 / 64; Bx += rl * G + c0 / 64;
+  xl.h = H + c0; xl.m = mult + c0;
+  // red[sg][r][t] at (sg * 8 + r) * NT + t
+  mv_tilen<BITS, NT, 1>(W, Sx, Bx, wpr, G, KP, nvalid, xl, lane, NT,
+                        [&](uint r, uint t, float y) { red[(sg * 8 + r) * NT + t] = y; });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = sg * 32 + lane; i < nvalid * NT; i += 4 * HSPLIT * 32) {
+    const uint r = i / NT, t = i % NT;
+    float v = 0.f;
+    for (int j = 0; j < 4 * HSPLIT; ++j) v += red[(j * 8 + r) * NT + t];
+    proj[t * PROJW + row0 + r] = rb(v);
+#if DX & 0x100000
+    const uint k = row0 + r;
+    const float x = rb(rb(v) * 0.25f);
+    hcx[t * PROJW + k] = k < LR ? silu_b(x) : 2.f * rb(sigm(x));
+#endif
+  }
+}
+#endif  // ERYTH_TILE
 template <int BITS, int NT> kernel void hc_pre(HCPRE_ARGS) {
+  const uint tg = tg2.x;
+  if (tg2.y) {
+    const uint t0 = tg2.y * NT;
+    H += t0 * HCD; ssq += t0 * 4 * SSQS; rinv_out += t0 * 4; proj += t0 * PROJW; hcx += t0 * PROJW;
+  }
+#if ERYTH_TILE && (DX & 0x1000000)
+  {
+    threadgroup float red[4 * HSPLIT * 8 * NT];
+    hc_pre_tile<BITS, NT>(H, mult, DW, DS, DB, JW, JS, JB, proj, rinv_out, nrows, ssq, npart, hcx, tg2, sg, lane, red);
+    return;
+  }
+#endif
   const uint s = sg / HSPLIT, part = sg % HSPLIT;
   const uint row0 = tg * 4;
   const bool active = row0 < nrows;
@@ -420,11 +618,14 @@ template <int BITS, int NT> kernel void hc_pre(HCPRE_ARGS) {
   device const float* ms = mult + s * HID;
   for (int ci = 0; ci < NCH; ++ci) {
     uint k0 = ((part * NCH + ci) * 32 + lane) * 16;
+    constexpr bool HV = MVH && NT > 1;
+    float wf[HV ? 4 : 1][16];
+    if (HV) for (int r = 0; r < 4; ++r) wexp<BITS>(w[ci][r], wf[r]);
     for (int t = 0; t < NT; ++t) {
       float x[16], xs[16];
       for (int i = 0; i < 16; ++i) x[i] = rb(float(hs[t * HCD + k0 + i]) * rr_[t] * ms[k0 + i]);
       float xsum = prescale16<BITS>(x, xs);
-      for (int r = 0; r < 4; ++r) acc[r][t] += fma(sc[ci][r], qdot16<BITS>(w[ci][r], xs), bs[ci][r] * xsum);
+      for (int r = 0; r < 4; ++r) acc[r][t] += fma(sc[ci][r], HV ? qdot16f(wf[r], xs) : qdot16<BITS>(w[ci][r], xs), bs[ci][r] * xsum);
     }
   }
   ssum(acc);
@@ -452,11 +653,56 @@ template <int BITS, int NT> kernel void hc_pre(HCPRE_ARGS) {
 #define HCPOST_ARGS device const float* proj [[buffer(0)]], device const bfloat* H [[buffer(1)]], \
   device const float* rinv [[buffer(2)]], device const float* mult [[buffer(3)]], \
   device const uint* UW [[buffer(4)]], device const bfloat* US [[buffer(5)]], device const bfloat* UB [[buffer(6)]], \
-  device bfloat* mixed [[buffer(7)]], uint tg [[threadgroup_position_in_grid]], \
+  device bfloat* mixed [[buffer(7)]], uint2 tg2 [[threadgroup_position_in_grid]], \
   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
   uint tid [[thread_index_in_threadgroup]]
 // DX & 0x100000: proj is hc_pre's hcx (the SiLUs already applied), read directly without threadgroup staging
-template <int BITS, int NT> kernel void hc_post(HCPOST_ARGS) {
+#if ERYTH_TILE
+// float activations at p[t * stride + k] (TILE mode loader)
+struct XF {
+  device const float* p; uint stride;
+  inline void load(uint t, uint k, thread float* o) const {
+    device const float* q = p + t * stride + k;
+    for (int i = 0; i < 16; ++i) o[i] = q[i];
+  }
+};
+// TILE mode hc_post (needs DX & 0x100000: the SiLUs come from hc_pre's hcx): one threadgroup = 8 outputs d; simdgroup
+// s runs the 8 rows s HID + d of W_up as one mv_tilen block, then each (d, token) mixes its 4 streams as hc_post does.
+template <int BITS, int NT>
+inline void hc_post_tile(device const float* proj, device const bfloat* H, device const float* rinv, device const float* mult,
+                         device const uint* UW, device const bfloat* US, device const bfloat* UB, device bfloat* mixed,
+                         uint tg, uint sg, uint lane, uint tid, threadgroup float* red) {
+  const uint d0 = tg * 8, wpr = LR * BITS / 32, G = LR / 64, row = sg * HID + d0;
+  XF xl{proj, PROJW};
+  mv_tilen<BITS, NT, 1>(UW + row * wpr, US + row * G, UB + row * G, wpr, G, LR, 8, xl, lane, NT,
+                        [&](uint r, uint t, float y) { red[(sg * 8 + r) * NT + t] = y; });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = tid; i < 8u * NT; i += NSGP * 32) {
+    const uint r = i / NT, t = i % NT, d = d0 + r;
+    float sum = 0.f;
+    for (int s = 0; s < NHC; ++s) {
+      float u = rb(red[(s * 8 + r) * NT + t]);
+      float n = rb(float(H[t * HCD + s * HID + d]) * rinv[t * 4 + s] * mult[s * HID + d]);
+      sum += rb(rb(sigm(u)) * n);
+    }
+    mixed[t * HID + d] = bfloat(sum * 0.25f);
+  }
+}
+#endif  // ERYTH_TILE
+template <int BITS, int NT> kernel void hc_post(HCPOST_ARGS) {  // row split as hc_pre
+  const uint tg = tg2.x;
+  if (tg2.y) {
+    const uint t0 = tg2.y * NT;
+    proj += t0 * PROJW; H += t0 * HCD; rinv += t0 * 4; mixed += t0 * HID;
+  }
+#if ERYTH_TILE && (DX & 0x1000000) && (DX & 0x100000)
+  {
+    static_assert(NSGP == NHC, "TILE hc_post: one simdgroup per stream");
+    threadgroup float red[NHC * 8 * NT];
+    hc_post_tile<BITS, NT>(proj, H, rinv, mult, UW, US, UB, mixed, tg, sg, lane, tid, red);
+    return;
+  }
+#endif
 #if !(DX & 0x100000)
   threadgroup float mix[NT * LR];
   for (uint i = tid; i < NT * LR; i += NSGP * 32) {
@@ -477,6 +723,9 @@ template <int BITS, int NT> kernel void hc_post(HCPOST_ARGS) {
     ldw<BITS>(UW + row * wpr + l16 * (BITS / 2), wq[s]);
     ws[s] = float(US[row * G + (l16 >> 2)]); wb[s] = float(UB[row * G + (l16 >> 2)]);
   }
+  constexpr bool HV = MVH && NT > 1;
+  float wf[HV ? NHC : 1][16];
+  if (HV) for (int s = 0; s < NHC; ++s) wexp<BITS>(wq[s], wf[s]);
   for (int t = 0; t < NT; ++t) {
     float x[16], xs[16];
 #if DX & 0x100000
@@ -485,7 +734,7 @@ template <int BITS, int NT> kernel void hc_post(HCPOST_ARGS) {
     for (int i = 0; i < 16; ++i) x[i] = mix[t * LR + l16 * 16 + i];
 #endif
     float xsum = prescale16<BITS>(x, xs);
-    for (int s = 0; s < NHC; ++s) acc[s][t] = fma(ws[s], qdot16<BITS>(wq[s], xs), wb[s] * xsum);
+    for (int s = 0; s < NHC; ++s) acc[s][t] = fma(ws[s], HV ? qdot16f(wf[s], xs) : qdot16<BITS>(wq[s], xs), wb[s] * xsum);
   }
   for (int s = 0; s < NHC; ++s)
     for (int t = 0; t < NT; ++t) {
@@ -577,8 +826,20 @@ template <int BITS, int NT> kernel void mm4(MM4_ARGS) {
   device bfloat* conv_out [[buffer(15)]], device bfloat* xpend [[buffer(16)]], device bfloat* zout [[buffer(17)]], \
   device bfloat* baout [[buffer(18)]], constant StepP& P [[buffer(19)]], \
   uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+// DX & 0x1000000 (TILE mode): the dense decode kernels run 8-row simdgroup-matrix tiles (mv_tile) for every NT,
+// 1 included, so plain decode and verify passes still compute each token row identically (row-invariant MMA), and
+// a verify pass of NT <= 8 rows reads each weight once and costs about one tile's MMAs instead of NT scalar dots.
+// Its numerics differ from the scalar path (summation order), so its tokens are its own plain greedy's, not the
+// scalar path's. 8 TLB rows per simdgroup (mv_tilen). Off by default: a tile costs about what the scalar kernel costs at
+// 3-4 token rows (M5 Max and M4 Pro), so with today's drafters (2-2.7 tokens per round) it loses end to end
+// (docs/design.md, fast exact mode).
 template <int BITS, int NT> kernel void delta_in(DIN_ARGS) {
-  uint row = (tg * NSG + sg) * 4;
+#if ERYTH_TILE
+  constexpr uint RS = (DX & 0x1000000) ? 8 * TLB : 4;
+#else
+  constexpr uint RS = 4;
+#endif
+  uint row = (tg * NSG + sg) * RS;
   int kind;
   device const uint* W; device const bfloat* S; device const bfloat* B;
   if (row < CONVD) { kind = 0; W = QW; S = QS; B = QB; }
@@ -588,14 +849,29 @@ template <int BITS, int NT> kernel void delta_in(DIN_ARGS) {
   else return;
   const uint wpr = HID * BITS / 32, G = HID / 64;
   XPlain xl{X, HID};
-  float acc[4][NT];
-  zero(acc);
-  mv<BITS, NT, 4>(W + row * wpr, S + row * G, B + row * G, wpr, G, HID, 4, xl, acc, lane, 32);
-  ssum(acc);
-  if (lane >= 4) return;
-  const uint r = lane, c = row + r;
   float v[NT];
-  for (int t = 0; t < NT; ++t) v[t] = rb(acc[r][t]);
+  uint r;
+#if ERYTH_TILE
+  if (DX & 0x1000000) {
+    threadgroup float tv[NSG][8 * TLB][NT];
+    mv_tilen<BITS, NT, TLB>(W + row * wpr, S + row * G, B + row * G, wpr, G, HID, 8 * TLB, xl, lane, NT,
+                            [&](uint rr, uint t, float y) { tv[sg][rr][t] = rb(y); });
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= 8 * TLB) return;
+    r = lane;
+    for (int t = 0; t < NT; ++t) v[t] = tv[sg][r][t];
+  } else
+#endif
+  {
+    float acc[4][NT];
+    zero(acc);
+    mv<BITS, NT, 4>(W + row * wpr, S + row * G, B + row * G, wpr, G, HID, 4, xl, acc, lane, 32);
+    ssum(acc);
+    if (lane >= 4) return;
+    r = lane;
+    for (int t = 0; t < NT; ++t) v[t] = rb(acc[r][t]);
+  }
+  const uint c = row + r;
   if (kind == 0) {
     float seq[3 + NT];
     for (int i = 0; i < 3; ++i) seq[i] = float(cstate[i * CONVD + c]);
@@ -712,7 +988,7 @@ template <int NT> kernel void gnorm(GNORM_ARGS) {
 #define OUT_ARGS device const bfloat* X [[buffer(0)]], device const bfloat* Z [[buffer(1)]], \
   device const float* NW [[buffer(2)]], device const uint* W [[buffer(3)]], device const bfloat* S [[buffer(4)]], \
   device const bfloat* B [[buffer(5)]], device bfloat* H [[buffer(6)]], device const float* proj [[buffer(7)]], \
-  device float* ssq [[buffer(8)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+  device float* ssq [[buffer(8)]], uint2 tg2 [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
   uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]
 struct XGN {
   device const bfloat* y; device const bfloat* z; device const float* w; threadgroup const float* ri;
@@ -765,8 +1041,42 @@ template <int NT> inline void ssq_publish(thread float (&sq)[NT][4], device floa
   }
 }
 // One threadgroup = 4 output rows; its OSG simdgroups split K and their partial sums are added in a fixed order.
-template <int BITS, int NT, int XM> kernel void out_inject(OUT_ARGS) {
+template <int BITS, int NT, int XM> kernel void out_inject(OUT_ARGS) {  // row split as hc_pre
+  const uint tg = tg2.x;
+  if (tg2.y) {
+    const uint t0 = tg2.y * NT;
+    X += t0 * VALD; Z += t0 * VALD; H += t0 * HCD; proj += t0 * PROJW; ssq += t0 * 4 * SSQS;
+  }
   const uint K = VALD, wpr = K * BITS / 32, G = K / 64, KP = K / OSG;
+#if ERYTH_TILE && (DX & 0x1000000)
+  {
+    // TILE mode: 8 output rows per threadgroup; simdgroup k runs mv_tilen over columns [k KP, (k + 1) KP); partial sums
+    // added in simdgroup order, then the 8 rows' sums of squares in row order (hc_pre reads HID / 8 partials)
+    const uint row = tg * 8;
+    threadgroup float red[OSG * 8 * NT];
+    threadgroup float sqa[NT][8][4];
+    XPlain xl{X + sg * KP, K};
+    mv_tilen<BITS, NT, 1>(W + row * wpr + sg * (KP * BITS / 32), S + row * G + sg * (KP / 64), B + row * G + sg * (KP / 64),
+                          wpr, G, KP, 8, xl, lane, NT, [&](uint r, uint t, float y) { red[(sg * 8 + r) * NT + t] = y; });
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 8u * NT; i += OSG * 32) {
+      const uint t = i / 8, r = i % 8;
+      float v = 0.f;
+      for (int k = 0; k < OSG; ++k) v += red[(k * 8 + r) * NT + t];
+      float sq[4];
+      injectd(H, proj, t, row + r, v, sq);
+      for (int s2 = 0; s2 < 4; ++s2) sqa[t][r][s2] = sq[s2];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 4u * NT; i += OSG * 32) {
+      const uint t = i / 4, s2 = i % 4;
+      float a = 0.f;
+      for (int r = 0; r < 8; ++r) a += sqa[t][r][s2];
+      ssq[(t * 4 + s2) * SSQS + tg] = a;
+    }
+    return;
+  }
+#endif
   const uint row = tg * 4;
   float acc[4][NT];
   zero(acc);
@@ -863,7 +1173,16 @@ inline void router_rows(device const bfloat* X, device const bfloat* DWd, device
   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 // softmax over 256 experts, top-8 (ties to the higher id), renormalise; then the sorted unique experts.
 // Run by a whole threadgroup of nsg simdgroups; the result lands in threadgroup memory.
-template <int NT> inline void route_tg(device const float* logits, threadgroup Route& R, uint sg, uint nsg, uint lane, uint tid) {
+#if PUNIQ
+#define PUNIQ_SCR , threadgroup int* scr
+#define PUNIQ_DECL threadgroup int scr[32];
+#define PUNIQ_PASS , scr
+#else
+#define PUNIQ_SCR
+#define PUNIQ_DECL
+#define PUNIQ_PASS
+#endif
+template <int NT> inline void route_tg(device const float* logits, threadgroup Route& R, uint sg, uint nsg, uint lane, uint tid PUNIQ_SCR) {
   for (uint t = sg; t < (uint)NT; t += nsg) {
     float l[8];
     float m = -INFINITY;
@@ -895,11 +1214,57 @@ template <int NT> inline void route_tg(device const float* logits, threadgroup R
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+#if ECAP
+  if (NT > 1) {
+    const uint t = tid / TOPK, j = tid % TOPK;
+    bool drop = false;
+    if (tid < (uint)NT * TOPK && t >= 1) {
+      const int e = R.e[t][j];
+      bool other = false;
+      for (int k = 0; k < NT * TOPK; ++k) other |= (uint)(k / TOPK) != t && R.e[k / TOPK][k % TOPK] == e;
+      drop = !other && R.sc[t][j] < ECAP * 0.001f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (drop) { R.e[t][j] = -2; R.sc[t][j] = 0.f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= 1 && tid < (uint)NT) {
+      float sum = 0.f;
+      for (int k = 0; k < TOPK; ++k) sum += R.sc[tid][k];
+      if (sum < 1.f && sum > 0.f) for (int k = 0; k < TOPK; ++k) R.sc[tid][k] = rb(R.sc[tid][k] / sum);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#endif
+#if PUNIQ
+  // PUNIQ (engine.mm puniq): the same sorted unique list built in parallel (expert flags, then a prefix sum over
+  // the 256 ids) instead of one thread's insertion sort of NT * 8 ids
+  if (NT > 1) {  // thread tid owns expert ids b0..b1-1 and looks each up among the NT * 8 picks
+    const uint nth = nsg * 32, ch = (NE + nth - 1) / nth;
+    const uint b0 = min(tid * ch, (uint)NE), b1 = min(b0 + ch, (uint)NE);
+    uint fl = 0;
+    for (uint i = b0; i < b1; ++i)
+      for (int k = 0; k < NT * TOPK; ++k)
+        if (R.e[k / TOPK][k % TOPK] == (int)i) { fl |= 1u << (i - b0); break; }
+    const int c = popcount(fl);
+    const int pre = simd_prefix_exclusive_sum(c);
+    if (lane == 31) scr[sg] = pre + c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int off = pre;
+    for (uint k = 0; k < sg; ++k) off += scr[k];
+    for (uint i = b0; i < b1; ++i) if (fl & (1u << (i - b0))) R.uniq[off++] = (int)i;
+    if (tid == nth - 1) R.nu = off;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return;
+  }
+#endif
   if (tid == 0) {
     int n = 0;
     for (int tt = 0; tt < NT; ++tt)
       for (int j = 0; j < TOPK; ++j) {
         int e = R.e[tt][j], p = 0;
+#if ECAP
+        if (e < 0) continue;  // dropped (ECAP)
+#endif
         while (p < n && R.uniq[p] < e) ++p;
         if (p < n && R.uniq[p] == e) continue;
         for (int q = n; q > p; --q) R.uniq[q] = R.uniq[q - 1];
@@ -963,10 +1328,28 @@ inline void route1(device const float* logits, device Route* route, threadgroup 
 #define RTG ((NE / 4 + 1 + NSG - 1) / NSG)
 template <int BITS, int NT, int DENSE> kernel void router(ROUTER_ARGS) {
   if ((DX & 256) && tg >= RTG) {
-    const uint row = ((tg - RTG) * NSG + sg) * 4;
-    if (row >= FFN) return;
     const uint wpr = HID * BITS / 32, G = HID / 64;
     XPlain xl{X, HID};
+#if ERYTH_TILE && (DX & 0x1000000)
+    {
+      // TILE mode: 8 shared-expert rows per simdgroup as one gate/up tile pair (mv_tile, GU), the same for every NT
+      const uint row = ((tg - RTG) * NSG + sg) * 8;
+      if (row >= FFN) return;
+      threadgroup float tv[NSG][8][NT][2];
+      mv_tile<BITS, NT, 8, XPlain, true>(SGW + row * wpr, SGS + row * G, SGB + row * G, SUW + row * wpr, SUS + row * G,
+                                         SUB + row * G, wpr, G, HID, 8, xl, lane, 32, NT,
+                                         [&](uint r, uint t, float y, float y2) { tv[sg][r][t][0] = y; tv[sg][r][t][1] = y2; });
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = lane; i < 8u * NT; i += 32) {
+        const uint r = i / NT, t = i % NT;
+        float g = rb(tv[sg][r][t][0]), uu = rb(tv[sg][r][t][1]);
+        hout[(t * (TOPK + 1) + TOPK) * FFN + row + r] = bfloat(rb(silu_b(g) * uu));
+      }
+      return;
+    }
+#endif
+    const uint row = ((tg - RTG) * NSG + sg) * 4;
+    if (row >= FFN) return;
     float ag[4][NT], au[4][NT];
     zero(ag); zero(au);
     mv_gu<BITS, NT>(SGW + row * wpr, SGS + row * G, SGB + row * G, SUW + row * wpr, SUS + row * G, SUB + row * G,
@@ -998,16 +1381,54 @@ template <int BITS, int NT, int DENSE> kernel void router(ROUTER_ARGS) {
     if (sg == 0 && lane == 0) atomic_store_explicit(done, 0u, memory_order_relaxed);
     return;
   }
-  route_tg<NT>(logits, R, sg, NSG, lane, sg * 32 + lane);
+  PUNIQ_DECL
+  route_tg<NT>(logits, R, sg, NSG, lane, sg * 32 + lane PUNIQ_PASS);
   for (uint i = sg * 32 + lane; i < sizeof(Route) / 4; i += NSG * 32) ((device int*)route)[i] = ((threadgroup int*)&R)[i];
   if (sg == 0 && lane == 0) atomic_store_explicit(done, 0u, memory_order_relaxed);
 }
 template <int NT> kernel void moe_route(ROUTE_ARGS) {
   threadgroup Route R;
-  route_tg<NT>(logits, R, sg, NT, lane, sg * 32 + lane);
+  PUNIQ_DECL
+  route_tg<NT>(logits, R, sg, NT, lane, sg * 32 + lane PUNIQ_PASS);
   for (uint i = sg * 32 + lane; i < sizeof(Route) / 4; i += NT * 32) ((device int*)route)[i] = ((threadgroup int*)&R)[i];
 }
 template <int BITS, int NT> kernel void moe_gate_up(GU_ARGS) {
+#if ERYTH_TILE && (DX & 0x2000000)
+  {
+    // TILE MoE (DX & 0x2000000): 8 rows of gate and of up per simdgroup as one mv_tile pair over the expert's routed tokens, compacted
+    // (tile row k = the expert's k-th token). An MMA output row depends only on its own input row, so a token's values
+    // do not depend on which other tokens share the expert, nor on NT.
+    const uint RBT = FFN / (GUSG * 8);
+    const uint u = tg / RBT, row = (tg % RBT) * GUSG * 8 + sg * 8;
+    const int nu = route->nu;
+    if ((int)u > nu || ((DX & 256) && (int)u == nu)) return;
+    const bool shared = (int)u == nu;
+    const int e = shared ? -1 : route->uniq[u];
+    const uint wpr = HID * BITS / 32, G = HID / 64;
+    const ulong eo = shared ? 0 : (ulong)e * FFN;
+    device const uint* gw = shared ? SGW : GW + eo * wpr;
+    device const bfloat* gs = shared ? SGS : GS + eo * G;
+    device const bfloat* gb = shared ? SGB : GB + eo * G;
+    device const uint* uw = shared ? SUW : UW + eo * wpr;
+    device const bfloat* us = shared ? SUS : US + eo * G;
+    device const bfloat* ub = shared ? SUB : UB + eo * G;
+    ulong tmap = 0, slmap = 0;
+    int n = 0;
+    for (int t = 0; t < NT; ++t) {
+      int slot = shared ? TOPK : -1;
+      if (!shared) for (int j = 0; j < TOPK; ++j) if (route->e[t][j] == e) slot = j;
+      if (slot >= 0) { tmap |= (ulong)t << (4 * n); slmap |= (ulong)slot << (4 * n); ++n; }
+    }
+    XIdxL xl{X, HID, tmap};
+    mv_tile<BITS, NT, 8, XIdxL, true>(gw + row * wpr, gs + row * G, gb + row * G, uw + row * wpr, us + row * G, ub + row * G,
+                                     wpr, G, HID, 8, xl, lane, 32, n, [&](uint r, uint k, float y, float y2) {
+      if ((int)k >= n) return;
+      const uint t = (tmap >> (4 * k)) & 15u, slot = (slmap >> (4 * k)) & 15u;
+      hout[(t * (TOPK + 1) + slot) * FFN + row + r] = bfloat(rb(silu_b(rb(y)) * rb(y2)));
+    });
+    return;
+  }
+#endif
   const uint RB = FFN / (GUSG * GUR);
   const uint u = tg / RB, row = (tg % RB) * GUSG * GUR + sg * GUR;
   const int nu = route->nu;
@@ -1059,12 +1480,84 @@ template <int BITS, int NT> kernel void moe_gate_up(GU_ARGS) {
   uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 // One threadgroup = 4 output rows; its MDSG simdgroups split the unique experts. Contributions are summed per
 // token in the reference order (ascending router probability = descending slot index), so any NT gives the same sum.
+#if ERYTH_TILE
+// TILE mode loader: compacted slot k reads hin row (token (tmap >> 4k) & 15, expert slot (slmap >> 4k) & 15)
+struct XDn {
+  device const bfloat* h; ulong tmap, slmap;
+  inline void load(uint k, uint kk, thread float* o) const {
+    device const bfloat* p = h + (((tmap >> (4 * k)) & 15u) * (TOPK + 1) + ((slmap >> (4 * k)) & 15u)) * FFN + kk;
+    for (int i = 0; i < 16; ++i) o[i] = float(p[i]);
+  }
+};
+#endif  // ERYTH_TILE
 template <int BITS, int NT> kernel void moe_down(DOWN_ARGS) {
+#if ERYTH_TILE && (DX & 0x2000000)
+  {
+    // TILE MoE (DX & 0x2000000): 8 output rows per threadgroup; simdgroup sg takes experts sg, sg + MDSG, ... (shared last) and runs
+    // each as one mv_tile over that expert's compacted tokens; the per-slot contributions and the injection follow the
+    // scalar kernel's order, with one sum-of-squares partial per 8 rows (hc_pre reads HID / 8)
+    const uint row = tg * 8;
+    const uint wpr = FFN * BITS / 32, G = FFN / 64;
+    const int nu = route->nu;
+    threadgroup float ctb[NT][TOPK + 1][8];
+    threadgroup float sqa[NT][8][4];
+    for (int u = sg; u <= nu; u += MDSG) {
+      const bool shared = u == nu;
+      const int e = shared ? -1 : route->uniq[u];
+      const ulong eo = shared ? 0 : (ulong)e * HID;
+      device const uint* w = (shared ? SDW : DW + eo * wpr) + row * wpr;
+      device const bfloat* s = (shared ? SDS : DS + eo * G) + row * G;
+      device const bfloat* b = (shared ? SDB : DB + eo * G) + row * G;
+      ulong tmap = 0, slmap = 0;
+      int n = 0;
+      float scs[NT];
+      for (int t = 0; t < NT; ++t) {
+        int slot = shared ? TOPK : -1;
+        float sc = shared ? route->sh[t] : 0.f;
+        if (!shared) for (int j = 0; j < TOPK; ++j) if (route->e[t][j] == e) { slot = j; sc = route->sc[t][j]; }
+        if (slot >= 0) { tmap |= (ulong)t << (4 * n); slmap |= (ulong)slot << (4 * n); scs[n] = sc; ++n; }
+      }
+      XDn xl{hin, tmap, slmap};
+      mv_tile<BITS, NT, 8, XDn, false>(w, s, b, w, s, b, wpr, G, FFN, 8, xl, lane, 32, n, [&](uint r, uint k, float y, float) {
+        if ((int)k >= n) return;
+        const uint t = (tmap >> (4 * k)) & 15u, slot = (slmap >> (4 * k)) & 15u;
+        float sc = 0.f;
+        for (int i = 0; i < NT; ++i) if ((uint)i == k) sc = scs[i];
+        const float a = rb(y);
+        ctb[t][slot][r] = shared ? rb(sc * a) : rb(a * sc);
+      });
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sg * 32 + lane;
+    if (tid < (uint)NT * 8) {
+      const uint t = tid / 8, r = tid % 8;
+      float y = 0.f;
+      for (int j = TOPK - 1; j >= 0; --j) y += ctb[t][j][r];
+      float sq[4];
+      injectd(H, proj, t, row + r, rb(rb(y) + ctb[t][TOPK][r]), sq);
+      for (int s2 = 0; s2 < 4; ++s2) sqa[t][r][s2] = sq[s2];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < (uint)NT * 4) {
+      const uint t = tid / 4, s2 = tid % 4;
+      float a = 0.f;
+      for (int r = 0; r < 8; ++r) a += sqa[t][r][s2];
+      ssq[(t * 4 + s2) * SSQS + tg] = a;
+    }
+    return;
+  }
+#endif
   const uint row = tg * 4;
   const uint wpr = FFN * BITS / 32, G = FFN / 64;
   const int nu = route->nu;
   threadgroup float ctb[NT][TOPK + 1][4];
   threadgroup float sqa[NT][4][4];
+#if ECAP
+  if (NT > 1) {  // slots dropped by ECAP contribute 0
+    for (uint i = sg * 32 + lane; i < (uint)NT * (TOPK + 1) * 4; i += MDSG * 32) (&ctb[0][0][0])[i] = 0.f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#endif
   for (int u = sg; u <= nu; u += MDSG) {
     const bool shared = u == nu;
     const int e = shared ? -1 : route->uniq[u];
@@ -1078,6 +1571,9 @@ template <int BITS, int NT> kernel void moe_down(DOWN_ARGS) {
       ldw<BITS>(w + r * wpr + lane * (BITS / 2), wq[r]);
       ws[r] = float(s[r * G + (lane >> 2)]); wb[r] = float(b[r * G + (lane >> 2)]);
     }
+    constexpr bool HV = MVH && NT > 1;
+    float wf[HV ? 4 : 1][16];
+    if (HV) for (int r = 0; r < 4; ++r) wexp<BITS>(wq[r], wf[r]);
     for (int t = 0; t < NT; ++t) {
       int slot = -1;
       float sc = 0.f;
@@ -1089,7 +1585,7 @@ template <int BITS, int NT> kernel void moe_down(DOWN_ARGS) {
       for (int i = 0; i < 16; ++i) hx[i] = float(hp[i]);
       float xsum = prescale16<BITS>(hx, xs);
       for (int r = 0; r < 4; ++r) {
-        float a = fma(ws[r], qdot16<BITS>(wq[r], xs), wb[r] * xsum);
+        float a = fma(ws[r], HV ? qdot16f(wf[r], xs) : qdot16<BITS>(wq[r], xs), wb[r] * xsum);
         a = rb(simd_sum(a));
         if (lane == 0) ctb[t][slot][r] = shared ? rb(sc * a) : rb(a * sc);
       }
@@ -1770,6 +2266,210 @@ kernel void argmax_final(ARGMAX_ARGS) {
   }
 }
 
+#if FHEAD
+// fast mode, approximate head (engine.mm fhead, --fast-head): lm_headq (lm_head on an FHB-bit copy of the head made
+// at load) scores every vocab row; head_rescore then takes, per token row, the ids whose approximate logit is within
+// delta of the approximate maximum (at most FHCAP; delta halves until they fit), computes their exact logits with
+// the same mv arithmetic as lm_head (so the same values), and picks the first maximum among them. The result equals
+// the exact argmax unless the exact winner's approximate logit falls more than delta below the approximate maximum.
+// With write_logits the row gets the approximate logits, the candidates' exact ones on top.
+#define FHCAP 1024
+kernel void head_rescore(device const bfloat* X [[buffer(0)]], device const uint* W [[buffer(1)]],
+                         device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
+                         device const float2* part [[buffer(4)]], device const float* alog [[buffer(5)]],
+                         device float* logits [[buffer(6)]], constant StepP& P [[buffer(7)]], constant uint& ntg [[buffer(8)]],
+                         constant float& delta [[buffer(9)]], device int* out [[buffer(10)]], device atomic_uint* stats [[buffer(11)]], constant uint& vocab [[buffer(12)]],
+                         uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint t = tg;
+  threadgroup float red[32];
+  threadgroup int cand[FHCAP];
+  threadgroup float cval[FHCAP];
+  threadgroup atomic_uint nc;
+  threadgroup float thr_s, mx_s;
+  float m = -INFINITY;
+  for (uint i = tid; i < ntg; i += 1024) m = max(m, part[t * ntg + i].x);
+  m = simd_max(m);
+  if (lane == 0) red[sg] = m;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float v = simd_max(red[lane]);
+    if (lane == 0) { mx_s = v; thr_s = v - delta; }
+  }
+  device const float* r = alog + (ulong)t * vocab;
+  uint n = 0;
+  for (int tr = 0; tr < 6; ++tr) {
+    if (tid == 0) atomic_store_explicit(&nc, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float thr = thr_s;
+    for (uint i = tid; i < vocab; i += 1024)
+      if (r[i] >= thr) {
+        uint k = atomic_fetch_add_explicit(&nc, 1u, memory_order_relaxed);
+        if (k < FHCAP) cand[k] = (int)i;
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    n = atomic_load_explicit(&nc, memory_order_relaxed);
+    if (n <= FHCAP) break;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) thr_s = mx_s - (mx_s - thr_s) * 0.5f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0) {
+    atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[1], min(n, (uint)FHCAP), memory_order_relaxed);
+    if (n > FHCAP) atomic_fetch_add_explicit(&stats[2], 1u, memory_order_relaxed);
+  }
+  n = min(n, (uint)FHCAP);
+  const uint wpr = HID * MODEL_BITS / 32, G = HID / 64;
+  XPlain xl{X + (ulong)t * HID, HID};
+  for (uint c = sg; c < n; c += 32) {
+    const uint id = (uint)cand[c];
+    float acc[4][1];
+    zero(acc);
+    mv<MODEL_BITS, 1, 4>(W + id * wpr, S + id * G, B + id * G, wpr, G, HID, 1, xl, acc, lane, 32);
+    ssum(acc);
+    if (lane == 0) cval[c] = rb(acc[0][0]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float bv = -INFINITY; int bi = 0x7fffffff;
+    for (uint c = lane; c < n; c += 32) {
+      const float v = cval[c]; const int id = cand[c];
+      if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    const float m2 = simd_max(bv);
+    const int i2 = simd_min(bv == m2 ? bi : 0x7fffffff);
+    if (lane == 0) out[t] = i2;
+  }
+  if (P.write_logits) {
+    device float* lo = logits + (ulong)t * vocab;
+    for (uint i = tid; i < vocab; i += 1024) lo[i] = r[i];
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint c = tid; c < n; c += 1024) lo[cand[c]] = cval[c];
+  }
+}
+#if ERYTH_TILE  // certified head (--fast-head 2): exact but every vocab row is a candidate in practice
+// Certified head (engine.mm fhead 2, exact): the same pre-head, but the candidate set is derived from a bound
+// instead of a delta. For vocab row i, the exact logit before rounding, e_i = x . W_i, and the pre-head's a_i = x . Wq_i
+// differ by x . (W_i - Wq_i) plus both dot products' float rounding; cerr[i] (fhead_build, float64, rounded up)
+// = ||W_i - Wq_i||_2 + 3e-4 * (||W_i||_abs + ||Wq_i||_abs), where ||.||_abs is the 2-norm of the per-element sums
+// |s q| + |b| of the affine form the kernels evaluate, so |e_i - a_i| <= ||x||_2 cerr[i] (Cauchy-Schwarz; 3e-4 is
+// 2.5x the float32 bound n u = 2048 * 2^-24 for a 2048-term sum). a_i itself is stored rounded to bfloat16
+// (relative error <= 2^-9, allowed 2^-8). So e_i lies in [L_i, U_i] with L_i = a_i - nx cerr_i - |a_i|/256,
+// U_i = a_i + nx cerr_i + |a_i|/256, nx = 1.001 ||x||_2. With T = max_i L_i, every id outside the candidate set
+// {i : U_i >= T - (|T| + 1)/64} has e_i < e_j - (|e_j| + 1)/64 for some j, so after bfloat16 rounding of the final
+// logits (relative 2^-9 each) its logit is strictly below row j's: it can be neither the maximum nor tied with it.
+// The candidates' exact logits are computed with lm_head's own mv arithmetic and the first maximum is taken, as
+// argmax_final does, so the token equals the exact head's token for every input. There is no candidate cap (device
+// scratch of vocab entries per row): a wide set only costs time.
+kernel void head_cert(device const bfloat* X [[buffer(0)]], device const uint* W [[buffer(1)]],
+                      device const bfloat* S [[buffer(2)]], device const bfloat* B [[buffer(3)]],
+                      device const float* alog [[buffer(4)]], device float* logits [[buffer(5)]],
+                      constant StepP& P [[buffer(6)]], device int* out [[buffer(7)]], device atomic_uint* stats [[buffer(8)]],
+                      constant uint& vocab [[buffer(9)]], device const float* cerr [[buffer(10)]],
+                      device int* cand [[buffer(11)]], device float* cval [[buffer(12)]],
+                      uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint t = tg;
+  threadgroup float red[32];
+  threadgroup float nx_s, T_s;
+  threadgroup atomic_uint nc;
+  float q = 0.f;
+  for (uint k = tid; k < HID; k += 1024) { const float v = float(X[(ulong)t * HID + k]); q = fma(v, v, q); }
+  q = simd_sum(q);
+  if (lane == 0) red[sg] = q;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const float v = simd_sum(red[lane]);
+    if (lane == 0) { nx_s = sqrt(v) * 1.001f + 1e-6f; atomic_store_explicit(&nc, 0u, memory_order_relaxed); }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float nx = nx_s;
+  device const float* r = alog + (ulong)t * vocab;
+  float L = -INFINITY;
+  for (uint i = tid; i < vocab; i += 1024) { const float a = r[i]; L = max(L, a - nx * cerr[i] - fabs(a) * 0.00390625f); }
+  L = simd_max(L);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0) red[sg] = L;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const float v = simd_max(red[lane]);
+    if (lane == 0) T_s = v - (fabs(v) + 1.f) * 0.015625f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float T = T_s;
+  device int* cd = cand + (ulong)t * vocab;
+  device float* cv = cval + (ulong)t * vocab;
+  for (uint i = tid; i < vocab; i += 1024) {
+    const float a = r[i];
+    if (a + nx * cerr[i] + fabs(a) * 0.00390625f >= T) cd[atomic_fetch_add_explicit(&nc, 1u, memory_order_relaxed)] = (int)i;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  const uint n = atomic_load_explicit(&nc, memory_order_relaxed);
+  if (tid == 0) {
+    atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats[1], n, memory_order_relaxed);
+    atomic_fetch_max_explicit(&stats[3], n, memory_order_relaxed);
+  }
+  const uint wpr = HID * MODEL_BITS / 32, G = HID / 64;
+  XPlain xl{X + (ulong)t * HID, HID};
+  for (uint c = sg; c < n; c += 32) {
+    const uint id = (uint)cd[c];
+    float acc[4][1];
+    zero(acc);
+    mv<MODEL_BITS, 1, 4>(W + id * wpr, S + id * G, B + id * G, wpr, G, HID, 1, xl, acc, lane, 32);
+    ssum(acc);
+    if (lane == 0) cv[c] = rb(acc[0][0]);
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  float bv = -INFINITY; int bi = 0x7fffffff;
+  for (uint c = tid; c < n; c += 1024) {
+    const float v = cv[c]; const int id = cd[c];
+    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+  }
+  const float m1 = simd_max(bv);
+  const int i1 = simd_min(bv == m1 ? bi : 0x7fffffff);
+  threadgroup float rv[32];
+  threadgroup int ri[32];
+  if (lane == 0) { rv[sg] = m1; ri[sg] = i1; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const float v = rv[lane]; const int id = ri[lane];
+    const float m2 = simd_max(v);
+    const int i2 = simd_min(v == m2 ? id : 0x7fffffff);
+    if (lane == 0) out[t] = i2;
+  }
+  if (P.write_logits) {  // the candidates' logits are exact, the others the pre-head's (callers needing all exact
+    device float* lo = logits + (ulong)t * vocab;  // logits do not use the certified head)
+    for (uint i = tid; i < vocab; i += 1024) lo[i] = r[i];
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint c = tid; c < n; c += 1024) lo[cd[c]] = cv[c];
+  }
+}
+#endif  // ERYTH_TILE (certified head)
+#endif
+
+// fast mode (engine.mm encode_verify_p, QW_FASTHEAD=1): argmax of each fp32 logits row written by the batched head
+// (qmm_f), first maximum as argmax_final; one threadgroup of 1024 per row
+kernel void argmax_rows(device const float* lg [[buffer(0)]], device int* out [[buffer(1)]], constant uint& vocab [[buffer(2)]],
+                        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  device const float* r = lg + (ulong)tg * vocab;
+  float bv = -INFINITY, bi = 3.0e38f;
+  for (uint i = tid; i < vocab; i += 1024) { float v = r[i]; if (v > bv) { bv = v; bi = float(i); } }
+  threadgroup float2 sb[32];
+  float m = simd_max(bv);
+  float mi = simd_min(bv == m ? bi : 3.0e38f);
+  if (lane == 0) sb[sg] = float2(m, mi);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float2 v = sb[lane];
+    float m2 = simd_max(v.x);
+    float i2 = simd_min(v.x == m2 ? v.y : 3.0e38f);
+    if (lane == 0) out[tg] = (int)i2;
+  }
+}
+
 kernel void null_k() {}  // QW_NULLK timing experiments
 
 // ---------------------------------------------------------------- bandwidth probe (sum of uint4)
@@ -2137,6 +2837,118 @@ kernel void qmmn(QMM_ARGS) {
     }
   }
 }
+
+#if ERYTH_TILE
+// TILE mode on the neural accelerators (DX & 0x1000000 with tensor ops, QW_TLNX=1): Y[t][n] = sum_k X[t][k] Wd[n][k]
+// for one block of 64 weight rows and the pass's NT <= 16 tokens as one 16 x 64 matmul2d per K step. The weights are
+// dequantized (s q + b, rounded to half) and the bf16 activations converted to half as in qmmn; rows past NT are
+// zero. The tensor op's output row m depends only on activation row m (tools/row_invariance.mm), so a token's values
+// do not depend on NT: verify passes equal the same mode's sequential decode. Weight row n's pointers come from
+// wrow(n) -> (W, S, B) of that row; ld(t, k) is activation (t, k) as float. Results land in Cs[t * 64 + n].
+template <int BITS, typename WR, typename LD>
+inline void nx_tile(uint K, uint NTv, WR wrow, LD ld, threadgroup half* smem, threadgroup float* Cs, uint tid) {
+  constexpr int BM = 16, BN = 64, BK = NBK, WPT = BK / 2;
+  constexpr int TA = BM * BK, TB = BN * BK;
+  constexpr int EPT = BM * BK / 128, TPR = BK / EPT;
+  const uint xr = tid / TPR, xc = (tid % TPR) * EPT;
+  const bool xvalid = xr < NTv;
+  const uint wr = tid / 2, wc = (tid % 2) * WPT;
+  device const uint* Wp; device const bfloat* Sp; device const bfloat* Bp;
+  wrow(wr, Wp, Sp, Bp);
+  float xv[EPT], wv[WPT];
+  auto load = [&](uint k0) {
+    for (int i = 0; i < EPT; ++i) xv[i] = xvalid ? ld(xr, k0 + xc + i) : 0.f;
+    const uint kk = k0 + wc;
+    const float sc = float(Sp[kk / 64]), bs = float(Bp[kk / 64]);
+    for (int g = 0; g < WPT / 16; ++g) {
+      uint q[BITS / 2];
+      ldw<BITS>(Wp + (kk + 16 * g) * BITS / 32, q);
+      for (int i = 0; i < 16; ++i) {
+        uint v = BITS == 4 ? (q[i / 8] >> (4 * (i % 8))) & 15u : (q[i / 4] >> (8 * (i % 4))) & 255u;
+        wv[16 * g + i] = fma(sc, float(v), bs);
+      }
+    }
+  };
+  auto stage = [&](threadgroup half* Xs, threadgroup half* Ws) {
+    for (int i = 0; i < EPT; ++i) Xs[xr * BK + xc + i] = half(clamp(xv[i], -65504.f, 65504.f));
+    for (int i = 0; i < WPT; i += 4)
+      *(threadgroup half4*)(Ws + wr * BK + wc + i) = half4(wv[i], wv[i + 1], wv[i + 2], wv[i + 3]);
+  };
+  using tA_t = tensor<threadgroup half, extents<int32_t, BK, BM>, tensor_inline>;
+  using tB_t = tensor<threadgroup half, extents<int32_t, BK, BN>, tensor_inline>;
+  tA_t tA0(smem, extents<int32_t, BK, BM>()), tA1(smem + TA + TB, extents<int32_t, BK, BM>());
+  tB_t tB0(smem + TA, extents<int32_t, BK, BN>()), tB1(smem + 2 * TA + TB, extents<int32_t, BK, BN>());
+  constexpr auto desc = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto cT = op.template get_destination_cooperative_tensor<tA_t, tB_t, float>();
+#pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+    if (cT.is_valid_element(i)) cT[i] = 0.f;
+  load(0);
+  stage(smem, smem + TA);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint it = 0;
+  for (uint k0 = 0; k0 < K; k0 += BK, ++it) {
+    const bool more = k0 + BK < K;
+    if (more) load(k0 + BK);
+    if (it & 1) op.run(tA1, tB1, cT); else op.run(tA0, tB0, cT);
+    if (more) {
+      threadgroup half* nb = smem + ((it + 1) & 1) * (TA + TB);
+      stage(nb, nb + TA);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+    if (cT.is_valid_element(i)) {
+      auto idx = cT.get_multidimensional_index(i);  // (column n, row m)
+      Cs[idx[1] * BN + idx[0]] = cT[i];
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+#define NX_SMEM (2 * (16 * NBK + 64 * NBK))
+// delta_in on the neural accelerators: one threadgroup (4 simdgroups) = 64 rows; epilogue as delta_in
+template <int BITS, int NT> kernel void delta_in_nx(DIN_ARGS) {
+  threadgroup half smem[NX_SMEM];
+  threadgroup float Cs[16 * 64];
+  const uint tid = sg * 32 + lane, r0 = tg * 64;
+  const uint wpr = HID * BITS / 32, G = HID / 64;
+  auto wrow = [&](uint n, thread device const uint*& W, thread device const bfloat*& S, thread device const bfloat*& B) {
+    uint c = min(r0 + n, (uint)(CONVD + VALD + 2 * NVH - 1));
+    if (c < CONVD) { W = QW; S = QS; B = QB; }
+    else if ((c -= CONVD) < VALD) { W = ZW; S = ZS; B = ZB; }
+    else if ((c -= VALD) < NVH) { W = BW; S = BS; B = BB; }
+    else { c -= NVH; W = AW; S = AS; B = AB; }
+    W += c * wpr; S += c * G; B += c * G;
+  };
+  auto ld = [&](uint t, uint k) -> float { return float(X[t * HID + k]); };
+  nx_tile<BITS>(HID, NT, wrow, ld, smem, Cs, tid);
+  if (tid >= 64) return;
+  uint c = r0 + tid;
+  int kind;
+  if (c < CONVD) kind = 0;
+  else if ((c -= CONVD) < VALD) kind = 1;
+  else if ((c -= VALD) < NVH) kind = 2;
+  else if ((c -= NVH) < NVH) kind = 3;
+  else return;
+  float v[NT];
+  for (int t = 0; t < NT; ++t) v[t] = rb(Cs[t * 64 + tid]);
+  if (kind == 0) {
+    float seq[3 + NT];
+    for (int i = 0; i < 3; ++i) seq[i] = float(cstate[i * CONVD + c]);
+    for (int t = 0; t < NT; ++t) { seq[3 + t] = v[t]; xpend[t * CONVD + c] = bfloat(v[t]); }
+    float w0 = convw[c * 4 + 0], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
+    for (int t = 0; t < NT; ++t) {
+      float o = seq[t] * w0 + seq[t + 1] * w1 + seq[t + 2] * w2 + seq[t + 3] * w3;
+      conv_out[t * CONVD + c] = bfloat(silu_b(rb(o)));
+    }
+  } else if (kind == 1) {
+    for (int t = 0; t < NT; ++t) zout[t * VALD + c] = bfloat(v[t]);
+  } else {
+    for (int t = 0; t < NT; ++t) baout[t * 64 + (kind == 2 ? 0 : 32) + c] = bfloat(v[t]);
+  }
+}
+#endif  // ERYTH_TILE
 #endif
 
 // sum the K-slice partials in slice order, then the qmm epilogue (EM 0: bf16, 1: fp32 rb)
@@ -2149,6 +2961,16 @@ kernel void ksum_p(device const float* P [[buffer(0)]], device bfloat* Y [[buffe
   const ulong o = (ulong)(m * Q.ymul + Q.yadd) * Q.ldy + n;
   if (em == 1) ((device float*)Y)[o] = rb(v);
   else Y[o] = bfloat(v);
+}
+
+// fast verify (engine.mm encode_verify_p): SwiGLU of the shared expert from fp32 gate and up rows written by two
+// split-K matmuls (G row m: gate in columns 0..N-1, up in N..2N-1), as qmm EM 2's epilogue
+kernel void swiglu_p(device const float* G [[buffer(0)]], device bfloat* Y [[buffer(1)]], constant QP& Q [[buffer(2)]],
+                     uint gid [[thread_position_in_grid]]) {
+  const uint m = gid / Q.N, n = gid % Q.N;
+  if (m >= Q.M) return;
+  const float g = G[(ulong)m * 2 * Q.N + n], u = G[(ulong)m * 2 * Q.N + Q.N + n];
+  Y[(ulong)(m * Q.ymul + Q.yadd) * Q.ldy + n] = bfloat(rb(silu_b(g) * u));
 }
 
 // 1/rms of every (token, stream) of H, from the sum-of-squares partials its last writer published (as hc_pre)
@@ -2721,6 +3543,11 @@ IQN(qmm_dng, 0, 0, 1, 0, 32)
 IQN(qmm_pair, 0, 3, 0, 0, 64)
 IQN(qmm_gug64, 0, 2, 1, 0, 64)
 IQN(qmm_dng64, 0, 0, 1, 0, 64)
+#if ERYTH_TILE
+#define INX(NAME, NT, ...) template [[host_name(#NAME "_" #NT)]] kernel void NAME<QBITS, NT>(__VA_ARGS__);
+INX(delta_in_nx, 1, DIN_ARGS) INX(delta_in_nx, 2, DIN_ARGS) INX(delta_in_nx, 3, DIN_ARGS) INX(delta_in_nx, 4, DIN_ARGS)
+INX(delta_in_nx, 5, DIN_ARGS) INX(delta_in_nx, 6, DIN_ARGS) INX(delta_in_nx, 7, DIN_ARGS) INX(delta_in_nx, 8, DIN_ARGS)
+#endif
 #else
 #define I2(NAME, NT, ...) template [[host_name(#NAME "_" #NT)]] kernel void NAME<QBITS, NT>(__VA_ARGS__);
 #define I1(NAME, NT, ...) template [[host_name(#NAME "_" #NT)]] kernel void NAME<NT>(__VA_ARGS__);
@@ -2752,6 +3579,10 @@ ALLNT1(attn_combine, COMB_ARGS)
 ALLNT1(ple_embed, PLEE_ARGS)
 ALLNT1(ple_mix, PLEM_ARGS)
 ALLNT2(lm_head, LMH_ARGS)
+#if FHEAD  // the approximate pre-head on the FHB-bit copy
+#define IQH(NT) template [[host_name("lm_headq_" #NT)]] kernel void lm_head<FHB, NT>(LMH_ARGS);
+IQH(1) IQH(2) IQH(3) IQH(4) IQH(5) IQH(6) IQH(7) IQH(8)
+#endif
 ALLNT2(mtp_fuse, MTPFUSE_ARGS)
 ALLNT3(out_inject, 0, OUT_ARGS)
 ALLNT3(out_inject, 1, OUT_ARGS)

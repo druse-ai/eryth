@@ -11,6 +11,8 @@ per model, one command buffer per token.
 
 - **Lossless speculative decoding.** MTP (`--mtp K --mtp-weights FILE`) or DFlash 2 (`--dflash DIR`); greedy output
   is identical to plain decoding ([design](docs/design.md#dflash-speculative-decoding)).
+- **Fast exact mode.** `--fast-exact` picks the faster drafter per machine and bit width; output still equals plain
+  greedy decoding ([design](docs/design.md#fast-exact-mode---fast-exact)).
 - **Streaming server.** OpenAI-compatible SSE with reasoning and tool calls; disconnect cancels
   ([protocol](docs/protocol.md)).
 - **M5 neural accelerators.** Prefill runs on Metal 4 tensor ops (M5+, macOS 26.2+); `--no-nax` turns them off.

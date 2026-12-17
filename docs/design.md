@@ -176,6 +176,59 @@ tapped target layers (19, 23, 27, 31, 35). It is greedy only, and in the CLI onl
   thinking block, so `tools/df_prompts.py` also cuts two raw continuations from the same pinned sources (CPython code
   and a PG-19 novel, no chat template) at 2K, 16K and 64K; their hashes are in `tools/prompt_set/df_manifest.json`.
 
+## Fast exact mode (`--fast-exact`)
+
+`--fast-exact` turns on only levers whose tokens equal plain greedy decoding by construction. Pass both drafters
+(`--dflash DIR --mtp-weights FILE`); the drafter rule then picks:
+- DFlash at 8 bits;
+- a chain of 2 MTP drafts at 4 bits on GPUs with tensor ops (M5 and later);
+- one MTP draft at 4 bits elsewhere.
+
+On an M4 Pro a chain of 2 lost to a chain of 1, because verify rows cost more there.
+
+Two of its levers are on by default in every mode since 0.2.2, because they change no arithmetic and plain 1-token
+decode stayed the same within noise:
+- **Row split** (`QW_RSPLIT`, `--fast-rsplit 0|1`). A verify pass of nt rows runs hc_pre, hc_post and out_inject as
+  nt threadgroup rows of the 1-row kernel (grid y), instead of one nt-row kernel.
+  - Exact: the decode kernels are row-invariant, so each token row runs the same instructions in the same order
+    whatever nt is. This is the property that makes verify equal sequential decode.
+  - Why it helps: these kernels do per-row work in few threadgroups, and the split spreads that work over the GPU.
+    Verify passes get 5-10% cheaper.
+- **Parallel unique-expert list** (`QW_PUNIQ`, `--fast-puniq 0|1`). For nt > 1, all threads build the sorted list
+  of experts the pass's rows picked (flags per expert id, then a prefix sum), instead of one thread's insertion sort.
+  It is the same sorted set; only the order of work changes.
+
+`QW_RSPLIT=0` / `QW_PUNIQ=0` restore the previous kernels.
+
+Bug fixed in 0.2.2 (all paths). With the MTP head loaded, the prefill's MTP layer (`block_p` with layer index -1)
+read `df_slot_of[-1]`, outside the array, and could overwrite the DFlash drafter's captured context. Tokens were
+never affected, because drafts only decide what the verify pass checks. DFlash acceptance with `--mtp-weights` loaded
+was lower than it should have been, at 8 bits on code most of all.
+
+Measurement tools:
+- `--tf IDS --tf-out FILE` teacher-forces IDS after the prompt and writes every row's logits (FVK1 format).
+  `tools/fvk_kl.py` turns that into full-vocabulary KL and top-1 agreement against a reference.
+- `tools/tok_agree.py` gives the first divergence and the positional agreement of an output against a reference.
+- `--verify-bench REPS` times verify passes of 1-8 and 16 rows (`rows_eq_greedy` checks them against sequential decode).
+- `--profile` times each kernel of the 1-row pass and of verify passes up to `QW_PROFK` rows (default 4).
+- `tools/metal_check.mm` compiles the kernels with given macros without loading a model.
+
+Opt-in knobs that are not exact are off and in no preset:
+- `--fast-accept M`: keep a draft within M logits of the row's top;
+- `--fast-head 1`: an approximate lm_head pre-pass;
+- `--fast-ecap`;
+- `--fast-verify`: batched verify through the prefill kernels;
+- `--fast-mvh`.
+
+`--fast-pld N` (prompt lookup in DFlash rounds) is exact but only wins on prose.
+
+The tiled verify path (8x8 simdgroup-matrix tiles at every row count, `QW_DX` bits 0x1000000 / 0x2000000) and the
+certified head (`--fast-head 2`) compile only with `-DERYTH_TILE=1`. Both are exact against their own plain greedy
+decode, but they lose end to end:
+- A tile costs about what the scalar kernel costs at 3-4 token rows, on M5 Max and M4 Pro alike. Today's drafters
+  accept 2-2.7 tokens per round, so the tile does not pay.
+- The certified head's worst-case bound made every vocabulary row a candidate.
+
 ## Batched prefill
 
 Prompts of 16 tokens or more (`QW_PMIN`) go through a batched path; shorter ones, and the decode passes, use the
