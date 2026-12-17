@@ -20,16 +20,21 @@ import mlx.core as mx
 import numpy as np
 
 
-RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results.jsonl")
+# default for rows without --results: the gitignored .scratch/, like tools/bench.sh; pass --results results.jsonl to
+# add to the published file
+RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".scratch", "results.jsonl")
 
 
 def append_row(row, path=None):
-    import socket
-    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "machine": socket.gethostname(), **row}
+    import machine_state  # tools/machine_state.py: hardware description, not the host name
+    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "machine": machine_state.describe(machine_state.host_facts("")),
+           **row}
     print(json.dumps(row))
     if path == "-":
         return
-    with open(path or RESULTS, "a") as f:
+    path = path or RESULTS
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "a") as f:
         f.write(json.dumps(row) + "\n")
 
 
@@ -115,15 +120,19 @@ def cmd_gen(a):
             for i, tp in enumerate(tops):
                 f.write(f"{i} " + " ".join(f"{k}:{v:.5f}" for k, v in tp) + "\n")
     n = len(out) - 1
+    # decode tok/s after warm-up, defined as in src/engine.mm: over the decoded tokens' times (tt[0] is the first
+    # token, which comes from prefill), skip the first W intervals after the first decoded token. That leaves out the
+    # first W + 1 = 9 decode intervals, the same as the engine. Before this, ref.py measured from tt[W] and left out 8.
     W = 8
-    warm = (len(tt) - 1 - W) / (tt[-1] - tt[W]) if len(tt) > W + 1 else None
+    td = tt[1:]
+    warm = (len(td) - 1 - W) / (td[-1] - td[W]) if len(td) > W + 1 else None
     import mlx_vlm
     append_row({"kind": "mlx-vlm", "mlx_vlm_version": getattr(mlx_vlm, "__version__", "?"), "mlx_version": mx.__version__,
                 "bits": a.bits, "ids": os.path.basename(a.ids), "tag": a.tag, "prompt": len(ids), "gen": n,
                 "warmup": a.warmup, "prefill_step_size": a.prefill_step or 2048,
                 "prefill_s": round(t1 - t0, 4), "prefill_tps": round(len(ids) / (t1 - t0), 2),
                 "decode_s": round(t2 - t1, 4), "decode_tps": round(n / (t2 - t1), 3),
-                "decode_tps_after_warmup": round(warm, 3) if warm else None,
+                "decode_tps_after_warmup": round(warm, 3) if warm else None, "warm_skip_intervals": W + 1,
                 "ms_per_token": round(1e3 * (t2 - t1) / max(n, 1), 3),
                 "max_mb_per_buffer": os.environ.get("MLX_MAX_MB_PER_BUFFER"),
                 "peak_gb": round(mx.get_peak_memory() / 1e9, 2), "with_top_logprobs": bool(a.top),
@@ -241,7 +250,8 @@ def cmd_logits(a):
     toks = read_ids(a.tokens)
     lm = model.language_model
     cache = lm.make_cache()
-    # same split as generate_step: all but the last prompt token in one prefill call, then token by token
+    # all but the last prompt token in one prefill call (not generate_step's prefill_step_size chunks of 2048, so the
+    # reference prefill here can differ from `ref.py gen` in summation order), then token by token
     mx.eval(lm(mx.array([ids[:-1]]), cache=cache).logits)
     feed = [ids[-1]] + toks[:-1]
     agree, gaps, rows = 0, [], []

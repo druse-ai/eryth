@@ -20,6 +20,11 @@
 #   LOADMAX [1.5]  TRIES [3]  GATE_MAX [900 s]: before every row, wait (up to GATE_MAX) until the 1-minute load is
 #              below LOADMAX, no macOS media/knowledge analyser runs and no process uses >= 20% CPU; a row that
 #              tools/bench.sh marks contended is run again, up to TRIES times. Contended rows stay in the file.
+#
+# Exit status: 0 only when every expected row exists, has prefill_tps and decode_tps, and is uncontended. A gate
+# timeout skips that row (it is not run on a busy machine), a failed command or a row without speed counts as missing,
+# and a row still contended after TRIES tries counts as incomplete; each is listed in OUT/failed.txt and at the end,
+# and the script exits 1.
 set -euo pipefail
 : "${MLX:?set MLX to the MLX snapshot directory}"
 cd "$(dirname "$0")/.."
@@ -36,6 +41,8 @@ LOADMAX=${LOADMAX:-1.5}; TRIES=${TRIES:-3}; GATE_MAX=${GATE_MAX:-900}
 BITS=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]+"/config.json")); q=c.get("quantization") or c.get("text_config",{}).get("quantization") or {}; print(q.get("bits",4))' "$MLX")
 has() { [[ " $WHAT " == *" $1 "* ]]; }
 log() { echo "$(date '+%F %T') $*" | tee -a "$OUT/driver.log"; }
+FAILED=()
+fail() { FAILED+=("$*"); echo "$(date '+%F %T') $*" >> "$OUT/failed.txt"; log "$*"; }
 
 DAEMONS="spotlightknowledged mediaanalysisd photoanalysisd cloudphotod"
 gate() {
@@ -45,23 +52,26 @@ gate() {
     d=$(pgrep -lx $DAEMONS | tr '\n' ' ' || true)
     busy=$(ps -Ao pcpu=,comm= | awk '$1 >= 20 {print}' | head -3 | tr '\n' ' ')
     if awk -v l="$l" -v m="$LOADMAX" 'BEGIN {exit !(l < m)}' && [[ -z $d && -z $busy ]]; then return 0; fi
-    if (( SECONDS - t0 > GATE_MAX )); then log "gate timeout: load1 $l, analysers [$d], busy [$busy]"; return 0; fi
+    if (( SECONDS - t0 > GATE_MAX )); then log "gate timeout: load1 $l, analysers [$d], busy [$busy]"; return 1; fi
     sleep 10
   done
 }
 row() {  # row LABEL CMD...: wait for an idle machine, run through bench.sh, redo while contended
   local label=$1 try out; shift
   for (( try = 1; try <= TRIES; try++ )); do
-    gate
+    gate || { fail "$label: not run, machine not idle within GATE_MAX ${GATE_MAX}s"; return 0; }
     log "$label (try $try)"
-    out=$(tools/bench.sh "$label" "$@" | tail -1) || { log "$label FAILED (see .scratch/state)"; return 0; }
+    out=$(tools/bench.sh "$label" "$@" | tail -1) || { fail "$label: command failed (see .scratch/state)"; return 0; }
+    if ! python3 -c 'import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r.get("prefill_tps") is not None and r.get("decode_tps") is not None else 1)' "$out" 2>/dev/null; then
+      fail "$label: no row with prefill_tps and decode_tps"; return 0
+    fi
     if python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("contended") else 1)' "$out"; then
       log "$label contended: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print(r["machine_state"].get("foreign_procs_cpu_ge20"), r.get("foreign_at_start"))' "$out")"
       continue
     fi
     return 0
   done
-  log "$label still contended after $TRIES tries"
+  fail "$label: still contended after $TRIES tries (rows kept, marked contended)"
 }
 
 [ -x build/eryth ] || ./build.sh
@@ -109,5 +119,10 @@ for d in $DEPTHS; do
   fi
 done
 
-[ -s "$RESULTS" ] && python3 tools/bench_table.py "$RESULTS" | tee "$OUT/table.md"
+if [ -s "$RESULTS" ]; then python3 tools/bench_table.py "$RESULTS" | tee "$OUT/table.md"; fi
+if (( ${#FAILED[@]} )); then
+  log "INCOMPLETE: ${#FAILED[@]} of the expected rows are missing or contended (also in $OUT/failed.txt):"
+  for f in "${FAILED[@]}"; do log "  $f"; done
+  exit 1
+fi
 log "done: rows in $RESULTS, table in $OUT/table.md, machine description in $OUT/host.json"
