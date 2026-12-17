@@ -196,6 +196,31 @@ row the driver waited until the 1-minute load was under 1.5 and no process used 
 contended row again, up to 3 times. Four rows were redone. Every M4 Max number below comes from an uncontended row.
 That driver is now `tools/bench_compare.sh`.
 
+`tools/bench_compare.sh` now runs every row through `tools/rowguard.py`, inside a GPU lock file shared by all
+benchmark jobs on the machine (`GPU_LOCK`, default `~/.cache/gpu.lock`, taken with `lockf -k`), and judges contention
+by process id and measured use instead of the 20% ps peak:
+
+- Before a row: memory clean (swap at most 2 GB, normal memory pressure), the GPU idle for 3 s (no utilisation and no
+  process gaining GPU time), thermal pressure nominal, and, when `tools/rowguard.conf` sets them, `rest_s` seconds
+  since the previous row or the GPU below `gpu_temp_max` C (laptops throttle when rows run back to back; we use
+  `{"rest_s": 60, "gpu_temp_max": 60}` on MacBook Pros). If these do not come within 10 minutes the attempt is
+  refused, not run.
+- During the row: the row's own processes are the command's process tree and group, followed by pid. Any other
+  process is foreign CPU when the CPU seconds it used during the row average more than 5% of one core, or exceed 3 s
+  in a row shorter than 60 s; foreign GPU when it gains more than 50 ms (and 1% of the row) of GPU time, or opens a
+  GPU client during the row and does GPU work or exits before the row ends. System helpers that macOS attributes to
+  the row (its "responsible pid", e.g. `MTLCompilerService` compiling the row's shaders) count as the row's own.
+- The row records the evidence per process (`rowguard.cpu_evidence`, `foreign_cpu`, `foreign_gpu_ms`), the thermal
+  state at the start and the worst during the row, and swap and vm_stat deltas around it (`tools/rowannotate.py`).
+  `contended` is the pid rule or a start above nominal thermal pressure; the old name-based flag is kept as
+  `contended_name_rule`, a record only (ps %CPU is a short-window estimate, and flagged rows for daemons that used
+  well under 1% of a core over the row).
+- A refused attempt, a failed pre-check and a contended row all count as one of the 3 tries and are retried.
+- `pause_during_row` in `tools/rowguard.conf` lists desktop apps under `/Applications` to stop (SIGSTOP) for the
+  length of each row, e.g. a chat app that wakes often; they run at least `pause_min_run_s` (20) s between rows and
+  are continued on any exit of the guard. A guard killed with SIGKILL cannot continue them: the next guard start
+  does, and `python3 tools/rowguard.py --cont-leftovers` does it by hand.
+
 What `"contended": false` does and does not show: the sampler sees only the 6 busiest processes of each 5 s sample,
 never counts `WindowServer` and `kernel_task`, and misses bursts between samples. Other processes' GPU work and disk
 I/O that use little CPU are not detected, and the GPU utilisation it records includes the benchmark itself, so an
@@ -313,8 +338,8 @@ MLX=models/mlx-4bit PY=.venv/bin/python NSG=4 LLAMA_BIN=../llama.cpp/build/bin \
 ```
 
 `tools/bench_compare.sh` builds eryth if needed and builds and checks the canonical prompt set, then for each length
-runs mlx-vlm, eryth, llama-bench and llama-server with the settings below, each through `tools/bench.sh`, waiting for
-an idle machine and redoing contended rows. It writes the rows to `<OUT>/results.jsonl`, the machine description to
+runs mlx-vlm, eryth, llama-bench and llama-server with the settings below, each through `tools/bench.sh` under
+`tools/rowguard.py` (above), waiting for an idle machine and redoing refused and contended rows. It writes the rows to `<OUT>/results.jsonl`, the machine description to
 `<OUT>/host.json` and prints the table (`tools/bench_table.py`). All settings are environment variables listed at the
 top of the script (`DEPTHS`, `GEN`, `NSG`, `KV`, `MB`, `WHAT`, `OUT`, `PROMPTS`). `DEPTHS` takes any of the seven
 lengths; how many fit depends on the machine's memory.

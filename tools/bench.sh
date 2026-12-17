@@ -7,6 +7,11 @@
 #      RESULTS (file the rows go to; default .scratch/results.jsonl, not the published results.jsonl: set
 #               RESULTS=results.jsonl explicitly to add rows there);
 #      FOREIGN (regex of processes that mark a row contended when running at the start, default 'pytest');
+#      contended here is a name-based record (FOREIGN at the start, or a process outside the ignore list at >= 20 %
+#               ps %CPU in a state sample). tools/bench_compare.sh runs every row through tools/rowguard.py, whose
+#               verdict by process id and measured CPU seconds and GPU time replaces it (tools/rowannotate.py keeps
+#               this one as contended_name_rule). Run standalone rows the same way:
+#               lockf -k ~/.cache/gpu.lock python3 tools/rowguard.py INFO.json tools/bench.sh LABEL CMD...
 #      ALLOW_UNPINNED=1 runs a command whose prompt file is not part of the canonical set (rows get
 #               "prompt_pinned": false); without it such a command is refused before it starts.
 # Prompts: every file after --ids or --chat-user in the command must be a file of the canonical prompt set
