@@ -9,7 +9,7 @@ each machine's section lists the timestamps of those rows. Where something was n
 2. [Machines](#2-machines)
 3. [Software and weights](#3-software-and-weights)
 4. [Commands](#4-commands)
-5. [Results](#5-results): [M4 Pro](#m4-pro-4-bit-weights), [M4 Max](#m4-max-4-bit-weights), [M5 Max](#m5-max-8-bit-weights)
+5. [Results](#5-results): [M4 Max](#m4-max-4-bit-weights) (same prompt ids for every engine), [M4 Pro](#m4-pro-4-bit-weights), [M5 Max](#m5-max-8-bit-weights)
 6. [Correctness summary](#6-correctness-summary)
 
 ## 1. Method
@@ -29,9 +29,11 @@ each machine's section lists the timestamps of those rows. Where something was n
   timed run. `tools/ref.py gen --warmup 1024` does the same for mlx-vlm (1,024 prompt tokens and 8 generated tokens,
   untimed). llama-server gets one untimed request with the first 1,024 ids and 8 generated tokens. llama-bench runs
   its own untimed warm-up. Exception: the M4 Pro mlx-vlm rows at 2K and 16K had no warm-up.
-- **Repetitions**: eryth, mlx-vlm and llama-server are one timed run per row. llama-bench averages `-r` runs (3, 2 or
-  1, given per machine below) and the row keeps the standard deviation (`stddev_tps` or `prefill_tps_sd`,
-  `decode_tps_sd`).
+- **Repetitions**: eryth, mlx-vlm and llama-server are one timed run per row, so their values have no run-to-run
+  distribution, and how far a repeat would move them was not measured. llama-bench averages `-r` runs (3, 2 or 1,
+  given per machine below) and the row keeps the standard deviation (`stddev_tps` or `prefill_tps_sd`,
+  `decode_tps_sd`); the M4 Max 16K decode value has 5.6 tok/s over 2 runs. The engines ran in a fixed order at each
+  length (on the M4 Max: mlx-vlm, eryth, llama-bench, llama-server), not alternated.
 - **KV cache**: 16-bit for all engines unless a table says otherwise (eryth `--kv 16`, mlx-vlm's default bf16 cache,
   llama.cpp `-ctk f16 -ctv f16`).
 
@@ -106,6 +108,12 @@ benchmark's own used 20% CPU or more in any sample. The processes are listed in
 - **M4 Pro and M5 Max**: rows were run one at a time, without the wait and without redoing contended rows.
   Contended values are marked † in the tables, and the notes under each table name the processes.
 
+What `"contended": false` does and does not show: the sampler sees only the 6 busiest processes of each 5 s sample,
+never counts `WindowServer` and `kernel_task`, and misses bursts between samples. Other processes' GPU work and disk
+I/O that use little CPU are not detected, and the GPU utilisation it records includes the benchmark itself, so an
+uncontended row does not establish an idle GPU or disk. Overlapping work that is known from elsewhere is written in
+the row's `note`; where that applies to a row the sampler did not mark, its values carry ‡.
+
 An earlier M4 Max pass, in which `spotlightknowledged` used a full CPU core throughout, is also in `results.jsonl`
 (rows from 17:13 to 17:53 with `"superseded_by"`); none of its numbers are used here.
 
@@ -124,8 +132,14 @@ for r in map(json.loads, open("results.jsonl")):
               r.get("decode_tps"), r.get("prefill_tps"), "contended" if r.get("contended") else "")' "M4 Max"
 ```
 
-Paths in the rows (`state_dir`, `tokens_file`, `.scratch/...`) point to files on the machine that ran them; they are
-not in this repository.
+Paths in the rows (`state_dir`, `tokens_file`, `ref_tokens`, `.scratch/...`) point to disposable files on the machine
+that ran them; they are not in this repository and were not kept, so they cannot be used as evidence. The rows
+themselves, with their `machine_state` summaries, are the record.
+
+`tools/bench.sh` appends rows to `.scratch/results.jsonl` unless `RESULTS` names another file; adding to the
+published `results.jsonl` takes `RESULTS=results.jsonl`. It names processes in `machine_state` by program only, and
+replaces a host name in a row's `machine` field with the hardware description; the full per-sample file with
+command lines stays in `.scratch/state/`. The published rows predate that and were edited by hand to the same form.
 
 ## 2. Machines
 
@@ -357,7 +371,48 @@ from leaving part of the prompt in the cache.
 ## 5. Results
 
 All values are tok/s. † marks a value from a contended row (a process outside the benchmark at 20% CPU or more
-during it); the processes are named under each table. Row timestamps are 2026-12-16, UTC-5.
+during it); the processes are named under each table. ‡ marks a row the sampler did not mark contended although
+other work is known to have overlapped it (section 1). Row timestamps are 2026-12-16, UTC-5. Every eryth, mlx-vlm and
+llama-server value is a single run.
+
+The M4 Max table comes first because it is the only one where eryth, mlx-vlm and llama.cpp (llama-server) read the
+same prompt id files, in uncontended rows from one build. llama-bench columns measure a different workload (its own
+synthetic tokens; prefill from an empty cache, decode after a context it fills itself) and are kept in separate
+columns.
+
+### M4 Max, 4-bit weights
+
+![Decode and prefill tok/s on the M4 Max](perf-m4max.svg)
+
+| prompt | decode, eryth | decode, mlx-vlm | decode, llama-bench | decode, llama-server | prefill, eryth | prefill, mlx-vlm | prefill, llama-bench | prefill, llama-server |
+|---|---|---|---|---|---|---|---|---|
+| 2K | 125.8 | 75.6 | 70.1 | 69.3 | 1,438 | 1,288 | 1,308 | 1,219 |
+| 16K | 124.0 | 64.9 | 56.7 | 61.7 | 1,218 | 1,195 | 925 | 958 |
+| 64K | 113.6 | 45.4 | 52.3 | 50.8 | 954 | 905 | 799 | 784 |
+| 128K | 109.1 | 31.7 | 47.2 | 45.8 | 899 | 835 | 768 | 738 |
+
+Prompt tokens: eryth, mlx-vlm and llama-server 2,044 / 16,380 / 65,535 / 131,071 (the same id files); llama-bench
+2,048 / 16,384 / 65,536 / 131,072 (synthetic). Both llama.cpp columns use the UD-Q4_K_M GGUF. The chart shows
+llama-bench.
+
+- No value comes from a contended row. Four runs were contended and redone: llama-bench 2K (`XprotectService` 73%),
+  eryth 64K (`launchd` 23%), llama-bench 64K (`launchd` 32%) and mlx-vlm 128K (`searchpartyd` 31%). The contended
+  runs stay in `results.jsonl`.
+- The llama-bench 16K decode value has a standard deviation of 5.6 tok/s over its 2 runs (`decode_tps_sd`).
+
+<details><summary>Rows behind each value</summary>
+
+| prompt | eryth | mlx-vlm | llama-bench | llama-server |
+|---|---|---|---|---|
+| 2K | 18:24:09 | 18:23:56 | 18:26:23 | 18:26:51 |
+| 16K | 18:28:05 | 18:27:42 | 18:29:29 | 18:29:53 |
+| 64K | 18:34:09 | 18:31:31 | 18:42:37 | 18:44:12 |
+| 128K | 18:52:37 | 18:50:03 | 19:01:19 | 19:04:23 |
+
+`python3 tools/bench_table.py results.jsonl --machine "M4 Max" --since 2026-12-16T18:19` prints this table from
+those rows.
+
+</details>
 
 ### M4 Pro, 4-bit weights
 
@@ -395,8 +450,10 @@ Prompt tokens: eryth 2,045 / 16,381 / 65,530 / 131,069; mlx-vlm 2,044 / 16,380 /
 </details>
 
 The weights are not the same size. MLX 4-bit quantizes every matrix to 4 bits, while the UD-Q4_K_M GGUF keeps the
-dense layers and the output head at 8 bits, so llama.cpp reads about 3.2 GB of weights per token against 1.9 GB for
-eryth and mlx-vlm. Most of the decode gap to llama.cpp comes from that, not from the kernels (`docs/vs-llama.md`).
+dense layers and the output head at 8 bits. Counted from the tensor sizes in the file headers (`tools/active_bytes.py`,
+`docs/vs-llama.md`), llama.cpp reads about 3.2 GB of weights per token against 1.9 GB for eryth and mlx-vlm. That is
+an estimate of logical weight bytes, not measured memory traffic, and how much of the decode gap to llama.cpp it
+accounts for was not measured; it is consistent with most of it.
 
 Decode stays flat with depth because attention above 2,048 keys is sparse: the model's own indexer picks 512 blocks
 of 4 tokens to attend to. In eryth's per-kernel profile (`build/eryth ... --profile`) the large matrix-vector kernels
@@ -412,8 +469,8 @@ tokens instead of 285,696 (the `ctx` that `--ctx auto` picks, recorded in the `k
 
 | prompt tokens | decode, 16-bit KV | decode, 8-bit KV | prefill, 16-bit KV | prefill, 8-bit KV | rows (16-bit, 8-bit) |
 |---|---|---|---|---|---|
-| 2,045 | 79.5 | 80.1 | 739 | 717 | 16:49:59, 16:50:18 |
-| 16,381 | 79.0 | 79.4 † | 674 | 653 † | 16:50:58, 16:51:39 |
+| 2,045 | 79.5 ‡ | 80.1 ‡ | 739 ‡ | 717 ‡ | 16:49:59, 16:50:18 |
+| 16,381 | 79.0 ‡ | 79.4 † | 674 ‡ | 653 † | 16:50:58, 16:51:39 |
 | 65,534 | 81.4 † | 81.5 † | 650 † | 635 † | 16:53:34, 16:55:34 |
 | 262,142 | 74.4 † | 71.9 † | 578 † | 586 † | 16:13:12, 17:08:29 |
 | 524,286 | does not fit | 69.7 † | does not fit | 519 † | 16:38:26 |
@@ -422,45 +479,18 @@ The 2K to 64K rows are eryth CLI runs (`--ctx 70000`); the 262K and 524K rows ar
 generated tokens. The 524K row was measured with an earlier 8-bit attention kernel and was not rerun with the
 released one; with that earlier kernel the 262K row gave 76.7 decode and 576 prefill (16:21:12). The contended rows
 ran next to other jobs on the machine (disk scans, a 21 GB copy, file deletion, Spotlight); each row's `note` and
-`machine_state` say which. The 64K and longer prompts here are the internal-notes prompts (section 1).
+`machine_state` say which. The rows 16:49:59, 16:50:18 and 16:50:58 (‡) have `"contended": false`, because no
+foreign process reached 20% CPU in a sample, but their `note` records overlapping file operations by another job (a
+21 GB copy to a network share during the first; `find`/`rm` on the model cache directory during the other two, with
+disk throughput peaking at 3.5 GB/s in `machine_state.disk_mb_s_max`). The records are left as measured. Every pair here
+is one run of each setting. The 64K and longer prompts here are the internal-notes prompts (section 1).
 
 Teacher-forced over 64 steps against the 16-bit cache, the 8-bit cache picks the same top token at 59, 64, 58 and 59
 of 64 positions at 2K, 16K, 64K and 262K, with a mean KL divergence of 0.019, 0.020, 0.043 and 0.021 (`kv_compare`
-rows 16:56:33 to 17:08:29), about the spread between two runs of the 16-bit cache.
-
-### M4 Max, 4-bit weights
-
-![Decode and prefill tok/s on the M4 Max](perf-m4max.svg)
-
-| prompt | decode, eryth | decode, mlx-vlm | decode, llama-bench | decode, llama-server | prefill, eryth | prefill, mlx-vlm | prefill, llama-bench | prefill, llama-server |
-|---|---|---|---|---|---|---|---|---|
-| 2K | 125.8 | 75.6 | 70.1 | 69.3 | 1,438 | 1,288 | 1,308 | 1,219 |
-| 16K | 124.0 | 64.9 | 56.7 | 61.7 | 1,218 | 1,195 | 925 | 958 |
-| 64K | 113.6 | 45.4 | 52.3 | 50.8 | 954 | 905 | 799 | 784 |
-| 128K | 109.1 | 31.7 | 47.2 | 45.8 | 899 | 835 | 768 | 738 |
-
-Prompt tokens: eryth, mlx-vlm and llama-server 2,044 / 16,380 / 65,535 / 131,071 (the same id files); llama-bench
-2,048 / 16,384 / 65,536 / 131,072 (synthetic). Both llama.cpp columns use the UD-Q4_K_M GGUF. The chart shows
-llama-bench.
-
-- No value comes from a contended row. Four runs were contended and redone: llama-bench 2K (`XprotectService` 73%),
-  eryth 64K (`launchd` 23%), llama-bench 64K (`launchd` 32%) and mlx-vlm 128K (`searchpartyd` 31%). The contended
-  runs stay in `results.jsonl`.
-- The llama-bench 16K decode value has a standard deviation of 5.6 tok/s over its 2 runs (`decode_tps_sd`).
-
-<details><summary>Rows behind each value</summary>
-
-| prompt | eryth | mlx-vlm | llama-bench | llama-server |
-|---|---|---|---|---|
-| 2K | 18:24:09 | 18:23:56 | 18:26:23 | 18:26:51 |
-| 16K | 18:28:05 | 18:27:42 | 18:29:29 | 18:29:53 |
-| 64K | 18:34:09 | 18:31:31 | 18:42:37 | 18:44:12 |
-| 128K | 18:52:37 | 18:50:03 | 19:01:19 | 19:04:23 |
-
-`python3 tools/bench_table.py results.jsonl --machine "M4 Max" --since 2026-12-16T18:19` prints this table from
-those rows.
-
-</details>
+rows 16:56:33 to 17:08:29). The control, the 16-bit cache with attention's fp32 sums reordered (`QW_KS=32`), gives
+0.019 at 2K and 0.011 at 16K (rows 15:55:42 and 15:59:17, both contended): the same at 2K and about half of the 8-bit cache's at
+16K. It measures sensitivity to summation order only, and no control was run at 64K or 262K, so the 64K value of
+0.043 has nothing to be compared with. One prompt per length.
 
 ### M5 Max, 8-bit weights
 
@@ -490,9 +520,10 @@ Against mlx-vlm (8-bit MLX weights, the same id files) and llama.cpp (llama-benc
 Prompt tokens: eryth and mlx-vlm 2,045 / 16,381 / 65,535 / 262,143; llama-bench 2,048 / 16,384 / 65,536 / 262,144.
 
 - mlx-vlm and llama.cpp use the M5 GPU's matrix accelerators (Metal 4 tensor ops) for prefill; eryth's kernels do
-  not yet. That is why eryth prefills slower than both here and faster than both on the M4 chips.
-- The MLX 8-bit weights (59.9 GB) and the Q8_0 GGUF (60.0 GB) are close in size, so here the three engines read
-  about the same bytes per token, unlike the 4-bit comparison.
+  not yet. That is the likely reason eryth prefills slower than both here and faster than both on the M4 chips; it
+  was not isolated (no runs with the accelerators disabled).
+- The MLX 8-bit weights (59.9 GB) and the Q8_0 GGUF (60.0 GB) are close in size, so here the three engines should
+  read about the same weight bytes per token, unlike the 4-bit comparison (not counted per tensor for these files).
 - Contended rows: eryth 16K, 16-bit KV (`launchd` 22%); eryth 256K, 16-bit KV (`MTLCompilerService` 29%); eryth 256K,
   8-bit KV (Spotlight metadata server 286% and others); eryth 512K and 1M (Spotlight, `spotlightknowledged`, `routined`
   and others); llama-bench prefill 2K (a metrics exporter, 21%); llama-bench 256K prefill (`PerfPowerServices` 169%
@@ -519,9 +550,12 @@ disagreement within 0.75 nats) and 124 of 128 at 16K (within 0.375 nats); `corre
 ## 6. Correctness summary
 
 The engine follows mlx-vlm's numerics: bf16 rounding at the same points, the same router tie-break and the same
-argmax. Each layer matches mlx-vlm to about 2e-3 relative L2 on the same input. Token-for-token identity over long
-generations is out of reach for any implementation of this model, because about 40% of tokens have an exact bf16 tie
-between the 8th and 9th expert, so one rounding difference swaps an expert. mlx-vlm's own prefill and
-token-by-token paths differ by 39% at the last layer. Fed the engine's output, mlx-vlm picks the same token at
-125 of 128 steps at 2K and 126 of 128 at 16K, and every disagreement is within 0.25 nats (M4 Pro, `correctness`
-rows 13:06:31 and 13:11:31). Details in `docs/correctness.md`.
+argmax. The three layers compared (0, 2 and 3 of 40) match mlx-vlm to 1.6-1.8e-3 (attention or delta half) and
+2.8-3.8e-3 (MoE half) relative L2 on the same input; the other layers, including the PLE layer 1, were not compared
+one by one. Token-for-token identity over long generations is not to be expected: in layer 2 on a 498-token prompt,
+183 of 498 tokens (37%) had an exact bf16 tie between the 8th and 9th expert, so one rounding difference swaps an
+expert. mlx-vlm's own prefill and token-by-token paths differ by 39% at the last layer. Fed the engine's output,
+mlx-vlm picks the same token at 125 of 128 steps at 2K and 126 of 128 at 16K, and every disagreement is within 0.25
+nats (M4 Pro, one prompt per length, `correctness` rows 13:06:31 and 13:11:31). These comparisons used the build of
+13:06; attention's block size and the `hc_pre` split changed later that day (fp32 summation order only) and the
+comparison was not rerun. Details in `docs/correctness.md`.
