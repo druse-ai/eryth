@@ -33,8 +33,8 @@ use tokio::sync::oneshot;
 pub const USAGE: &str = "\
 usage: eryth server --model DIR [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--ctx N|auto]
                     [--kv {8,16}] [--host HOST] [--port PORT] [--model-id ID] [--snapshots K]
-                    [--snapshot-gb GB] [--spec N] [--mtp K --mtp-weights FILE] [--stats-log FILE]
-                    [--cache-generated] [--max-queue N]
+                    [--snapshot-gb GB] [--spec N] [--mtp K] [--mtp-weights FILE] [--exact-plain]
+                    [--stats-log FILE] [--cache-generated] [--max-queue N]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
 POST /v1/chat/completions, GET /v1/models, GET /health (503 until the engine has loaded).
@@ -53,9 +53,11 @@ options:
   --snapshots K       prompt snapshots kept (newest K, default 4)
   --snapshot-gb GB    also evict snapshots beyond this many GB (0 = off, default)
   --spec N            prompt-lookup draft length passed to generate (0 = off, default)
-  --mtp K             MTP speculative decoding: up to K (1-3) drafts per pass from the model's MTP head; greedy
-                      output is the plain greedy output, sampled output follows the model's distribution
-  --mtp-weights FILE  the MTP head (tools/mtp_extract.py), loaded by the engine; needed for --mtp
+  --mtp K             MTP drafts per pass (1-3) for every request. Default: the engine's fast exact choice (2 at
+                      4 bits on M5, else 1) when it has an MTP head; greedy output is the plain greedy output,
+                      sampled output follows the model's distribution
+  --mtp-weights FILE  the MTP head; default: the one `eryth drafters --model DIR` made, found by the engine
+  --exact-plain       no drafting unless --mtp K (the engine loads no MTP head it was not given)
   --stats-log FILE    append one JSON line per request (timings, cache) here
   --cache-generated   also reuse the engine state holding a reply's generated tokens for the next turn
                       (faster agent turns, but NOT exact: decode and prefill arithmetic differ, so the next
@@ -85,6 +87,8 @@ pub struct Args {
     pub mtp_weights: Option<String>,
     pub stats_log: Option<String>,
     pub cache_generated: bool,
+    /// --exact-plain: the engine drafts only when asked (--mtp K)
+    pub exact_plain: bool,
     pub max_queue: usize,
     /// /test/* endpoints for server/tests (the Python tests read the server's internals through them)
     pub test_hooks: bool,
@@ -115,6 +119,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         mtp_weights: None,
         stats_log: None,
         cache_generated: false,
+        exact_plain: false,
         max_queue: 64,
         test_hooks: false,
         harness: false,
@@ -177,6 +182,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
             "--mtp-weights" => a.mtp_weights = Some(val()?),
             "--stats-log" => a.stats_log = Some(val()?),
             "--cache-generated" => a.cache_generated = true,
+            "--exact-plain" | "--no-fast-exact" => a.exact_plain = true,
             "--max-queue" => {
                 let v = val()?;
                 a.max_queue = v.parse().map_err(|_| bad("--max-queue", &v))?;
@@ -190,8 +196,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
     if !have_model && !a.harness {
         return Err("the following arguments are required: --model".into());
     }
-    if a.mtp > 0 && a.mtp_weights.is_none() {
-        return Err("argument --mtp: needs --mtp-weights FILE (tools/mtp_extract.py)".into());
+    if a.mtp > 0 && a.mtp_weights.is_none() && a.exact_plain {
+        return Err("argument --mtp: with --exact-plain, needs --mtp-weights FILE (eryth drafters --model DIR)".into());
     }
     if a.mtp > 0 && a.spec != 0 {
         return Err("arguments --mtp and --spec are exclusive".into());
@@ -601,8 +607,9 @@ impl Worker {
         });
         let mut timings = timings;
         let t = timings.as_object_mut().unwrap();
-        if self.a.spec != 0 || self.a.mtp != 0 {
-            // speculative decoding (llama-server's names): drafted tokens and how many of them were kept
+        if self.a.spec != 0 || self.a.mtp != 0 || gen.get("spec_drafted").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+            // speculative decoding (llama-server's names): drafted tokens and how many of them were kept (also when
+            // the engine drafted by default: fast exact decoding)
             t.insert("draft_n".into(), json!(gen.get("spec_drafted").and_then(|v| v.as_i64()).unwrap_or(0)));
             t.insert("draft_n_accepted".into(), json!(gen.get("spec_accepted").and_then(|v| v.as_i64()).unwrap_or(0)));
         }
@@ -1337,6 +1344,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     let mut extra: Vec<String> = a.kv.map(|k| vec!["--kv".into(), k.to_string()]).unwrap_or_default();
     if let Some(w) = &a.mtp_weights {
         extra.extend(["--mtp-weights".into(), w.clone()]);
+    }
+    if a.exact_plain {
+        extra.push("--exact-plain".into());
     }
     extra.extend(shlex::split(&a.engine_args).unwrap_or_default());
     let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), extra);

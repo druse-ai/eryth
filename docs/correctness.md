@@ -124,6 +124,24 @@ checked on the M5 Max at 2K, 16K and 64K, 4-bit and 8-bit, on the code, prose an
 in all 18 cells, with corrupted drafts too, and with the row-invariant tile matvec (`QW_DX` bit 0x800000) at fixed
 widths 3 and 7.
 
+## Checks of the 0.2.2 default (fast exact decoding)
+
+Run on 2026-12-17 on the 0.2.2 source, on the machines and weights of the 0.2.1 checks above (M4 Pro: 4-bit; M5 Max:
+4-bit and 8-bit; the M4 Pro has no 8-bit weights), canonical 2K prompt, 128 greedy tokens. The drafters were found
+by the lookup in a temporary `ERYTH_CACHE` holding links to the MTP head (`tools/mtp_extract.py`) and the DFlash 2
+drafter. Every engine run held the GPU locks.
+
+| check | tool | machine | result |
+|---|---|---|---|
+| `--exact-plain` with drafters in the cache does not draft, and equals the build before this change (c38be43) decoding plainly (tokens and top-5 logit dumps) | `tools/default_check.sh` | M4 Pro 4-bit, M5 Max 4-bit and 8-bit | pass on all three; dumps byte-identical |
+| the default without drafter weights: tokens equal plain; the `eryth drafters` hint is printed once, and not with `--quiet` | same | same | pass on all three |
+| a `--dump-logits` run with drafters in the cache looks none up: tokens and top-5 dumps equal `--exact-plain` | same | same | pass on all three |
+| the default with the MTP head found, with MTP and DFlash found, and with `--mtp-weights` alone: tokens equal plain greedy | same | same | pass on all three; the rows' `draft_choice`: M4 Pro `rule-mtp1`; M5 Max 4-bit `rule-mtp2`; M5 Max 8-bit `rule-dflash` with DFlash found, else `rule-mtp1` |
+| the default with only DFlash found: tokens equal plain greedy | same | M4 Pro 4-bit, M5 Max 4-bit | pass on both; M5 Max `rule-dflash`; M4 Pro `rule-plain` (the drafter is loaded, the rule decodes plainly) |
+| serve mode with the default drafts (`generate` without `mtp`): greedy tokens equal plain, plus every earlier serve check | `tools/serve_test.py --mtp-weights` | M4 Pro 4-bit | 36/36 pass (`info.mtp_default` 1); split prefill max \|dlogprob\| 0; MTP sampling TV 0.013 (plain sampling 0.020) |
+| server tests on the mock engine (`--exact-plain` reaches the engine; `--mtp` needs it) | `server/setup.sh`; `cargo test` | M5 Max; cargo on the build Mac | 64 tests OK (1 skipped: needs an external harness); cargo 5/5 |
+| `eryth drafters`: the C++ quantizer against `tools/mtp_extract.py` | `eryth drafters --only ...`, `--sha` | M4 Pro 4-bit, M5 Max 8-bit | hyper-connection and shared-expert tensors byte-identical (4-bit: 33 tensors; 8-bit: 12); the tensor SHA-256 of `mtp_extract.py`'s 4-bit head equals the pinned one. The full download (`eryth drafters --model DIR --with-dflash`) is checked by those SHA-256s before the files get their final names; an end-to-end run of it follows. |
+
 ## Tensor-op prefill
 
 The tensor-op matmuls (M5 and later, `docs/design.md`) accumulate in fp32 with `relaxed_precision` off, from the

@@ -11,8 +11,9 @@ per model, one command buffer per token.
 
 - **Lossless speculative decoding.** MTP (`--mtp K --mtp-weights FILE`) or DFlash 2 (`--dflash DIR`); greedy output
   is identical to plain decoding ([design](docs/design.md#dflash-speculative-decoding)).
-- **Fast exact mode.** `--fast-exact` picks the faster drafter per machine and bit width; output still equals plain
-  greedy decoding ([design](docs/design.md#fast-exact-mode---fast-exact)).
+- **Fast exact decoding, by default.** With drafter weights on disk (`eryth drafters --model DIR` makes them), eryth
+  drafts with the faster drafter for the machine and bit width, and the output equals plain greedy decoding;
+  `--exact-plain` turns drafting off ([design](docs/design.md#fast-exact-decoding-the-default)).
 - **Streaming server.** OpenAI-compatible SSE with reasoning and tool calls; disconnect cancels
   ([protocol](docs/protocol.md)).
 - **M5 neural accelerators.** Prefill runs on Metal 4 tensor ops (M5+, macOS 26.2+); `--no-nax` turns them off.
@@ -46,8 +47,15 @@ macOS 15+ on Apple Silicon:
 
 ```
 brew install druse-ai/tap/eryth     # or: uv tool install eryth / pip install eryth
+eryth drafters --model <snapshot dir>              # drafter weights: ~20% faster decoding, identical output
 eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server (docs/server.md)
 ```
+
+`eryth drafters` builds the drafters on your Mac from the upstream repos (we do not redistribute them; licenses in
+`THIRD_PARTY.md`): the MTP head of `Qwen/Qwen4-35B-A3B`, read with HTTP range requests (1.7 GB) and quantized to
+the model's bits, and with `--with-dflash` the DFlash 2 drafter at a pinned revision (used by the CLI at 8 bits); both
+are checked by SHA-256. It stores them in `~/.cache/eryth` (`$ERYTH_CACHE`), where `eryth`, `eryth serve` and
+`eryth server` find them without flags. No Python needed.
 
 One native binary, no Python. On a 48 GB Mac, raise the GPU memory limit for long context
 (`--ctx auto` uses the model's 1M context, capped by GPU memory):
@@ -56,12 +64,8 @@ One native binary, no Python. On a 48 GB Mac, raise the GPU memory limit for lon
 sudo sysctl iogpu.wired_limit_mb=40960
 ```
 
-Optional draft models (licenses in `THIRD_PARTY.md`):
-
-```
-python tools/mtp_extract.py --bits 4 --out mtp-4bit.safetensors      # MTP head, ~1.7 GB download
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir dflash2
-```
+The drafters can also be given by path (`--mtp-weights FILE`, `--dflash DIR`); `tools/mtp_extract.py` (Python, mlx)
+makes an MTP head with the same tensors.
 
 ## From source
 
@@ -69,7 +73,7 @@ Needs Xcode Command Line Tools and Rust's cargo.
 
 ```
 ./build.sh
-build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 [--mtp 2 --mtp-weights FILE | --dflash DIR]
+build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 [--exact-plain] [--mtp K] [--df K]
 build/eryth tune --model <snapshot dir>      # per-chip tuning
 build/eryth serve --model <snapshot dir>     # engine protocol, JSON lines (docs/protocol.md)
 server/setup.sh                              # server tests, no GPU

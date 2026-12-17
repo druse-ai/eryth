@@ -14,10 +14,10 @@ Checks (all greedy unless noted):
   6. streaming (docs/protocol.md, v1): the token events add up to the reply's ids, which equal the non-streamed ones
      (greedy, spec=3, sampled with a seed, stop_ids); a cancel stops generation with the state holding exactly the
      tokens sent, so greedy continues as if never interrupted; streamed vs plain decode speed over --stream-gen tokens
-  7. with --mtp-weights: greedy MTP drafts (mtp=1..3) give the plain greedy tokens, also after a restore, a split
-     prefill, a plain/MTP mix and a stop; sampled MTP is seed-reproducible and its speculative token follows the
-     model's distribution (TV against the exact probabilities, next to plain sampling's TV); streamed MTP (mtp=1)
-     sends the same ids as the non-streamed reply
+  7. with --mtp-weights: greedy MTP drafts (mtp=1..3, and the default with no mtp field) give the plain greedy
+     tokens, also after a restore, a split prefill, a plain/MTP mix and a stop; sampled MTP is seed-reproducible
+     and its speculative token follows the model's distribution (TV against the exact probabilities, next to plain
+     sampling's TV); streamed MTP (mtp=1) sends the same ids as the non-streamed reply
 Prints one JSON row at the end (speed + results) for tools/bench.sh.
 """
 import argparse
@@ -38,6 +38,10 @@ class Engine:
 
     def __call__(self, **req):
         t = time.perf_counter()
+        # plain unless the check asks otherwise: an engine with an MTP head drafts by default (fast exact decoding);
+        # _default=True sends the request as is, to check that default
+        if req.get("cmd") == "generate" and not req.pop("_default", False):
+            req.setdefault("mtp", 0)
         self.p.stdin.write(json.dumps(req) + "\n")
         self.p.stdin.flush()
         line = self.p.stdout.readline()
@@ -53,6 +57,7 @@ class Engine:
         """generate with stream=true -> the reply plus _events (ids per event), _t (client ms of each event since
         the request), _ack (the cancel's own reply when cancel_after=k sent one after k events)."""
         t = time.perf_counter()
+        req.setdefault("mtp", 0)  # plain unless asked, as in __call__
         self.p.stdin.write(json.dumps({**req, "cmd": "generate", "stream": True}) + "\n")
         self.p.stdin.flush()
         evs, ts, cancelled = [], [], False
@@ -166,6 +171,12 @@ def mtp_checks(e, A, B, G, g1, h1, stop, j, tmp, res, check, dist_n):
     check("mtp_sample_distribution", tv["mtp"] < max(2 * tv["plain"], 0.08),
           f"TV(mtp, exact) {tv['mtp']:.4f} vs TV(plain, exact) {tv['plain']:.4f}, n={res['mtp']['dist_mtp']['n']}/{res['mtp']['dist_mtp']['runs']}, p entropy {ent:.2f} nats, "
           f"draft accepted {res['mtp']['dist_mtp']['accepted']}/{res['mtp']['dist_mtp']['drafted']}")
+    # the default (no mtp, no spec: fast exact decoding) drafts with the MTP head and gives the plain greedy tokens
+    e(cmd="restore", name="A")
+    r = e(cmd="generate", max_tokens=G, temperature=0, _default=True)
+    res["mtp"]["default"] = sums([r])
+    check("mtp_default_same_greedy", r["ids"] == g1["ids"] and r["spec_drafted"] > 0,
+          f"accepted {r['spec_accepted']}/{r['spec_drafted']}")
 
 
 def main():

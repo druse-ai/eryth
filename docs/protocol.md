@@ -3,9 +3,11 @@
 v1 (eryth 0.2.0) adds token streaming: `generate` with `"stream": true`, and the `cancel` command. Without
 `stream` every command behaves and replies as in v0 (eryth 0.1). `info` says `"protocol": 1` and `"stream": true`.
 
-`eryth serve --model <dir> [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE] [--no-nax] [--tune FILE|off]`
-loads the model once and reads commands from stdin, one JSON object per line, answering each with one JSON line on
-stdout (logs go to stderr). The OpenAI-compatible server (`eryth server`, `server-rs/`) owns tokenization, the chat
+`eryth serve --model <dir> [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE] [--exact-plain] [--quiet]
+[--no-nax] [--tune FILE|off]` loads the model once and reads commands from stdin, one JSON object per line, answering each with one JSON line on
+stdout (logs go to stderr). Without `--mtp-weights` it loads the MTP head `eryth drafters` made, if it finds one
+(docs/design.md, fast exact decoding), unless `--exact-plain`; without any it prints one hint line to stderr
+(`--quiet` silences it). The OpenAI-compatible server (`eryth server`, `server-rs/`) owns tokenization, the chat
 template, tool-call and reasoning parsing and the prompt cache; the engine only sees token ids.
 
 All replies carry `"ok": true|false` and, on error, `"error": "<text>"`. Times are milliseconds, measured on the
@@ -13,10 +15,10 @@ engine side around GPU work (command buffer completion), not including the pipe.
 
 | cmd | request fields | reply fields |
 |---|---|---|
-| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes` |
+| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `mtp_default` (MTP drafts per pass of a `generate` that asks for neither `mtp` nor `spec`; 0 = plain), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes` |
 | `reset` | | clears the live state (`n_tokens` 0) |
 | `prefill` | `ids` (list of int), optional `path` (`batched` or `chunk8`; default by length: under 16 tokens `chunk8`) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
-| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 1-3; needs `--mtp-weights`), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
+| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head; absent: `mtp_default`, so `"mtp": 0` asks for plain decoding), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
 | `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
 | `truncate` | `n` | only if `n` equals the position of a snapshot or `n_tokens`; otherwise `ok: false` (the delta-net state cannot be rewound arbitrarily) |
@@ -75,7 +77,7 @@ One request at a time (the server queues).
 
 ## Serve mode
 
-`build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE]` implements the
+`build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain]` implements the
 protocol above (v1): `info`, `reset`, `prefill`, `generate` (streaming or not), `snapshot`, `restore`, `truncate`,
 `drop`, `cancel`, plus a debug `logits` command (`k`, optional `dump` path for the raw fp32 next-token row).
 

@@ -144,7 +144,8 @@ class Runner:
     def common(self, full_ctx=False):
         # sweep and exactness runs use a small KV (--bench-ctx; allocating the native context costs ~10 s per run and
         # does not change kernel times: only the KV row stride depends on it); the A/B runs use --ctx
-        return ["--model", self.a.model, "--ctx", self.a.ctx if full_ctx else str(self.a.bench_ctx)]
+        # --exact-plain: kernel launch knobs are tuned on plain decoding (no drafter weights loaded)
+        return ["--model", self.a.model, "--ctx", self.a.ctx if full_ctx else str(self.a.bench_ctx), "--exact-plain"]
 
 
 PROF_HEAD = re.compile(r"\[profile\] pass nt=1 pos=\d+: (\d+) dispatches, sum of kernel times ([\d.]+) us, span ([\d.]+) us")

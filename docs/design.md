@@ -176,15 +176,42 @@ tapped target layers (19, 23, 27, 31, 35). It is greedy only, and in the CLI onl
   thinking block, so `tools/df_prompts.py` also cuts two raw continuations from the same pinned sources (CPython code
   and a PG-19 novel, no chat template) at 2K, 16K and 64K; their hashes are in `tools/prompt_set/df_manifest.json`.
 
-## Fast exact mode (`--fast-exact`)
+## Fast exact decoding (the default)
 
-`--fast-exact` turns on only levers whose tokens equal plain greedy decoding by construction. Pass both drafters
-(`--dflash DIR --mtp-weights FILE`); the drafter rule then picks:
-- DFlash at 8 bits;
-- a chain of 2 MTP drafts at 4 bits on GPUs with tensor ops (M5 and later);
-- one MTP draft at 4 bits elsewhere.
+Since 0.2.2 eryth decodes in fast exact mode by default: it uses only levers whose tokens equal plain greedy decoding
+by construction, and it drafts whenever it has drafter weights. `--exact-plain` (alias `--no-fast-exact`) turns
+drafting off; `--fast-exact`, the 0.2.1 flag, is accepted and changes nothing.
 
-On an M4 Pro a chain of 2 lost to a chain of 1, because verify rows cost more there.
+- **Where the drafters come from.** Given on the command line (`--mtp-weights FILE`, `--dflash DIR`), or found in
+  the model dir's subdirectories, then in `~/.cache/eryth` (`$ERYTH_CACHE`) and its subdirectories: an MTP head is a
+  `.safetensors` file with `mtp.fc_embedding.weight` whose metadata gives the model's bits, a DFlash drafter a dir
+  with `model.safetensors` and a `config.json` that has `dflash_config`. Only what the drafter rule uses is loaded
+  (each costs GPU memory, so context): at 4 bits the MTP head (DFlash only without one), at 8 bits DFlash (the MTP
+  head only without one). With `--exact-plain` nothing is looked up. `eryth drafters --model DIR --list` prints
+  what the lookup finds for a model.
+- **`eryth drafters --model DIR [--with-dflash]`** makes them on the user's Mac, no Python: the 31 `mtp.*` tensors
+  of `Qwen/Qwen4-35B-A3B` (revision c93e56b8) by HTTP range requests (1.7 GB bf16), quantized to the model's bits
+  with MLX's affine scheme (group 64) in the layout `tools/mtp_extract.py` writes, into
+  `~/.cache/eryth/mtp/qwen4-35b-a3b-mtp-<bits>bit.safetensors`; the file gets that name only once the SHA-256 over
+  its tensors equals that of `tools/mtp_extract.py`'s output. `--with-dflash` adds every file of
+  `RadixArk/Qwen4-35B-A3B-Dflash2` at revision 162f0a55 in `~/.cache/eryth/dflash2/`, each checked by size and
+  SHA-256. We do not redistribute either.
+- **Without drafter weights** eryth prints one line to stderr (`--quiet` silences it) and decodes plain:
+  `eryth: no drafter weights found; eryth drafters --model DIR makes decoding ~20% faster with identical output`.
+- **The drafter rule** (no `--mtp K`, `--df K` or `--draft auto` given):
+  - both drafters: DFlash at 8 bits; at 4 bits a chain of 2 MTP drafts on GPUs with tensor ops (M5 and later), one
+    MTP draft elsewhere (on an M4 Pro a chain of 2 lost to a chain of 1, because verify rows cost more there);
+  - the MTP head only: the same MTP chain lengths, at both bit widths;
+  - DFlash only: DFlash, adaptive width up to 3; but a DFlash drafter that was found (not named) with a 4-bit model
+    on a GPU without tensor ops gives plain decoding, which was faster there (M4 Max, canon 2K: 165 vs 150 tok/s).
+- **Serve mode and the server.** `eryth serve` loads the MTP head it finds and drafts with it in every `generate`
+  that has neither `mtp` nor `spec` (2 per pass at 4 bits on M5, else 1; `info` reports it as `mtp_default`).
+  `"mtp": 0` asks for plain decoding. `eryth server` runs the engine that way; `eryth server --exact-plain` passes
+  `--exact-plain` to it. Greedy output is the plain greedy output; sampled output follows the model's distribution,
+  but a seed can give different tokens than plain sampling with that seed.
+- Prompt lookup (`--spec K`) is not combined with the default drafting: with `--spec`, nothing is looked up. Neither
+  do diagnostic runs (`--dump-logits`, `--dump-layers`, `--profile`, `--verify-bench`, `--tf`, `--probe`,
+  `--draft-test`, `--bw`): they measure or dump the plain pass.
 
 Two of its levers are on by default in every mode since 0.2.2, because they change no arithmetic and plain 1-token
 decode stayed the same within noise:

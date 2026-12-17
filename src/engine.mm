@@ -3283,10 +3283,12 @@ static int tune_main(int argc, char** argv) {
   return 1;
 }
 
+#include "drafters.inc"
+
 static int serve_main(int argc, char** argv) {
   std::string model, mtpw, tune;
   int nsg = 0, ctx = 0, kv = 16;
-  bool nonax = false;
+  bool nonax = false, plain = false, quiet = false;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     auto nx = [&]() { if (i + 1 >= argc) die("missing value for %s", a.c_str()); return std::string(argv[++i]); };
@@ -3297,15 +3299,25 @@ static int serve_main(int argc, char** argv) {
     else if (a == "--mtp-weights") mtpw = nx();
     else if (a == "--no-nax") nonax = true;
     else if (a == "--tune") tune = nx();
+    else if (a == "--exact-plain" || a == "--no-fast-exact") plain = true;
+    else if (a == "--fast-exact") plain = false;
+    else if (a == "--quiet") quiet = true;
     else die("unknown arg %s", a.c_str());
   }
-  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--no-nax] [--tune FILE|off]");
+  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain] [--quiet] [--no-nax] [--tune FILE|off]");
+  // fast exact decoding (default): the MTP head found by find_drafters (src/drafters.inc) unless given, and MTP drafts
+  // for every generate that asks for neither `mtp` nor `spec`; --exact-plain: plain decoding unless asked
+  if (mtpw.empty() && !plain) mtpw = find_drafters(model).mtp;
   apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
   Engine e;
   e.kvbits = kv;
   e.mtp_path = mtpw;
   if (nonax) e.nax_req = 0;
   e.init(model, nsg, ctx);
+  // MTP drafts per pass by default: 2 at 4 bits on M5 (tensor ops), else 1 (docs/design.md, fast exact mode)
+  const int mtp_dflt = plain || !e.has_mtp ? 0 : e.bits < 8 && e.nax ? 2 : 1;
+  if (!plain && !e.has_mtp && !quiet) drafter_hint();
+  if (e.has_mtp && !quiet) fprintf(stderr, "[eryth] MTP head %s; default drafts per pass %d\n", mtpw.c_str(), mtp_dflt);
   double tw = now_s();
   page_in(e);
   fprintf(stderr, "[eryth] weights paged in %.2fs; serving (ctx %d)\n", now_s() - tw, e.maxctx);
@@ -3365,10 +3377,10 @@ static int serve_main(int argc, char** argv) {
         for (size_t i = 0; i < e.snaps.size(); ++i) { if (i) sn += ","; sn += jstr(e.snaps[i].name); }
         sn += "]";
         snprintf(buf, sizeof(buf), "{\"ok\": true, \"model\": %s, \"bits\": %d, \"vocab\": %d, \"ctx\": %d, \"n_tokens\": %d, "
-                 "\"kv_bits\": %d, \"bk_bits\": %d, \"kv_bytes_per_token\": %zu, \"nax\": %s, \"mtp\": %s, "
+                 "\"kv_bits\": %d, \"bk_bits\": %d, \"kv_bytes_per_token\": %zu, \"nax\": %s, \"mtp\": %s, \"mtp_default\": %d, "
                  "\"protocol\": 1, \"stream\": true, \"gpu_alloc_bytes\": %zu, \"snapshot_budget_bytes\": %zu, \"snapshots\": ",
                  jstr(mname).c_str(), e.bits, VOCAB, e.maxctx, e.n_tokens, e.kvbits, e.bk8 ? 8 : 16, e.kv_bytes_per_token(),
-                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", (size_t)e.dev.currentAllocatedSize, e.snap_budget());
+                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", mtp_dflt, (size_t)e.dev.currentAllocatedSize, e.snap_budget());
         reply = buf + sn + "}";
       } else if (cmd == "reset") {
         e.flush_commit();
@@ -3418,7 +3430,8 @@ static int serve_main(int argc, char** argv) {
           p.seed = sd >= 0 ? (uint64_t)sd : (uint64_t)std::random_device{}();
           int maxn = (int)inum("max_tokens", 256, 0, INT32_MAX);
           bool hit = false;
-          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", 0, 0, 3);
+          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", -1, 0, 3);
+          if (mtp < 0) mtp = spec > 0 ? 0 : mtp_dflt;  // not asked: the default (fast exact) unless prompt lookup is
           p.top_k = (int)inum("top_k", 0, 0, INT32_MAX);
           std::vector<int> stop_ids = ints("stop_ids");
           if (!(p.temperature >= 0.f) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p >= 0.f && p.min_p <= 1.f)) {
@@ -3675,13 +3688,14 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
   if (argc > 1 && std::string(argv[1]) == "chip") { printf("%s\n", chip_json(chip_info()).c_str()); return 0; }
   if (argc > 1 && std::string(argv[1]) == "tune") return tune_main(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "drafters") return drafters_main(argc, argv);
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;
     std::string draft_test, ref_tokens, results_path, tag;  // "FILE" (drafts are the true tokens) or "FILE:wrong" (drafts always wrong)
     std::string mtpw, tune, dfdir;
     int dfk = -1, dfauto = 0;
-    int fast = 0, fastx = 0, fastvp = -1, tfw = 8, fastecap = -1, fastrs = -1, fastpu = -1, fasthead = -1, fastmvh = -1, fastpld = -1; double fastacc = -1, fastguard = -1;
+    int fast = 0, fastx = 1, fastvp = -1, tfw = 8, fastecap = -1, fastrs = -1, fastpu = -1, fasthead = -1, fastmvh = -1, fastpld = -1; double fastacc = -1, fastguard = -1;
     std::string tf_path, tf_out;  // --tf: teacher-force these ids after the prompt, logits of every row to --tf-out
     int gen = 128, spec = 0, nsg = 0, ctx = 32768, warmup = 1024, kv = 16, mtpk = 0, vbench = 0;
     bool bw = false, quiet = false, prof = false, nonax = false;
@@ -3698,7 +3712,8 @@ int main(int argc, char** argv) {
       else if (a == "--df") dfk = atoi(nx().c_str());
       else if (a == "--draft") { std::string v = nx(); if (v != "auto") die("--draft: only 'auto'"); dfauto = 1; }
       else if (a == "--draft-test") draft_test = nx();
-      else if (a == "--fast-exact") fastx = 1;
+      else if (a == "--fast-exact") fastx = 1;  // the default since 0.2.2
+      else if (a == "--exact-plain" || a == "--no-fast-exact") fastx = 0;
       else if (a == "--fast-verify") fastvp = atoi(nx().c_str());
       else if (a == "--fast-accept") fastacc = atof(nx().c_str());
       else if (a == "--fast-guard") fastguard = atof(nx().c_str());
@@ -3734,8 +3749,8 @@ int main(int argc, char** argv) {
     }
     if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--ctx N] [--spec K] [--mtp K --mtp-weights FILE]\n"
                            "  [--dflash DIR [--df K] [--draft auto]] [--nsg N] [--kv 8|16] [--out FILE] [--dump-logits FILE]\n"
-                           "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--fast-exact] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
-                           "  eryth serve ... | eryth chip | eryth tune --model DIR [autotune.py args]");
+                           "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--exact-plain] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
+                           "  eryth serve ... | eryth chip | eryth tune --model DIR [autotune.py args] | eryth drafters --model DIR");
     if (mtpk > 0 && mtpw.empty()) die("--mtp K needs --mtp-weights FILE (tools/mtp_extract.py)");
     if (mtpk > 3) die("--mtp max 3 (verify passes of up to 4 tokens)");
     if (mtpk > 0 && spec > 0) die("--mtp and --spec are exclusive");
@@ -3762,6 +3777,21 @@ int main(int argc, char** argv) {
     if (fast || fastmvh >= 0) e.mvh = fastmvh >= 0 ? fastmvh : 0;
     if (fast || fastpld >= 0) e.pld_n = fastpld >= 0 ? fastpld : 0;
     if (getenv("QW_FHDELTA")) e.fh_delta = atof(getenv("QW_FHDELTA"));
+    // fast exact decoding (default): drafter weights not given are looked up (find_drafters, src/drafters.inc), but only
+    // what the drafter rule below would use: at 4 bits the MTP head (DFlash only without one), at 8 bits DFlash (the
+    // MTP head only without one); each costs GPU memory, so context. --exact-plain loads only what is given and drafts
+    // only when asked (--mtp K, --df K).
+    // Diagnostic runs (logit or layer dumps, profiles, verify benches, teacher forcing, probes, draft tests, --bw) look
+    // nothing up: they measure or dump the plain pass, and the logit dump is written by the plain loop only.
+    const bool diag = !dump_logits.empty() || !dump_layers.empty() || prof || vbench > 0 || !tf_path.empty() || probe >= 0 ||
+                      !draft_test.empty() || bw;
+    bool df_found = false;
+    if (fastx && spec == 0 && !diag && (mtpw.empty() || dfdir.empty())) {
+      DrafterPaths d = find_drafters(model);
+      const int mb = model_bits(model, false);
+      if (mtpw.empty() && dfk < 0 && !(mb == 8 && dfdir.empty() && !d.dflash.empty() && mtpk == 0)) mtpw = d.mtp;
+      if (dfdir.empty() && mtpk == 0 && !(mb < 8 && !mtpw.empty())) { dfdir = d.dflash; df_found = !dfdir.empty(); }
+    }
     e.mtp_path = mtpw;
     e.df_path = dfdir;
     if (nonax) e.nax_req = 0;
@@ -3819,22 +3849,30 @@ int main(int argc, char** argv) {
     std::string prefill_path = (e.prefill_mode == 2 || (e.prefill_mode == 0 && (int)prompt.size() >= e.PMIN)) &&
                                !e.dump_layers && e.probe_layer < 0 ? "batched" : "chunk8";
     double t0 = now_s();
-    if (e.has_df) e.df_k = dfk < 0 ? std::min(3, e.df_B - 1) : dfk;  // default 3: wider drafts did not pay on M5 Max
+    if (e.has_df) e.df_k = dfk < 0 ? (fastx ? std::min(3, e.df_B - 1) : 0) : dfk;  // default 3: wider did not pay on M5 Max
+    // a DFlash drafter found (not named) for a 4-bit model on a GPU without tensor ops, and no MTP head: plain decoding,
+    // which was faster (M4 Max, canon 2K: 165 vs 150 tok/s with DFlash; presets record)
+    if (df_found && dfk < 0 && e.bits < 8 && !e.nax && !e.has_mtp) e.df_k = 0;
     if (e.has_df && dfk < 0 && (fast || e.fast_vp)) e.df_k = std::min(getenv("QW_FASTK") ? atoi(getenv("QW_FASTK")) : (e.fast_vp ? 7 : 3), e.df_B - 1);
-    if (fastx && !e.has_df && !e.has_mtp) fprintf(stderr, "[eryth] --fast-exact: no drafter (--dflash / --mtp-weights), so plain decode\n");
+    if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet) drafter_hint();
     if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
     e.df_auto = dfauto;
     // Both drafters loaded, no width or mode asked for: 8-bit drafts with DFlash (adaptive), 4-bit with MTP, 1 token.
     // On M5 Max that rule was within 3% of the better of the two in 14 of 18 cells and above --draft auto's probe
     // (geomean 137.7 vs 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4; docs/design.md).
     const char* draft_choice = dfauto ? "auto" : "explicit";
-    if (e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp) {  // fast verify: DFlash
+    if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
       // --fast / --fast-exact at 4 bits on M5 (tensor ops): a chain of 2 MTP drafts (cheaper verify rows made 2 pay:
       // 228 vs 221 tok/s for 1, 204 for 3, M5 Max canon 2K); on M4 Pro a chain of 2 lost (106 vs 116 tok/s, 2K)
       // (docs/design.md, fast exact mode)
       const bool m2 = (fast || fastx) && e.nax;
       if (e.bits < 8) { mtpk = m2 ? 2 : 1; e.df_k = 0; draft_choice = m2 ? "rule-mtp2" : "rule-mtp1"; }
       else draft_choice = "rule-dflash";
+    } else if (fastx && e.has_mtp && !e.has_df && mtpk == 0 && spec == 0) {  // MTP head only: the same chain lengths
+      mtpk = (e.bits < 8 && e.nax) ? 2 : 1;
+      draft_choice = mtpk == 2 ? "rule-mtp2" : "rule-mtp1";
+    } else if (fastx && e.has_df && !e.has_mtp && dfk < 0 && !dfauto && spec == 0) {  // DFlash only, width not asked for
+      draft_choice = e.df_k > 0 ? "rule-dflash" : "rule-plain";
     }
     int first = e.prefill(prompt, 0, fl != nullptr || mtpk > 0 || vbench > 0 || e.df_k > 0 || !tf_path.empty());
     double t1 = now_s();
@@ -4170,7 +4208,7 @@ int main(int argc, char** argv) {
                da.c_str(), aa.c_str(), vn.c_str(), vm.c_str(), rounds ? 1e3 * g.gpu_draft_s / rounds : 0.0,
                rounds ? 1e3 * g.gpu_verify_s / rounds : 0.0, e.mtp_wrong);
       srow = srow.substr(0, srow.size() - 1) + b2;
-      if (e.has_df && e.df_k == 0) {  // drafter loaded, MTP chosen (draft rule)
+      if (e.df_k == 0) {  // MTP drafts: given (explicit) or chosen by the draft rule
         srow = srow.substr(0, srow.size() - 1) + ", \"draft_choice\": \"" + draft_choice + "\"}";
       }
       if (e.df_k > 0) {
@@ -4185,6 +4223,8 @@ int main(int argc, char** argv) {
                  e.df_auto_rate[0], e.df_auto_rate[1], e.df_autop, draft_choice);
         srow = srow.substr(0, srow.size() - 1) + b3;
       }
+    } else if (!strcmp(draft_choice, "rule-plain")) {  // a drafter was found but the rule decodes plainly
+      srow = srow.substr(0, srow.size() - 1) + ", \"draft_choice\": \"rule-plain\"}";
     }
     {  // fast mode knobs (docs/design.md, fast exact mode); all off/zero on the exact path
       char bf[768];
