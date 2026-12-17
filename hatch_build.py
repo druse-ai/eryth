@@ -18,7 +18,11 @@ class CustomBuildHook(BuildHookInterface):
         root = Path(self.root)
         env = dict(os.environ)
         env.setdefault("MACOSX_DEPLOYMENT_TARGET", MACOS_MIN)
-        subprocess.run([str(root / "build.sh")], check=True, env=env)
+        target = env["MACOSX_DEPLOYMENT_TARGET"]
+        major, minor = (target.split(".") + ["0"])[:2]
+        if (int(major), int(minor)) < tuple(int(x) for x in MACOS_MIN.split(".")):
+            raise RuntimeError(f"MACOSX_DEPLOYMENT_TARGET={target} is below {MACOS_MIN}, which eryth needs")
+        subprocess.run([str(root / "build.sh")], check=True, env=env)  # build.sh passes it to clang++ and checks it too
         build_data["pure_python"] = False
-        build_data["tag"] = f"py3-none-macosx_{env['MACOSX_DEPLOYMENT_TARGET'].replace('.', '_')}_arm64"
+        build_data["tag"] = f"py3-none-macosx_{major}_{minor}_arm64"
         build_data["force_include"][str(root / "build" / "eryth")] = "eryth/bin/eryth"

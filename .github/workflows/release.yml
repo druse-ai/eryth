@@ -19,6 +19,23 @@ jobs:
           uv pip install -q --python .venv-check/bin/python dist/*.whl
           .venv-check/bin/eryth --version
           .venv-check/bin/eryth server --help >/dev/null
+          # the bundled native engine: arm64 only, macOS 15 minimum, and it starts. Without --model it prints its
+          # usage and exits 1 before touching the GPU, so this needs no weights.
+          bin=$(.venv-check/bin/python -c 'import eryth.cli as c; print(c.engine_path())')
+          test "$(lipo -archs "$bin")" = arm64
+          otool -l "$bin" | grep -A4 LC_BUILD_VERSION | grep 'minos 15.0'
+          set +e; out=$(.venv-check/bin/eryth --gen 1 2>&1); rc=$?; set -e
+          echo "$out"
+          test "$rc" = 1
+          echo "$out" | grep '^usage: eryth --model' >/dev/null
+      - name: package version matches the release tag
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          v=$(.venv-check/bin/eryth --version | awk '{print $2}')
+          echo "package $v, tag $TAG"
+          test "$TAG" = "v$v" || test "$TAG" = "$v"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
