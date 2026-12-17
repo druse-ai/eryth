@@ -1,0 +1,39 @@
+# Build the eryth sdist and macOS arm64 wheel; publish them to PyPI when a GitHub release is published.
+# PyPI side: trusted publisher for project "eryth", owner smaltine, repo eryth, workflow release.yml, environment pypi.
+name: release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:  # build only (no publish), to check the wheel
+
+jobs:
+  build:
+    runs-on: macos-15  # Apple Silicon; Metal 3.2 kernels need macOS 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build
+      - name: smoke test the wheel
+        run: |
+          uv venv -q .venv-check
+          uv pip install -q --python .venv-check/bin/python dist/*.whl
+          .venv-check/bin/eryth --version
+          .venv-check/bin/eryth server --help >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # trusted publishing, no API token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

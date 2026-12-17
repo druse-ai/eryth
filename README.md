@@ -96,7 +96,19 @@ token-by-token paths differ by 39% at the last layer. Fed the engine's output, m
 125 of 128 steps at 2K and 126 of 128 at 16K, and every disagreement is within 0.25 nats. Details in
 `docs/correctness.md`.
 
-## Running it
+## Install
+
+macOS 15 or later on Apple Silicon:
+
+```
+brew install smaltine/tap/eryth     # or: uv tool install eryth / pip install eryth
+eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server, docs/server.md
+eryth serve --model <snapshot dir> --ctx auto      # the engine itself, JSON lines, docs/protocol.md
+```
+
+One `eryth` command: `server` runs the Python server on the bundled engine, anything else goes to the engine binary.
+
+## Running it from source
 
 It needs macOS on Apple Silicon and the clang++ from Xcode's Command Line Tools. Python only for the server and the reference tools.
 
