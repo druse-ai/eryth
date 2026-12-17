@@ -46,7 +46,7 @@ jobs:
       - name: server tests against the wheel's binary (mock engine, no GPU)
         run: |
           server/setup.sh --no-test
-          cd server/tests && ERYTH_RUST="$GITHUB_WORKSPACE/.venv-check/bin/eryth" \
+          cd server/tests && ERYTH_BIN="$GITHUB_WORKSPACE/.venv-check/bin/eryth" \
             ../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream
       - uses: actions/upload-artifact@v4
         with:

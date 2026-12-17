@@ -1,4 +1,4 @@
-//! Qwen4 chat formatting: prompt rendering, tokenization and output parsing. A port of server/qwen4chat.py.
+//! Qwen4 chat formatting: prompt rendering, tokenization and output parsing.
 //!
 //! Rendering mirrors transformers' apply_chat_template: the model's own chat_template.jinja with
 //! trim_blocks/lstrip_blocks, loop controls, a `{% generation %}` block that just renders its body,
@@ -194,7 +194,7 @@ impl ChatFormat {
         }
         for (k, v) in kwargs {
             if ctx.contains_key(k) {
-                // Python: render(..., **special, **kwargs) raises TypeError on a repeated keyword
+                // as in transformers, a keyword given twice (a kwarg named like a template variable) is an error
                 return Err(TemplateError(format!("chat template: got multiple values for keyword argument {k:?}")));
             }
             ctx.insert(k.clone(), v.clone());
@@ -354,13 +354,13 @@ struct Patterns {
     param: Regex,
 }
 
-/// Python's patterns, with `$` (end, or before a final newline) written out as `\n?\z`, and `\s` widened to
+/// Python re semantics, with `$` (end, or before a final newline) written out as `\n?\z`, and `\s` widened to
 /// str.isspace().
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| Patterns {
         call: Regex::new(r"(?s)<tool_call>(.*?)(</tool_call>|\n?\z)").unwrap(),
-        // a complete function block, nothing but whitespace around it (Python: _FUNC.fullmatch)
+        // a complete function block, nothing but whitespace around it
         func: Regex::new(r"(?s)\A[\s\x1c-\x1f]*<function=(.*?)>(.*?)</function>[\s\x1c-\x1f]*\z").unwrap(),
         param: Regex::new(r"(?s)<parameter=(.*?)>\r?\n?(.*?)\r?\n?</parameter>").unwrap(),
     })

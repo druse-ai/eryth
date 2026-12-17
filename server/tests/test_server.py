@@ -337,7 +337,7 @@ def free_port():
 
 @needs_model
 class TestHTTP(unittest.TestCase):
-    """server.py as a process, driven by an external agent loop (run_agent + chat)."""
+    """`eryth server` as a process, driven by an external agent loop (run_agent + chat)."""
 
     @classmethod
     def setUpClass(cls):

@@ -1,3 +1,3 @@
-# deps of the Python reference server (server.py), the mock engine and the tests (setup.sh puts them in ./.venv)
-jinja2>=3.1
+# test-only deps: mock_engine.py (the fake engine the tests drive the eryth binary against); setup.sh puts them
+# in ./.venv
 tokenizers>=0.21,<1  # 0.23.3 = what transformers 5.27 uses (ref.json); 1.0 moved encode to compile()

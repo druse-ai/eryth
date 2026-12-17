@@ -1,5 +1,7 @@
 # Rust vs Python server on the real engine, M4 Pro, 2026-12-16
 
+The Python server compared here was eryth 0.1's; 0.2.0 removed it (`eryth server` is the Rust one).
+
 MacBook Pro Mac16,7, Apple M4 Pro (10P+4E CPU, 20-core GPU), 48 GB (273 GB/s), macOS 26.7.3,
 iogpu.wired_limit_mb=40960. Weights mlx-community/Qwen4-35B-A3B-4bit (snapshot 8f55c01), `--ctx auto` (285,696
 tokens, 16-bit KV: the native 1M capped by the GPU working set), same engine binary for both servers, one after the

@@ -12,8 +12,8 @@ eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engin
              [--cache-generated] [--max-queue N]
 ```
 
-`server/server.py` (with `qwen4chat.py`, `engine.py`) is the Python reference implementation the Rust server was
-ported from. The tests run against both, and the two give the same answers on the real engine (below).
+It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
+(below) and passing the same tests.
 
 - **Endpoints.**
   - `POST /v1/chat/completions`, streaming or not.
@@ -94,11 +94,12 @@ ported from. The tests run against both, and the two give the same answers on th
   - `--stats-log` writes one row per request.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
   the protocol: 63 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
-  state, context overflow, crash and restart, streaming, disconnects). They run against the Python server, then
-  against `build/eryth` (`ERYTH_RUST=<binary>` in `tests/backend.py`; the Rust server exposes its formatting through
-  `eryth server --harness` and its internals through `--test-hooks`, both for the tests only).
+  state, context overflow, crash and restart, streaming, disconnects). They drive `build/eryth` as a black box
+  (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
+  `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
+  `tests/ref.json` holds the transformers renderings and token ids the template tests compare against.
 
-### Rust and Python on the real engine
+### Rust vs the 0.1 Python server on the real engine
 
 On a MacBook Pro M4 Pro (14-core CPU, 20-core GPU, 48 GB), the same engine and weights (4-bit, `--ctx auto` =
 285,696 tokens) behind each server in turn, driven by `server/chat_check.py --stream`: the same greedy answers

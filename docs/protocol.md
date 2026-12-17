@@ -2,7 +2,7 @@
 
 `eryth serve --model <dir> [--ctx N]` loads the model once and reads commands from stdin, one JSON object per
 line, answering each with one JSON line on stdout (logs go to stderr). The OpenAI-compatible server
-(`server/`) owns tokenization, the chat template, tool-call and reasoning parsing and the prompt cache;
+(`eryth server`, `server-rs/`) owns tokenization, the chat template, tool-call and reasoning parsing and the prompt cache;
 the engine only sees token ids.
 
 All replies carry `"ok": true|false` and, on error, `"error": "<text>"`. Times are milliseconds, measured on the
@@ -28,7 +28,10 @@ Take a snapshot at the end of every request's prompt (before generation) and kee
 `bytes`). Attention KV snapshots may share storage with the live KV (copy-on-write by position) so a snapshot of a
 long context is cheap; the recurrent states are small (fixed size per delta layer).
 
-Streaming is out of scope for v0. One request at a time (the server queues).
+Streaming is out of scope for v0. One request at a time (the server queues). `eryth server` already sends
+`generate` with `"stream": true` (one `{"event": "token", "ids": [...]}` line per decoded batch before the reply,
+and a `{"cmd": "cancel"}` line to stop early, answered `{"ok": true}`: protocol v1); an engine that does not stream
+replies once, and the server then sends the whole answer as the stream's deltas when it arrives.
 
 
 ## Serve mode

@@ -1,4 +1,4 @@
-//! The eryth engine process (docs/protocol.md) and the server-side prompt cache. A port of server/engine.py.
+//! The eryth engine process (docs/protocol.md) and the server-side prompt cache.
 //!
 //! Engine: `<engine cmd> serve --model <dir> --ctx N` as a child process in its own process group, one JSON line
 //! per command on stdin, one JSON line back on stdout; its stderr goes to ours (or a log file).

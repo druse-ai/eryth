@@ -1,4 +1,4 @@
-//! OpenAI-compatible chat server for the eryth Metal engine. A port of server/server.py.
+//! OpenAI-compatible chat server for the eryth Metal engine (it replaced the Python server of eryth 0.1).
 //!
 //! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /health (503 until
 //! the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
@@ -683,7 +683,7 @@ fn number(
 }
 
 /// Everything about a request that can be checked without the engine (HTTP 400): run before queueing and again in
-/// complete(). Sampling: null = not set (the model's generation_config default, a random seed), as the Python server.
+/// complete(). Sampling: null = not set (the model's generation_config default, a random seed).
 fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64) -> Result<Checked, ReqErr> {
     let dflt = |k: &str, d: f64| g.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
     let mut s = Map::new();
@@ -695,7 +695,7 @@ fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64) -> Result
     s.insert("min_p".into(), json!(number(body, "min_p", Some(0.0), Some(1.0), false)?.unwrap_or(0.0)));
     number(body, "seed", None, None, true)?;
     let seed = match body.get("seed").and_then(|v| v.as_number()) {
-        // the engine reads a JSON double: keep the seed below 2^53 (as Python's seed % 2**53)
+        // the engine reads a JSON double: keep the seed below 2^53
         Some(n) => match (n.as_i64(), n.as_u64()) {
             (Some(i), _) => i.rem_euclid(1 << 53),
             (None, Some(u)) => (u % (1 << 53)) as i64,

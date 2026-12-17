@@ -102,7 +102,7 @@ interchangeable with a fresh batched prefill: reusing them can change an answer.
 that: every prefill is sent with `"path": "batched"`, and only prompt states are reused (snapshots, and the live state
 right after a prefill), never a live state whose tail was generated; the next turn restores the previous prompt's
 snapshot and prefills the rest. With that policy a cached prompt gives the same logits as an uncached one.
-`--cache-generated` restores the faster reuse of generated history and is not exact. This policy is in the servers
-on the `rust-server` branch (Python and Rust); the Python server on `main` predates it and does not guarantee
-exact caching. The engine's `truncate` picks a snapshot by token equality alone, so it carries the same caveat.
+`--cache-generated` restores the faster reuse of generated history and is not exact. This policy is in `eryth server`
+from 0.2.0; the Python server of 0.1.x predates it and did not guarantee exact caching. The engine's `truncate`
+picks a snapshot by token equality alone, so it carries the same caveat.
 
