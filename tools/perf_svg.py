@@ -10,7 +10,7 @@ import sys
 
 # Categorical slots, fixed per engine in every chart (dark steps of the palette's slots 1-6). Bars are drawn in the
 # order a chart lists its series; the README order (s0, s5, s4, s3, s2) passes the adjacent-pair colour-vision checks.
-#   s0 eryth (default)  s1 mlx-vlm  s2 llama.cpp  s3 filliptm  s4 mometal  s5 eryth --exact-plain
+#   s0 eryth speculative exact  s1 mlx-vlm  s2 llama.cpp  s3 filliptm  s4 mometal  s5 eryth --exact-plain
 # Dark only. An SVG shown as <img> sees the OS color scheme, not the page's (GitHub in dark theme on a light-mode
 # Mac rendered the light variant: white chart on a dark page), so there is no light variant.
 STYLE = """<style>

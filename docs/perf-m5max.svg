@@ -6,15 +6,15 @@
 <rect width="900" height="384" rx="6" class="surf"/>
 <text x="20" y="24" font-size="13" class="ink">Qwen4-35B-A3B · Mac Studio, Apple M5 Max (40-core GPU), 128 GB, 4-bit weights</text>
 <rect x="20" y="38" width="12" height="12" rx="2" class="s0"/>
-<text x="38" y="48" font-size="12" class="ink">eryth (default)</text>
-<rect x="161.0" y="38" width="12" height="12" rx="2" class="s5"/>
-<text x="179.0" y="48" font-size="12" class="ink">eryth --exact-plain</text>
-<rect x="328.4" y="38" width="12" height="12" rx="2" class="s4"/>
-<text x="346.4" y="48" font-size="12" class="ink">mometal</text>
-<rect x="416.59999999999997" y="38" width="12" height="12" rx="2" class="s3"/>
-<text x="434.59999999999997" y="48" font-size="12" class="ink">filliptm</text>
-<rect x="511.4" y="38" width="12" height="12" rx="2" class="s2"/>
-<text x="529.4" y="48" font-size="12" class="ink">llama.cpp</text>
+<text x="38" y="48" font-size="12" class="ink">eryth speculative exact</text>
+<rect x="213.79999999999998" y="38" width="12" height="12" rx="2" class="s5"/>
+<text x="231.79999999999998" y="48" font-size="12" class="ink">eryth --exact-plain</text>
+<rect x="381.19999999999993" y="38" width="12" height="12" rx="2" class="s4"/>
+<text x="399.19999999999993" y="48" font-size="12" class="ink">mometal</text>
+<rect x="469.3999999999999" y="38" width="12" height="12" rx="2" class="s3"/>
+<text x="487.3999999999999" y="48" font-size="12" class="ink">filliptm</text>
+<rect x="564.1999999999999" y="38" width="12" height="12" rx="2" class="s2"/>
+<text x="582.1999999999999" y="48" font-size="12" class="ink">llama.cpp</text>
 <text x="20" y="372" font-size="11" class="ink2">greedy, 128 tokens, eryth-prompts-v1; every engine exact or measured lossless; n/m = not measured</text>
 <text x="70" y="74" font-size="14" font-weight="600" class="ink">Decode, tok/s</text>
 <line x1="70" x2="430" y1="310.0" y2="310.0" class="grid" stroke-width="1"/>

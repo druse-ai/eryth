@@ -209,10 +209,10 @@ def has_eryth022(rows, slug):
 
 
 # Lossless (exact or measured-lossless) columns of the 4-bit tables, in order; chart series are the first five
-COLS4 = [("eryth", "eryth default W4"), ("eryth --exact-plain", "eryth --exact-plain W4"), ("mometal", "mometal"),
+COLS4 = [("eryth speculative exact", "eryth default W4"), ("eryth --exact-plain", "eryth --exact-plain W4"), ("mometal", "mometal"),
          ("filliptm", "filliptm"), ("llama.cpp Q4_0", "llama-server Q4_0"), ("mlx-vlm", "mlx-vlm"),
          ("llama.cpp UD-Q4_K_M", "llama-server UD-Q4_K_M"), ("llama-bench Q4_0 ‡", "llama-bench Q4_0")]
-CHART = [("eryth (default)", "eryth default W4", "s0"), ("eryth --exact-plain", "eryth --exact-plain W4", "s5"),
+CHART = [("eryth speculative exact", "eryth default W4", "s0"), ("eryth --exact-plain", "eryth --exact-plain W4", "s5"),
          ("mometal", "mometal", "s4"), ("filliptm", "filliptm", "s3"), ("llama.cpp", "llama-server Q4_0", "s2")]
 
 
@@ -320,7 +320,7 @@ def lossy_block(rows, slug):
 
 def rows_block(rows, slug):
     used = {}
-    for lab, s in COLS4 + [("eryth default W8", "eryth default W8"), ("eryth --exact-plain W8", "eryth --exact-plain W8")]:
+    for lab, s in COLS4 + [("eryth speculative exact W8", "eryth default W8"), ("eryth --exact-plain W8", "eryth --exact-plain W8")]:
         for L, r in cells(rows, slug, s).items():
             used[r["run_id"]] = (lab, r)
     for e in ("mometal", "filliptm", "llama.cpp", "mlx-vlm"):     # the lossy table's cells
@@ -373,7 +373,7 @@ def readme_perf(rows):
     if head is None:
         return "Results on the canonical prompt set are being measured."
     chip, name = ms[head]
-    cols = [("eryth", "eryth default W4"), ("eryth --exact-plain", "eryth --exact-plain W4"), ("mometal", "mometal"),
+    cols = [("eryth speculative exact", "eryth default W4"), ("eryth --exact-plain", "eryth --exact-plain W4"), ("mometal", "mometal"),
             ("filliptm", "filliptm"), ("llama.cpp", "llama-server Q4_0"), ("mlx-vlm", "mlx-vlm")]
     g = gain(rows, head, "W4")
     lossy = [r for r in rows if r["machine"] == head and r["class"] == "lossy"]

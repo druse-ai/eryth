@@ -479,7 +479,7 @@ MacBook Pro (Mac16,6), Apple M4 Max (16-core CPU: 12 performance, 4 efficiency; 
 
 Exact or measured-lossless configurations, decode tok/s:
 
-| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+| prompt | eryth speculative exact | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
 |---|---|---|---|---|---|---|---|---|
 | 2K | 199.4 | 166.6 | 159.0 | 163.5 | 82.5 | 81.9 | 70.0 | 83.1 |
 | 16K | 179.4 | 156.5 | 156.5 | 160.9 | 78.1 | 64.9 | 65.4 | 77.6 |
@@ -489,7 +489,7 @@ Exact or measured-lossless configurations, decode tok/s:
 
 Prefill tok/s, same cells (prefill and decode of a cell come from the same attempt):
 
-| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+| prompt | eryth speculative exact | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
 |---|---|---|---|---|---|---|---|---|
 | 2K | 1,387 | 1,433 | 1,522 | 1,905 | 1,216 | 1,249 | 1,164 | 1,258 |
 | 16K | 1,249 | 1,312 | 1,539 | 1,890 | 1,139 | 1,058 | 1,086 | 1,049 |
@@ -517,16 +517,16 @@ Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_h
 
 | column | prompt | run id | config | prefill clock / decode clock | attempts |
 |---|---|---|---|---|---|
-| eryth | 2K | `20261217-214204-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
-| eryth | 16K | `20261217-214458-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
-| eryth | 64K | `20261217-204913-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 128K | `20261217-205445-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 256K | `20261217-210411-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 2K | `20261217-214045-eryth022-plain-2048` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
 | eryth --exact-plain | 16K | `20261217-214323-eryth022-plain-16384` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
 | eryth --exact-plain | 64K | `20261217-204656-eryth022-plain-65536` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 128K | `20261217-205129-eryth022-plain-131072` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 256K | `20261217-205810-eryth022-plain-262144` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 2K | `20261217-214204-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| eryth speculative exact | 16K | `20261217-214458-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| eryth speculative exact | 64K | `20261217-204913-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 128K | `20261217-205445-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 256K | `20261217-210411-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | filliptm | 2K | `20261217-115229-filliptm-plain-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld env MOMETAL_DISABLE_METAL4=1` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
 | filliptm | 16K | `20261217-161730-filliptm-exact-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 3 |
 | filliptm | 64K | `20261217-174722-filliptm-plain-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld env MOMETAL_DISABLE_METAL4=1` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
@@ -569,7 +569,7 @@ Mac Studio (Mac17,14), Apple M5 Max (18-core CPU: 6 super, 12 performance; 40-co
 
 Exact or measured-lossless configurations, decode tok/s:
 
-| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+| prompt | eryth speculative exact | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
 |---|---|---|---|---|---|---|---|---|
 | 2K | 228.6 | 187.4 | 181.6 | 179.8 | 103.0 | 89.3 | 88.5 | 106.1 |
 | 16K | 208.2 | 179.6 | 169.7 | 172.0 | 100.0 | 75.9 | 85.2 | 102.6 |
@@ -579,7 +579,7 @@ Exact or measured-lossless configurations, decode tok/s:
 
 Prefill tok/s, same cells (prefill and decode of a cell come from the same attempt):
 
-| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+| prompt | eryth speculative exact | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
 |---|---|---|---|---|---|---|---|---|
 | 2K | 3,096 | 3,199 | 1,814 | 2,872 | 2,182 | 2,785 | 2,140 | 2,417 |
 | 16K | 2,802 | 2,928 | 1,364 | 2,871 | 2,143 | 2,663 | 2,019 | 2,153 |
@@ -636,11 +636,6 @@ Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_h
 
 | column | prompt | run id | config | prefill clock / decode clock | attempts |
 |---|---|---|---|---|---|
-| eryth | 2K | `20261217-190748-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 16K | `20261217-190842-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 64K | `20261217-190952-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 128K | `20261217-191141-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 256K | `20261217-191517-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 2K | `20261217-190721-eryth022-plain-2048` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 16K | `20261217-190814-eryth022-plain-16384` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 64K | `20261217-190910-eryth022-plain-65536` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
@@ -653,13 +648,18 @@ Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_h
 | eryth --exact-plain W8 | 256K | `20261217-192705-eryth022-w8-plain-262144` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain W8 | 512K | `20261217-193140-eryth022-w8-plain-524288` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain W8 | 1M | `20261217-194156-eryth022-w8-plain-1048576` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth default W8 | 2K | `20261217-192119-eryth022-w8-default-2048` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth default W8 | 16K | `20261217-192215-eryth022-w8-default-16384` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth default W8 | 64K | `20261217-192337-eryth022-w8-default-65536` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth default W8 | 128K | `20261217-192555-eryth022-w8-default-131072` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth default W8 | 256K | `20261217-192922-eryth022-w8-default-262144` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth default W8 | 512K | `20261217-193645-eryth022-w8-default-524288` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth default W8 | 1M | `20261217-195711-eryth022-w8-default-1048576` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 2K | `20261217-190748-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 16K | `20261217-190842-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 64K | `20261217-190952-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 128K | `20261217-191141-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 256K | `20261217-191517-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact W8 | 2K | `20261217-192119-eryth022-w8-default-2048` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact W8 | 16K | `20261217-192215-eryth022-w8-default-16384` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact W8 | 64K | `20261217-192337-eryth022-w8-default-65536` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact W8 | 128K | `20261217-192555-eryth022-w8-default-131072` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact W8 | 256K | `20261217-192922-eryth022-w8-default-262144` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact W8 | 512K | `20261217-193645-eryth022-w8-default-524288` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact W8 | 1M | `20261217-195711-eryth022-w8-default-1048576` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | filliptm | 2K | `20261217-160836-filliptm-exact-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 3 |
 | filliptm | 16K | `20261217-102139-filliptm-plain-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
 | filliptm | 64K | `20261217-170743-filliptm-plain-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
@@ -701,7 +701,7 @@ MacBook Pro (Mac16,7), Apple M4 Pro (14-core CPU: 10 performance, 4 efficiency; 
 
 Exact or measured-lossless configurations, decode tok/s:
 
-| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+| prompt | eryth speculative exact | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
 |---|---|---|---|---|---|---|---|---|
 | 2K | 119.4 | 98.8 | 94.3 | 94.4 | 56.4 | 61.0 | 44.3 | 57.7 |
 | 16K | 111.2 | 95.1 | 94.3 | 96.5 | 54.5 | 47.5 | 42.6 | 55.1 |
@@ -711,7 +711,7 @@ Exact or measured-lossless configurations, decode tok/s:
 
 Prefill tok/s, same cells (prefill and decode of a cell come from the same attempt):
 
-| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+| prompt | eryth speculative exact | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
 |---|---|---|---|---|---|---|---|---|
 | 2K | 718.1 | 742.1 | 804.7 | 925.3 | 669.6 | 612.7 | 661.5 | 690.9 |
 | 16K | 671.4 | 697.2 | 823.5 | 973.3 | 644.6 | 594.4 | 621.6 | 651.6 |
@@ -740,16 +740,16 @@ Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_h
 
 | column | prompt | run id | config | prefill clock / decode clock | attempts |
 |---|---|---|---|---|---|
-| eryth | 2K | `20261217-203132-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 16K | `20261217-203436-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 64K | `20261217-203919-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 128K | `20261217-204652-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
-| eryth | 256K | `20261217-210940-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 2K | `20261217-203012-eryth022-plain-2048` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 16K | `20261217-203251-eryth022-plain-16384` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 64K | `20261217-203622-eryth022-plain-65536` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 128K | `20261217-204218-eryth022-plain-131072` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | eryth --exact-plain | 256K | `20261217-210058-eryth022-plain-262144` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| eryth speculative exact | 2K | `20261217-203132-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 16K | `20261217-203436-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 64K | `20261217-203919-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 128K | `20261217-204652-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth speculative exact | 256K | `20261217-210940-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
 | filliptm | 2K | `20261217-165607-filliptm-exact-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
 | filliptm | 16K | `20261217-170040-filliptm-exact-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
 | filliptm | 64K | `20261217-170845-filliptm-exact-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
