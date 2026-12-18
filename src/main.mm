@@ -480,7 +480,6 @@ int main(int argc, char** argv) {
       fwrite(hdr, 4, 2, f);
       fwrite((const float*)e.logits.contents + (size_t)(e.last_c - 1) * e.S.VOCAB, 4, e.S.VOCAB, f);
       int tpos = (int)prompt.size(), rows = 1, passes = 0, top1 = (int)(Engine::argmax_first((const float*)e.logits.contents + (size_t)(e.last_c - 1) * e.S.VOCAB, e.S.VOCAB) == tf[0]);
-      e.pending_commit = 0;
       double g = 0, tt0 = now_s();
       for (size_t i = 0; i + 1 < tf.size();) {
         const int c = (int)std::min((size_t)tfw, tf.size() - 1 - i);
