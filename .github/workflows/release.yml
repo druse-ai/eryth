@@ -86,7 +86,7 @@ jobs:
         run: |
           server/setup.sh --no-test
           cd server/tests && ERYTH_BIN="$GITHUB_WORKSPACE/.venv-check/bin/eryth" \
-            ../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli test_harden
+            ../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli test_harden test_drafters
 
   publish:
     if: github.event_name == 'release'
