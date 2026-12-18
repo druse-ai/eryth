@@ -118,13 +118,13 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
 - **Status lines.** For a person watching, the server writes one short line per event to stderr: the engine ready
-  (load time, model, bits, context, KV bits, drafter), each request done (a counter, prompt tokens and how many came
+  (load time, model, preset, bits, context, KV bits, the default drafter), each request done (a counter, prompt tokens and how many came
   from the cache, prefill and decode speed, the drafter's acceptance rate when it drafted, the finish reason or
   `client gone` / `client not reading`, wall time), a client that leaves while queued or during prefill, and
   requests refused or failed. The numbers are the reply's `usage` and `timings`.
 
   ```
-  [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit 4-bit · ctx 285696 · kv 16 · mtp2
+  [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit (balanced) 4-bit · ctx 240640 · kv 16 · mtp2
   [20:51:07] #12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop · 0.8 s
   [20:51:09] #13 prompt 16530 (cache 16384) prefill 2911 t/s · decode 40 @ 207.5 t/s · mtp2 acc 0.70 · client gone · 0.3 s
   [20:51:10] #14 client gone while queued

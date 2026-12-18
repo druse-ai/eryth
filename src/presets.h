@@ -202,36 +202,18 @@ static PresetHost preset_host() {
   h.ws = (double)MTLCreateSystemDefaultDevice().recommendedMaxWorkingSetSize;
   return h;
 }
-static bool read_json(const std::string& path, JV& out) {
-  FILE* f = fopen(path.c_str(), "rb");
-  if (!f) return false;
-  std::string t; char buf[65536]; size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) t.append(buf, n);
-  fclose(f);
-  JP jp{t.data(), t.data() + t.size()};
-  out = jp.doc();
-  return !jp.bad && out.t == JV::OBJ;
-}
-// the header of a safetensors file; false if it is malformed or the file is cut short (an unfinished download)
-static bool st_header(const std::string& path, JV& h, double& bytes) {
-  FILE* f = fopen(path.c_str(), "rb");
+// model and drafter files are read only when they are regular files (a FIFO would block, a device could be anything),
+// with src/drafters.inc's checked readers
+static bool regular_file(const std::string& path, double* bytes = nullptr) {
   struct stat sb;
-  if (!f || fstat(fileno(f), &sb)) { if (f) fclose(f); return false; }
-  bytes = (double)sb.st_size;
-  uint64_t hl = 0;
-  std::string t;
-  bool ok = fread(&hl, 8, 1, f) == 1 && hl > 0 && hl < (64u << 20) && hl + 8 <= (uint64_t)sb.st_size;
-  if (ok) { t.resize(hl); ok = fread(&t[0], 1, hl, f) == hl; }
-  fclose(f);
-  if (!ok) return false;
-  JP jp{t.data(), t.data() + t.size()};
-  h = jp.doc();
-  if (jp.bad || h.t != JV::OBJ) return false;
-  double end = 0;
-  for (auto& kv : h.o)
-    if (const JV* of = kv.second.get("data_offsets"); of && of->t == JV::ARR && of->a.size() == 2) end = std::max(end, of->a[1].n);
-  return 8 + (double)hl + end <= bytes;
+  if (stat(path.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+  if (bytes) *bytes = (double)sb.st_size;
+  return true;
 }
+static bool read_json(const std::string& path, JV& out) { return regular_file(path) && json_obj(read_file(path), out); }
+// the header of a safetensors file and the file's size; false if it is malformed or the file is cut short (an
+// unfinished download)
+static bool st_header_size(const std::string& path, JV& h, double& bytes) { return regular_file(path, &bytes) && st_read(path, &h); }
 static std::vector<std::string> ls(const std::string& dir) {
   std::vector<std::string> v;
   if (DIR* d = opendir(dir.c_str())) {
@@ -245,14 +227,14 @@ static bool ends_with(const std::string& s, const char* e) { const size_t n = st
 // an MTP head file of this bit width (tools/mtp_extract.py notes it in the header)
 static bool is_mtp_file(const std::string& f, int bits, double& bytes) {
   JV h;
-  if (!ends_with(f, ".safetensors") || !st_header(f, h, bytes)) return false;
+  if (!ends_with(f, ".safetensors") || !st_header_size(f, h, bytes)) return false;
   const JV* m = h.get("__metadata__");
   const JV* b = m ? m->get("bits") : nullptr;
   return h.get("mtp.fc_embedding.weight") && b && b->t == JV::STR && atoi(b->s.c_str()) == bits;
 }
 static bool is_df_dir(const std::string& d, double& bytes) {
   JV c, h;
-  return read_json(d + "/config.json", c) && c.get("dflash_config") && st_header(d + "/model.safetensors", h, bytes);
+  return read_json(d + "/config.json", c) && c.get("dflash_config") && st_header_size(d + "/model.safetensors", h, bytes);
 }
 // the model dir, then ~/.cache/eryth: each directory itself and its direct subdirectories
 static PresetWeights preset_weights(const std::string& model, int bits = 0) {
@@ -266,7 +248,7 @@ static PresetWeights preset_weights(const std::string& model, int bits = 0) {
     for (auto& f : ls(model)) {
       if (ends_with(f, ".safetensors")) {  // the engine loads every one of these
         JV h; double b = 0;
-        if (!st_header(f, h, b)) continue;
+        if (!st_header_size(f, h, b)) continue;
         w.bytes += b;
         if (h.get("mtp.fc_embedding.weight")) w.mtp_builtin = true;
       } else dirs.push_back(f);
@@ -292,8 +274,8 @@ static Preset preset_for(const std::string& model, const PresetReq& r) {
   PresetWeights w = preset_weights(model);
   // weights named on the command line count with their own size
   double b = 0; JV h;
-  if (!r.mtpw.empty() && r.mtpw != "off" && st_header(r.mtpw, h, b)) w.mtp_bytes = b;
-  if (!r.dfdir.empty() && r.dfdir != "off" && st_header(r.dfdir + "/model.safetensors", h, b)) w.df_bytes = b;
+  if (!r.mtpw.empty() && r.mtpw != "off" && st_header_size(r.mtpw, h, b)) w.mtp_bytes = b;
+  if (!r.dfdir.empty() && r.dfdir != "off" && st_header_size(r.dfdir + "/model.safetensors", h, b)) w.df_bytes = b;
   return preset_resolve(preset_host(), w, r);
 }
 
