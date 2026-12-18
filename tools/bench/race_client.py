@@ -73,6 +73,13 @@ def rss_sampler(pid, out, stop):
         stop.wait(0.5)
 
 
+def load_tokenizer(path):
+    """tokenizer.json through `tokenizers`: 0.x encodes with the Tokenizer itself, 1.x with Tokenizer.compile()."""
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(path)
+    return tok if hasattr(tok, "encode") else tok.compile()
+
+
 def matched_prefix(tok, ref_ids, text):
     n = 0
     for k in range(1, len(ref_ids) + 1):
@@ -125,6 +132,7 @@ def main():
     base = f"http://127.0.0.1:{a.port}"
     extra = json.loads(a.extra_body)
     try:
+        probe = "no probe yet"
         while True:
             if srv.poll() is not None:
                 sys.exit(f"server exited with {srv.returncode}; see {a.log}")
@@ -132,10 +140,11 @@ def main():
                 with urllib.request.urlopen(base + a.health, timeout=2) as r:
                     if r.status == 200:
                         break
-            except Exception:
-                pass
+                    probe = f"status {r.status}"
+            except Exception as e:
+                probe = repr(e)
             if time.time() - t_launch > a.load_timeout:
-                sys.exit("server did not come up")
+                sys.exit(f"server did not come up in {a.load_timeout} s; last {base + a.health}: {probe}; see {a.log}")
             time.sleep(1)
         load_s = time.time() - t_launch
         url = base + "/v1/completions"
@@ -164,8 +173,7 @@ def main():
     n_gen = (usage or {}).get("completion_tokens")
     tokens_from = "usage"
     if not n_gen and a.tokenizer:
-        from tokenizers import Tokenizer
-        n_gen = len(Tokenizer.from_file(a.tokenizer).encode(text, add_special_tokens=False).ids)
+        n_gen = len(load_tokenizer(a.tokenizer).encode(text, add_special_tokens=False).ids)
         tokens_from = "re-encoded text"
     n_prompt = len(ids)
     if a.chat_user and (usage or {}).get("prompt_tokens"):
@@ -210,8 +218,7 @@ def main():
     if a.out:
         open(a.out, "w").write(text)
     if a.tokenizer:
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(a.tokenizer)
+        tok = load_tokenizer(a.tokenizer)
         for key, path in (("tokens_matched_vs_mlxvlm", a.ref), ("tokens_matched_vs_eryth", a.ref2)):
             if path and os.path.exists(path):
                 ref = [int(x) for x in open(path).read().split()]

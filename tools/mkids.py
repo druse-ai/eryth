@@ -26,6 +26,8 @@ def main():
     ap.add_argument("text", nargs="+")
     a = ap.parse_args()
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
+    if not hasattr(tok, "encode"):  # tokenizers 1.x encodes with compile()
+        tok = tok.compile()
     text = ""
     for f in a.text:
         text += f"\n# file: {os.path.basename(f)}\n" + open(f, errors="replace").read()

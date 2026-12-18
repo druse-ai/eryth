@@ -66,7 +66,7 @@ for step in ${*:-speed streams}; do
       done
       # text streams re-encoded to ids with the model's tokenizer (round trip checked)
       for f in "$OUT"/streams/*-g256_*.txt; do
-        "$PY" -c 'import sys; from tokenizers import Tokenizer; t=Tokenizer.from_file(sys.argv[1]); s=open(sys.argv[2]).read(); ids=t.encode(s, add_special_tokens=False).ids; ok=t.decode(ids, skip_special_tokens=False)==s; open(sys.argv[3],"w").write("\n".join(map(str,ids))+"\n"); print(sys.argv[2].split("/")[-1], len(ids), "roundtrip ok" if ok else "ROUNDTRIP MISMATCH")' \
+        "$PY" -c 'import sys; from tokenizers import Tokenizer; t=Tokenizer.from_file(sys.argv[1]); t=t if hasattr(t, "encode") else t.compile(); s=open(sys.argv[2]).read(); ids=t.encode(s, add_special_tokens=False).ids; ok=t.decode(ids, skip_special_tokens=False)==s; open(sys.argv[3],"w").write("\n".join(map(str,ids))+"\n"); print(sys.argv[2].split("/")[-1], len(ids), "roundtrip ok" if ok else "ROUNDTRIP MISMATCH")' \
           "$M/tokenizer.json" "$f" "${f%.txt}.ids" | tee -a "$OUT/driver.log"
       done ;;
   esac
