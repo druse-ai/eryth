@@ -18,6 +18,11 @@ Checks (all greedy unless noted):
      tokens, also after a restore, a split prefill, a plain/MTP mix and a stop; sampled MTP is seed-reproducible
      and its speculative token follows the model's distribution (TV against the exact probabilities, next to plain
      sampling's TV); streamed MTP (mtp=1) sends the same ids as the non-streamed reply
+  8. presets: info names the preset and its settings; with a drafter loaded, "draft": "preset" gives the plain greedy
+     tokens (also across a restore, a stop and a plain/drafted mix), and sampled requests stay seed-reproducible;
+     with a DFlash drafter loaded the same for "dflash": 3. Plain vs drafted speed over --stream-gen tokens, greedy
+     and sampled
+The engine starts with --preset none unless --preset names one (the MTP checks then run if the preset found a head).
 Prints one JSON row at the end (speed + results) for tools/bench.sh.
 """
 import argparse
@@ -40,7 +45,7 @@ class Engine:
         t = time.perf_counter()
         # plain unless the check asks otherwise: an engine with an MTP head drafts by default (fast exact decoding);
         # _default=True sends the request as is, to check that default
-        if req.get("cmd") == "generate" and not req.pop("_default", False):
+        if req.get("cmd") == "generate" and not req.pop("_default", False) and not ({"spec", "dflash", "draft"} & req.keys()):
             req.setdefault("mtp", 0)
         self.p.stdin.write(json.dumps(req) + "\n")
         self.p.stdin.flush()
@@ -57,7 +62,8 @@ class Engine:
         """generate with stream=true -> the reply plus _events (ids per event), _t (client ms of each event since
         the request), _ack (the cancel's own reply when cancel_after=k sent one after k events)."""
         t = time.perf_counter()
-        req.setdefault("mtp", 0)  # plain unless asked, as in __call__
+        if not ({"spec", "dflash", "draft"} & req.keys()):
+            req.setdefault("mtp", 0)  # plain unless asked, as in __call__
         self.p.stdin.write(json.dumps({**req, "cmd": "generate", "stream": True}) + "\n")
         self.p.stdin.flush()
         evs, ts, cancelled = [], [], False
@@ -179,6 +185,57 @@ def mtp_checks(e, A, B, G, g1, h1, stop, j, tmp, res, check, dist_n):
           f"accepted {r['spec_accepted']}/{r['spec_drafted']}")
 
 
+def preset_checks(e, A, G, SG, g1, stop, j, info, res, check, preset):
+    """8. Presets. g1: plain greedy after A; stop = g1[j]."""
+    st = info.get("settings") or {}
+    check("preset_info", info.get("preset") == preset and st.get("ctx") == info["ctx"] and st.get("kv_bits") == info["kv_bits"]
+          and {"draft", "draft_max", "exact", "overrides", "why"} <= set(st), f"{info.get('preset')} {st.get('draft')}")
+    bad = e(cmd="generate", max_tokens=1, draft="fast", _expect_fail=True)
+    check("preset_draft_field_checked", not bad["ok"])
+    # "default": a generate that names no drafter (the engine's default, the preset's drafter); "none": plain
+    want = st.get("draft", "none")
+    arms = [("preset", {"draft": "preset"}, want), ("default", {"_default": True}, want), ("none", {"draft": "none"}, "none")]
+    arms += [("dflash", {"dflash": 3}, "dflash")] if info.get("dflash") else []
+    res["preset"] = {"name": info.get("preset"), "settings": st}
+    for name, kw, want in arms:
+        e(cmd="restore", name="A")
+        half = G // 2
+        r1 = e(cmd="generate", max_tokens=half, temperature=0, **kw)
+        r2 = e(cmd="generate", max_tokens=G - half, temperature=0, **kw)
+        check(f"{name}_same_greedy", r1["ids"] + r2["ids"] == g1["ids"] and r1.get("draft", want) == want,
+              f"{r1.get('draft')} drafted {r1['spec_drafted'] + r2['spec_drafted']} accepted {r1['spec_accepted'] + r2['spec_accepted']}")
+        e(cmd="restore", name="A")
+        r1 = e(cmd="generate", max_tokens=G // 3, temperature=0)
+        r2 = e(cmd="generate", max_tokens=G - G // 3, temperature=0, **kw)
+        check(f"{name}_after_plain", r1["ids"] + r2["ids"] == g1["ids"])
+        e(cmd="restore", name="A")
+        r1 = e(cmd="generate", max_tokens=G, temperature=0, stop_ids=[stop], **kw)
+        r2 = e(cmd="generate", max_tokens=G - j - 1, temperature=0)
+        check(f"{name}_stop_then_plain", r1["finish"] == "stop" and r1["ids"] + r2["ids"] == g1["ids"])
+    samp = dict(temperature=1.0, top_p=0.95, top_k=20, max_tokens=SG)
+    s = []
+    for seed in (1, 1, 2, 3):
+        e(cmd="restore", name="A")
+        s.append(e(cmd="generate", seed=seed, draft="preset", **samp))
+    check("preset_sample_seed_reproducible", s[0]["ids"] == s[1]["ids"], s[0].get("draft"))
+    plain = []
+    for seed in (1, 2, 3):
+        e(cmd="restore", name="A")
+        plain.append(e(cmd="generate", seed=seed, **samp))
+
+    def tps(rs):
+        return round(sum(r["predicted_n"] for r in rs) / sum(r["predicted_ms"] for r in rs) * 1e3, 2)
+    e(cmd="restore", name="A")
+    gp = e(cmd="generate", max_tokens=SG, temperature=0)
+    e(cmd="restore", name="A")
+    gd = e(cmd="generate", max_tokens=SG, temperature=0, draft="preset")
+    check("preset_long_same", gp["ids"] == gd["ids"], f"{len(gp['ids'])} tokens")
+    res["preset"].update(greedy_plain_tps=tps([gp]), greedy_preset_tps=tps([gd]), sampled_plain_tps=tps(plain),
+                         sampled_preset_tps=tps(s[1:]))
+    print(f"[INFO] plain -> preset drafts: greedy {tps([gp])} -> {tps([gd])} tok/s, sampled {tps(plain)} -> {tps(s[1:])} tok/s",
+          file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -189,6 +246,9 @@ def main():
     ap.add_argument("--split", type=float, default=0.75)
     ap.add_argument("--stream-gen", type=int, default=256, help="tokens for the streamed vs plain decode speed check")
     ap.add_argument("--mtp-weights", help="MTP head file: also run the MTP checks (7)")
+    ap.add_argument("--preset", default="none", help="start the engine with this preset (default none: the engine without presets)")
+    ap.add_argument("--dflash", help="DFlash drafter dir: also run the DFlash checks (8)")
+    ap.add_argument("--only-preset", action="store_true", help="skip the MTP distribution checks (7): a shorter run for (8)")
     ap.add_argument("--dist-n", type=int, default=600, help="sampled runs per arm in the MTP distribution check")
     a = ap.parse_args()
     ids = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
@@ -196,7 +256,8 @@ def main():
     A, B = ids[:k], ids[k:]
     G = a.gen
     tmp = tempfile.mkdtemp(prefix="serve_test_")
-    e = Engine(a.exe, a.model, a.ctx, ["--dump-dir", tmp] + (["--mtp-weights", a.mtp_weights] if a.mtp_weights else []))
+    e = Engine(a.exe, a.model, a.ctx, ["--dump-dir", tmp, "--preset", a.preset] + (["--mtp-weights", a.mtp_weights] if a.mtp_weights else []) +
+               (["--dflash", a.dflash] if a.dflash else []))
     info = e(cmd="info")
     print("info", info, file=sys.stderr)
     res = {"checks": {}}
@@ -363,7 +424,8 @@ def main():
     check("stream_long_same", sl["ids"] == pl["ids"])
     print(f"[INFO] decode {SG} tokens: plain {pl['predicted_tps']:.2f} tok/s, streamed {sl['predicted_tps']:.2f} tok/s "
           f"(client-side {res['stream']['stream_client_tps']:.2f}), first event after {t[0]:.1f} ms", file=sys.stderr)
-    if a.mtp_weights:
+    preset_checks(e, A, G, SG, g1, stop, j, info, res, check, a.preset)
+    if info["mtp"] and not a.only_preset:
         mtp_checks(e, A, B, G, g1, h1, stop, j, tmp, res, check, a.dist_n)
         e(cmd="restore", name="A")  # 7. streamed MTP: per-round events add up to the non-streamed greedy ids
         sm = e.stream(max_tokens=G, temperature=0, mtp=1)

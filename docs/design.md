@@ -89,7 +89,7 @@
   - `--spec K`: prompt lookup (3-gram, then 2-gram), greedy only.
   - `--mtp K --mtp-weights FILE`: drafts from the model's multi-token-prediction (MTP) head, greedy or sampled. See
     "MTP speculative decoding" below.
-  - `--dflash DIR`: drafts from a DFlash 2 block drafter, greedy, CLI only. See "DFlash speculative decoding" below.
+  - `--dflash DIR`: drafts from a DFlash 2 block drafter, greedy only. See "DFlash speculative decoding" below.
 
 ## MTP speculative decoding
 
@@ -124,7 +124,7 @@ engine runs it as mlx-vlm's `qwen4_exp_mtp` drafter does.
 `--dflash DIR` loads a DFlash 2 block drafter: [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 (Apache-2.0; `THIRD_PARTY.md`). It is a separate 5-layer model (sliding-window attention over its own KV ring of
 2,048 positions) that drafts a block of up to 7 tokens in one pass from the last emitted token and the features of 5
-tapped target layers (19, 23, 27, 31, 35). It is greedy only, and in the CLI only (not in serve mode or `eryth server`).
+tapped target layers (19, 23, 27, 31, 35). It is greedy only; sampled requests draft with the MTP head.
 
 - **Getting it.** Download the repository at a pinned revision; `DIR` is the directory holding its `config.json` and
   `model.safetensors`:
@@ -270,6 +270,64 @@ decode, but they lose end to end:
 - A tile costs about what the scalar kernel costs at 3-4 token rows, on M5 Max and M4 Pro alike. Today's drafters
   accept 2-2.7 tokens per round, so the tile does not pay.
 - The certified head's worst-case bound made every vocabulary row a candidate.
+
+## Presets
+
+`--preset NAME` (CLI, `eryth serve`, `eryth server`; default `balanced`) fills in what the command line leaves open. The
+rules are one pure function, `preset_resolve` in `src/presets.h`; `eryth selftest-presets` checks them for other Macs.
+
+- **`exact`**: no drafter is loaded, 16-bit KV (`--exact-plain` alone means this preset).
+- **`balanced`**: 16-bit KV and the drafter that measured best among those found:
+
+  | weights | found | M5 (tensor ops) | M4 and older |
+  |---|---|---|---|
+  | 4-bit | MTP head | MTP, chain of 2 | MTP, 1 draft (a chain of 2 was slower on M4 Pro) |
+  | 4-bit | only DFlash | DFlash | plain decode (on M4 Max DFlash ran at 150 vs 165 tok/s plain) |
+  | 8-bit | DFlash | DFlash, up to 3 drafts, adaptive | the same rule, not measured |
+  | 8-bit | only the MTP head | MTP, 1 draft | the same rule, not measured |
+
+- **`fastest`**: `balanced`, and the place a new exact lever goes first. Fast exact decoding's levers are engine defaults
+  since 0.2.2 and its drafter rule is the one above, so the two run the same today.
+- **`max-context`**: 8-bit KV. A drafter takes memory from the context, so it is loaded only if 1M tokens still fit.
+- **Context** is the native 1,048,576 tokens, capped by the GPU working set (`iogpu.wired_limit_mb`) minus the weights
+  minus 4 GB. An MTP head costs context twice: 0.5-0.9 GB of weights, and KV for an 11th attention block.
+- **Sampled requests** in serve mode draft with the MTP head, 1 token (at 8 bits it is loaded next to DFlash).
+
+Decode tok/s, greedy, 256 tokens, the presets against plain decode without presets (`--preset none`), 2026-12-17. Every
+preset that claims exact output gave the plain tokens in every cell; `max-context` gave those of plain `--kv 8`.
+
+| Mac, weights | prompt | plain | `exact` | `balanced` | `fastest` | context |
+|---|---|---|---|---|---|---|
+| M5 Max, 4-bit | 2K | 186.8 | 184.9 | 225.9 | 225.4 | 1,048,576 |
+| | code 2K | 188.3 | 184.6 | 222.5 | 222.2 | |
+| | 16K | 178.6 | 177.5 | 192.0 | 191.8 | |
+| M5 Max, 8-bit | 2K | 122.7 | 121.5 | 157.0 | 157.6 | 1,048,576 |
+| | code 2K | 122.8 | 121.2 | 191.8 | 191.5 | |
+| | 16K | 119.2 | 117.6 | 135.5 | 135.6 | |
+| M4 Pro, 4-bit | 2K | 97.8 | 98.0 | 115.5 | 115.4 | 285,696 (`exact`), 240,640 (with the MTP head) |
+| | code 2K | 97.4 | 97.5 | 115.6 | 115.8 | |
+| | 16K | 94.6 | 94.6 | 109.1 | 109.0 | |
+
+`max-context`, 2K: M5 Max 4-bit 205.4 (plain `--kv 8`: 185.8), 8-bit 138.5 (122.4), both at 1M with the drafter; M4 Pro
+96.9 (96.1) at 490,496 tokens, without one. Machines: Mac Studio Mac17,14 (M5 Max, 18-core CPU, 40-core GPU, 128 GB,
+614 GB/s, macOS 27.2, wired limit 122,880 MB) and MacBook Pro Mac16,7 (M4 Pro, 14-core CPU, 20-core GPU, 48 GB,
+273 GB/s, macOS 26.7.3, wired limit 40,960 MB). Prompts: `eryth-prompts-v1` 2K and 16K, and a 2K code prompt. One run
+per cell; plain runs at a 20,480-token context, the presets at their own.
+
+**Finding the draft weights.** As fast exact decoding finds them (below): the model directory's subdirectories, then
+`~/.cache/eryth` (`$ERYTH_CACHE`), where `eryth drafters` puts them. A file that is cut short or has the wrong bit width
+is ignored. Unlike the engine without presets, a preset loads a drafter only if its rule uses it, and counts its
+memory in the context.
+
+**Flags win.** `--ctx`, `--kv` and the `--fast-*` knobs replace just that setting. A drafter flag (`--spec`, `--mtp`,
+`--mtp-weights`, `--dflash`, `--df`, `--draft`) replaces the choice of drafter: `--mtp 1` alone finds the head by itself,
+`--mtp 0` turns drafts off, `--mtp-weights off` and `--dflash off` rule one out. Diagnostic runs (`--profile`,
+`--dump-logits`, `--verify-bench`, `--tf`, ...) decode plainly. `--preset none`, or `QW_PRESET=none`, is the engine without
+presets (fast exact decoding as below, 16-bit KV, CLI context 32768); `tools/bench.sh` sets it, so benchmark rows
+run the engine as they did before presets.
+
+**Seeing it.** `eryth presets [--model DIR] [--json]` loads no weights. A run logs the resolved settings at startup and
+puts `preset` and `settings` in its result row; `info` and the server report them too ([protocol](protocol.md#presets)).
 
 ## Batched prefill
 

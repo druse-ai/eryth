@@ -30,18 +30,19 @@ CALL_LS_LOOSE = ("\nLook first.\n</think>\n\n<tool_call>\n<function=list_dir>\n<
 
 
 def make_server(script=(), ctx=32768, snapshots=4, kv=None, cache_generated=False, snapshot_gb=0, max_queue=64,
-                mtp=None, mtp_weights=None, server_args=(), stderr=None, **env):
+                mtp=None, mtp_weights=None, server_args=(), stderr=None, spec=0, preset=None, dflash=None, **env):
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(list(script), f)
     f.close()
     os.environ.update({"MOCK_SCRIPT": f.name, "MOCK_DEBUG": "1", "MOCK_STOP_IN_STATE": "1", "MOCK_DIE_AFTER": "0",
                        "MOCK_STREAM_CHUNKS": "1", "MOCK_TOKEN_S": "0", "MOCK_NO_STREAM": "0", "MOCK_SNAP_BUDGET": "0",
                        "MOCK_NO_SNAPSHOT_BYTES": "0", "MOCK_PREFILL_S": "0", "MOCK_NO_START": "", "MOCK_GARBAGE": "",
-                       "MOCK_REFUSE_SEED": "-1", **{k: str(v) for k, v in env.items()}})
+                       "MOCK_REFUSE_SEED": "-1", "MOCK_PRESETS": "0", **{k: str(v) for k, v in env.items()}})
     a = argparse.Namespace(model=str(MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
-                           model_id="mock", snapshots=snapshots, snapshot_gb=snapshot_gb, spec=0, stats_log=None,
+                           model_id="mock", snapshots=snapshots, snapshot_gb=snapshot_gb, spec=spec, stats_log=None,
                            kv=kv, cache_generated=cache_generated, max_queue=max_queue, mtp=mtp,
-                           mtp_weights=mtp_weights, server_args=server_args, stderr=stderr)
+                           mtp_weights=mtp_weights, server_args=server_args, stderr=stderr, preset=preset,
+                           dflash=dflash)
     srv = Server(a)
     srv.script_path = f.name
     srv.start_engine()
@@ -357,6 +358,66 @@ def free_port():
 
 
 @needs_model
+class TestPresets(unittest.TestCase):
+    """--preset reaches the engine, its settings come back over HTTP, and requests use the preset's drafts unless
+    --spec or --mtp say otherwise."""
+
+    def serve(self, **kw):
+        srv = self.srv = make_server(**{"spec": None, "MOCK_PRESETS": 1, **kw})
+        self.addCleanup(lambda: (srv.engine.stop(), os.unlink(srv.script_path)))
+        return srv
+
+    def drafts(self):
+        r = self.srv.complete(body([{"role": "user", "content": "hi"}]))
+        return {k: v for k, v in self.srv.last["gen"]["drafts"].items() if v is not None}, r["timings"]
+
+    def test_default(self):
+        srv = self.serve()
+        self.assertFalse({"--preset", "--mtp-weights", "--dflash"} & set(srv.engine.cmd))  # the engine's default
+        d, t = self.drafts()
+        self.assertEqual((d, t["draft"]), ({"draft": "preset"}, "mtp"))
+        self.assertEqual((t["draft_n"], t["draft_n_accepted"]), (2 * t["predicted_n"], t["predicted_n"] // 2))
+        p = srv.get("/props")
+        self.assertEqual((p["preset"], p["settings"]["draft"], p["draft_default"]), ("balanced", "mtp", "preset"))
+        self.assertEqual(p["default_generation_settings"]["n_ctx"], p["settings"]["ctx"])
+
+    def test_named(self):
+        for name in ("exact", "fastest", "max-context"):
+            srv = self.serve(preset=name)
+            self.assertEqual(srv.engine.cmd[srv.engine.cmd.index("--preset") + 1], name)
+            self.assertEqual(srv.get("/props")["preset"], name)
+            self.assertEqual(srv.get("/v1/models")["data"][0]["meta"]["preset"], name)
+
+    def test_unknown(self):
+        p = subprocess.run([*SERVER_CMD, "--model", str(MODEL_DIR), "--preset", "turbo"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("fastest, balanced, max-context, exact, none", p.stderr)
+
+    def test_flags_win(self):
+        srv = self.serve(mtp=0)
+        d, t = self.drafts()
+        self.assertEqual(d, {})
+        self.assertNotIn("draft_n", t)
+        self.assertEqual(srv.engine.cmd[-4:], ["--dflash", "off", "--mtp-weights", "off"])  # nothing loaded for nothing
+        self.assertEqual(srv.get("/props")["draft_default"], {"spec": 0, "mtp": 0})
+
+    def test_mtp_flag(self):
+        self.serve(mtp=1)
+        self.assertNotIn("--mtp-weights", self.srv.engine.cmd)  # the engine finds the head
+        self.assertEqual(self.drafts()[0], {"mtp": 1})
+
+    def test_mtp_flag_without_head(self):
+        with self.assertRaisesRegex(RuntimeError, "exited 1"):
+            make_server(spec=None, mtp=1, MOCK_PRESETS="nohead")
+
+    def test_none_and_engine_without_presets(self):
+        self.serve(preset="none")
+        self.assertEqual(self.drafts()[0], {})
+        self.serve(MOCK_PRESETS=0)                              # an engine that reports no settings
+        self.assertEqual(self.drafts()[0], {})
+
+
+@needs_model
 class TestHTTP(unittest.TestCase):
     """`eryth server` as a process, driven by an external agent loop (run_agent + chat)."""
 
@@ -367,7 +428,8 @@ class TestHTTP(unittest.TestCase):
         json.dump([CALL_LS, CALL_READ, DONE], cls.script)
         cls.script.close()
         cls.stats = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False).name
-        env = {**os.environ, "MOCK_SCRIPT": cls.script.name, "MOCK_LOAD_S": "1.5", "MOCK_DIE_AFTER": "0"}
+        env = {**os.environ, "MOCK_SCRIPT": cls.script.name, "MOCK_LOAD_S": "1.5", "MOCK_DIE_AFTER": "0",
+               "MOCK_PRESETS": "1"}
         cls.proc = subprocess.Popen([*SERVER_CMD, "--model", str(MODEL_DIR),
                                      "--engine", MOCK, "--port", str(cls.port), "--ctx", "65536",
                                      "--stats-log", cls.stats], env=env, stderr=subprocess.DEVNULL)
@@ -399,6 +461,10 @@ class TestHTTP(unittest.TestCase):
         self.assertEqual(codes[-1], 200)
         st, models = self.get("/v1/models")
         self.assertEqual(models["data"][0]["id"], MODEL_DIR.name)  # default id: the model dir name
+        self.assertEqual(models["data"][0]["meta"]["preset"], "balanced")
+        self.assertEqual(models["data"][0]["meta"]["settings"]["draft"], "mtp")
+        props = self.get("/props")[1]
+        self.assertEqual((props["preset"], props["settings"]["ctx"]), ("balanced", 65536))
 
         ts = Path(os.environ.get("AGENT_HARNESS_DIR", ""))  # a directory with an agent.py exposing run_agent
         if not os.environ.get("AGENT_HARNESS_DIR") or not (ts / "agent.py").is_file():

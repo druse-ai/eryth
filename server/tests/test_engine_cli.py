@@ -218,7 +218,7 @@ class TestServeStatusLines(unittest.TestCase):
                               (("--quiet", "--log-requests"), "", True)):
             r = run("serve", "--model", "/nonexistent", *args, env={"ERYTH_LOG": env})
             self.assertNotEqual(r.returncode, 0, r)
-            self.assertEqual("] loading /nonexistent (ctx auto, kv 16)\n" in r.stderr, on, (args, env, r.stderr))
+            self.assertEqual("] loading /nonexistent (preset balanced, ctx auto, kv 16)\n" in r.stderr, on, (args, env, r.stderr))
             self.assertEqual(r.stdout, "", r)          # stdout is the protocol stream: never a status line
 
 

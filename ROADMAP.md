@@ -22,8 +22,7 @@ option says otherwise, and every published number comes with the commands and pr
 
 ## Speed
 
-- Block-drafter (DFlash) speculative decoding in `eryth server` and for sampled output; the CLI has it, greedy and
-  lossless, since 0.2.1.
+- Block-drafter (DFlash) speculative decoding for sampled output; greedy requests have it, lossless.
 - Faster long-prompt prefill and long-context decode.
 - Per-chip kernel search beyond launch settings.
 - Multi-Mac inference over Thunderbolt.

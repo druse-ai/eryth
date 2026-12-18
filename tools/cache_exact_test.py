@@ -26,7 +26,7 @@ VOCAB = 248320
 
 class Engine:
     def __init__(self, exe, model, ctx, dump_dir, env=None):
-        args = [exe, "serve", "--model", model, "--dump-dir", dump_dir] + (["--ctx", str(ctx)] if ctx else [])
+        args = [exe, "serve", "--preset", "none", "--model", model, "--dump-dir", dump_dir] + (["--ctx", str(ctx)] if ctx else [])
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
                                   env={**os.environ, **(env or {})})
 

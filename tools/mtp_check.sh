@@ -3,6 +3,7 @@
 # 2 a fixed pattern of them) and with the MTP head loaded but unused must equal plain greedy decode.
 # usage: tools/mtp_check.sh MODEL_DIR MTP_WEIGHTS GEN IDS_FILE...   (run from the engine dir, under the GPU lock)
 set -euo pipefail
+export QW_PRESET=none  # each run names its own drafter
 M=$1; W=$2; GEN=$3; shift 3
 cd "$(dirname "$0")/.."
 D=.scratch/check_mtp

@@ -29,7 +29,7 @@ import time
 
 class Engine:
     def __init__(self, exe, model, ctx, kv, nsg=0, no_nax=False, dump_dir=None):
-        args = [exe, "serve", "--model", model, "--kv", str(kv), "--ctx", str(ctx) if ctx else "auto"]
+        args = [exe, "serve", "--preset", "none", "--model", model, "--kv", str(kv), "--ctx", str(ctx) if ctx else "auto"]
         args += ["--nsg", str(nsg)] if nsg else []
         args += ["--no-nax"] if no_nax else []
         args += ["--dump-dir", dump_dir] if dump_dir else []

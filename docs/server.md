@@ -8,9 +8,9 @@ hyper on a single-threaded tokio runtime, minijinja for the chat template, Huggi
 The server runs the same binary's `serve` as its engine process and speaks [the protocol](protocol.md) to it.
 
 ```
-eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engine CMD] [--stats-log FILE]
-             [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S]
-             [--keep-alive S] [--spec N | --mtp K] [--mtp-weights FILE] [--exact-plain]
+eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx auto] [--kv 8] [--spec N | --mtp K]
+             [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--engine CMD] [--stats-log FILE]
+             [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S] [--keep-alive S]
              [--log-requests | --no-log-requests]
 ```
 
@@ -19,7 +19,9 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
 
 - **Endpoints.**
   - `POST /v1/chat/completions`, streaming or not.
-  - `GET /v1/models`.
+  - `GET /v1/models`; its `meta` has the context, the preset and the settings it resolved to.
+  - `GET /props`: `preset`, `settings` ([fields](protocol.md#presets)), `default_generation_settings.n_ctx` and
+    `draft_default` (`"preset"`, or the `--spec` / `--mtp` values).
   - `GET /health` answers 503 until the engine's first `info` reply, then 200 with the cache totals.
   - Requests run one at a time, in arrival order, on one worker thread that owns the engine.
 - **Prompt.** The model's own `chat_template.jinja` is rendered the way transformers' `apply_chat_template` does it:
@@ -99,13 +101,15 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
     uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
     request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
     engine that does not, the size at snapshot time is used.
-- **Speculative decoding, by default.** The engine loads the MTP head `eryth drafters --model DIR` made (or
-  `--mtp-weights FILE`) and drafts with it in every request (fast exact decoding: 2 drafts per pass at 4 bits on M5,
-  else 1): greedy replies are the plain greedy replies, sampled ones follow the model's distribution. `--mtp K`
-  sends `"mtp": K` (1-3) with every request instead; `--exact-plain` turns drafting off. `--spec N` sends
-  prompt-lookup drafting instead (greedy requests only); `--spec` and `--mtp` are exclusive. Whenever a reply was
-  drafted, `timings` carries `draft_n` and `draft_n_accepted`. DFlash drafting is not available through the server
-  (CLI only).
+- **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|max-context|exact|none`,
+  default balanced; [design](design.md#presets)) loads the drafters `eryth drafters --model DIR` made, and every
+  request drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding). Greedy
+  replies are the plain greedy replies, sampled ones follow the model's distribution (a `seed` gives other tokens
+  than without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted
+  a reply, and `draft_n` / `draft_n_accepted` how many draft tokens there were and how many were kept.
+- **Draft flags** replace the preset's choice for every request: `--mtp K` (1-3; the preset finds the head, or
+  `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly.
+  The two are exclusive. `--mtp K` without an MTP head is an error at startup.
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed). One that does not come up again is tried again after 1 s, 2 s and so on up to every
   minute; until then requests get 503.
@@ -114,13 +118,13 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
 - **Status lines.** For a person watching, the server writes one short line per event to stderr: the engine ready
-  (load time, model, bits, context, KV bits, drafter), each request done (a counter, prompt tokens and how many came
+  (load time, model, preset, bits, context, KV bits, the default drafter), each request done (a counter, prompt tokens and how many came
   from the cache, prefill and decode speed, the drafter's acceptance rate when it drafted, the finish reason or
   `client gone` / `client not reading`, wall time), a client that leaves while queued or during prefill, and
   requests refused or failed. The numbers are the reply's `usage` and `timings`.
 
   ```
-  [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit 4-bit · ctx 285696 · kv 16 · mtp2
+  [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit (balanced) 4-bit · ctx 240640 · kv 16 · mtp2
   [20:51:07] #12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop · 0.8 s
   [20:51:09] #13 prompt 16530 (cache 16384) prefill 2911 t/s · decode 40 @ 207.5 t/s · mtp2 acc 0.70 · client gone · 0.3 s
   [20:51:10] #14 client gone while queued
