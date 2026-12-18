@@ -241,4 +241,5 @@ MLX=models/mlx-4bit PY=.venv/bin/python GGUF=<first .gguf shard> LLAMA_BIN=<llam
 
 `tools/bench_compare.sh` builds and checks the prompt set, then runs the eryth, mlx-vlm, llama-bench and llama-server
 rows at each length under the method's lock and gates, and prints the table. The mometal, filliptm and drafted
-mlx-vlm rows come from a harness (`race_client`, `mlxspec.py`) that is not in this repository yet.
+mlx-vlm rows come from the harness in [tools/bench/](../tools/bench/); the method's
+[Harness](benchmark-method.md#harness) section says how to run it.

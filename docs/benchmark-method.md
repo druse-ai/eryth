@@ -3,16 +3,18 @@
 How a benchmark row is run and judged clean. What is measured, the engines and the results are in
 [benchmarks.md](benchmarks.md). `tools/bench_compare.sh` runs one machine's table; each row runs through
 `tools/rowguard.py` inside the GPU lock, `tools/bench.sh` samples the machine with `tools/machine_state.py`, and
-`tools/rowannotate.py` merges the verdict into the row.
+`tools/rowannotate.py` merges the verdict into the row. The harness behind the published tables is in
+[tools/bench/](../tools/bench/) (see [Harness](#harness)).
 
 ## Machine
 
 - Run on mains power. Set `iogpu.wired_limit_mb` explicitly (by default macOS lets the GPU wire about 75% of RAM)
   and record it; every state file starts with the model id, chip, cores, memory, macOS version and wired limit.
-- On a dedicated benchmark Mac, disable the macOS analysis agents in both `gui/$UID` and `user/$UID`
-  (`spotlightknowledged`, `photoanalysisd`, `mediaanalysisd`, `cloudphotod`, `corespotlightd`, `biomesyncd`,
-  `searchpartyuseragent` and their helpers, and `system/com.apple.icloud.searchpartyd`) and reboot: `launchctl disable` takes full effect only at the next login, and until then XPC events
-  relaunch them.
+- On a dedicated benchmark Mac, disable the macOS analysis agents with `tools/bench/quiet-daemons.sh`, in both
+  `gui/$UID` and `user/$UID` (`spotlightknowledged`, `photoanalysisd`, `mediaanalysisd`, `cloudphotod`,
+  `corespotlightd`, `biomesyncd`, `searchpartyuseragent` and their helpers, and
+  `system/com.apple.icloud.searchpartyd`), and reboot: `launchctl disable` takes full effect only at the next login,
+  and until then XPC events relaunch them.
 - No copies, builds or scheduled jobs during a run. A transfer that cannot wait runs outside the GPU lock at
   background priority (`taskpolicy -b`).
 - Laptops throttle when rows run back to back: give them `{"rest_s": 60, "gpu_temp_max": 60}` in
@@ -68,9 +70,9 @@ killed guard left stopped. After the command exits, its leftovers get SIGTERM, t
 
 ## Clocks
 
-Time on the client and label every clock: each row records `prefill_clock` and `decode_clock`, and a server's own
-reported rate is kept in a separate field. A GPU-time value is marked as such and never mixed into a wall-clock
-column unmarked.
+Time on the client (`tools/bench/race_client.py` for servers) and label every clock: each row records
+`prefill_clock` and `decode_clock`, and a server's own reported rate is kept in a separate field. A GPU-time value is
+marked as such and never mixed into a wall-clock column unmarked.
 
 ## What each row records
 
@@ -90,3 +92,34 @@ the start and the worst during the row, and swap and `vm_stat` deltas around it.
   client still alive with no GPU time is recorded, not flagged.
 - Under a GUI terminal, helpers' responsible pid is the terminal app, so helpers count as foreign. Run over ssh.
 - The 5 s sampler sees only the six busiest processes per sample; the per-pid verdict comes from `rowguard.py`.
+
+## Harness
+
+[tools/bench/](../tools/bench/) holds the scripts that made the published rows. Paths, lock files and machine labels
+(`m4max`, `m4pro`, `m5max`) are settings, documented in `env.inc`.
+
+- Row runners: `comp_driver.sh` (mometal and filliptm), `fair_driver.sh` (recommended and exact modes, CLI rows,
+  llama-server and mlx-vlm drafters), `e022_driver.sh` (eryth 0.2.2), `canon_driver.sh` (eryth through
+  `tools/bench_compare.sh`), `block.sh` (one lock hold for a block of rows). They share `env.inc`, `locks.inc` and
+  `rowlib.inc` (gate, `tools/rowguard.py`, retries, per-try evidence).
+- Row commands: `race_client.py` (servers), `mlxspec.py` (mlx-vlm with a drafter), `clibench.sh` with
+  `clibench_parse.py` and `tokcheck/` (bench CLIs, input ids checked), `mombench.sh`, `llm_preflight.py` (two chat
+  requests before a long server run; exit 1 on a failed check).
+- Rows to tables: `merge_canon.py` (with `thermal_rescan.py` and `stream_lossless.py`), `canon_table.py`,
+  `make_tables.sh`, `first_div.py`; then `tools/canon_publish.py --import`.
+- Setup: `setup_comp.sh` (competitors at the measured commits), `quiet-daemons.sh`.
+
+To reproduce one Mac's rows:
+
+```sh
+export HOSTKIND=m4max W=~/canon MODEL4=<mlx-community 4-bit snapshot>   # more settings: tools/bench/env.inc
+python3 tools/prompts.py build --out $W/prompts
+tools/bench/setup_comp.sh
+tools/bench/comp_driver.sh speed streams
+tools/bench/fair_driver.sh smoke rec streams cli llfast mlxfast q40 exact llrc
+E=$W/eryth022 tools/bench/e022_driver.sh build pre rows
+```
+
+Then copy `$W/out/<phase>/` to `<record>/raw/$HOSTKIND/<phase>/` and `.scratch/state/` to `<record>/state/$HOSTKIND/`,
+and run `merge_canon.py`, `make_tables.sh` and `tools/canon_publish.py --import` on the record. `merge_canon.py`
+holds the run's commits, weights and invalidated run ids; edit them for a new run.

@@ -1,0 +1,4 @@
+[qwen4-metal4] fixture: format of filliptm 76923b3 metal4_engine/src/cli/cli_eval.cpp:583-587 (values illustrative)
+  Prompt:  1792 tok (custom)
+  Prefill: 1792 tok in 640.0 ms (2800.0 tok/s)
+  Decode:  128 tok in 540.0 ms (237.04 tok/s | avg 4.22 ms/tok | min 6.50 ms/rnd | max 15.00 ms/rnd)

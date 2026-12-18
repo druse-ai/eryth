@@ -1,0 +1,3 @@
+mlx-vlm 0.8.5 (ec9a754) cannot run the RadixArk DFlash2 drafter, so the mlxvlm-dflash2 rows are not run (smoke rows 2026-12-17 13:33 on the M4 Max, 13:42 on the M4 Pro):
+DFlash2: RadixArk/Qwen4-35B-A3B-Dflash2 162f0a5 has "is_causal": true and mlx-vlm refuses it in DFlash2Config.validate
+("DFlash2 causal draft blocks are not currently supported", speculative/drafters/dflash2/config.py:112).

@@ -20,7 +20,15 @@
 #              tools/bench.sh then records "prompt_pinned": false in every row). Without it, unpinned files stop the run.
 #   GEN [128]  NSG (eryth --nsg) [empty: eryth's default]  KV (eryth --kv, 16 or 8) [16]
 #   MB         MLX_MAX_MB_PER_BUFFER for the mlx-vlm rows [unset]
-#   WHAT       which rows ["mlxvlm eryth llamabench llamaids"]
+#   WHAT       which rows ["mlxvlm eryth llamabench llamaids"]; also erythv and mometal (below)
+#   TAG [compare]  --tag of the eryth and mlx-vlm rows
+#   ERYTH_VARIANTS  for WHAT erythv: eryth rows with extra arguments, one per line "NAME ARGS...", each a row
+#              eryth-NAME-<length> (e.g. "mtp1 --mtp 1 --mtp-weights F"). No --exact-plain is added, so a variant
+#              that should decode plainly says so in its ARGS.
+#   MOMBENCH   for WHAT mometal: a script printing one mometal bench JSON row for args PROMPT_TOKENS MAX_SEQ
+#              (tools/bench/mombench.sh; its prompt is mometal's own, not the canonical ids)
+#   DAEMONS    analyser processes the gate waits for ["spotlightknowledged mediaanalysisd photoanalysisd cloudphotod"];
+#              empty: none (a machine where they always run at ~0 % CPU)
 #   OUT        output directory [.scratch/compare-<date>]; rows go to OUT/results.jsonl, the table to OUT/table.md.
 #              Every row carries prompt_set, prompt_length, prompt_tokens and prompt_sha256 (tools/bench.sh).
 #   GPU_LOCK   lock file every row holds while it runs (lockf -k) [~/.cache/gpu.lock]; give every benchmark job on
@@ -62,12 +70,13 @@ fail() { FAILED+=("$*"); echo "$(date '+%F %T') $*" >> "$OUT/failed.txt"; log "$
 source tools/memgate.inc  # memgate, vmsnap, vmrow (tools/rowannotate.py)
 RG=tools/rowguard.py
 
-DAEMONS="spotlightknowledged mediaanalysisd photoanalysisd cloudphotod"
+DAEMONS=${DAEMONS-spotlightknowledged mediaanalysisd photoanalysisd cloudphotod}
+TAG=${TAG:-compare}
 gate() {
   local t0=$SECONDS l d
   while :; do
     l=$(sysctl -n vm.loadavg | awk '{print $2}')
-    d=$(pgrep -lx $DAEMONS | tr '\n' ' ' || true)
+    d=; [[ -n $DAEMONS ]] && d=$(pgrep -lx $DAEMONS | tr '\n' ' ' || true)
     if awk -v l="$l" -v m="$LOADMAX" 'BEGIN {exit !(l < m)}' && [[ -z $d ]]; then return 0; fi
     if (( SECONDS - t0 > GATE_MAX )); then log "gate timeout: load1 $l, analysers [$d]"; return 1; fi
     sleep 10
@@ -126,13 +135,23 @@ for d in $DEPTHS; do
   REF=$OUT/ref_$d.txt
   if has mlxvlm; then
     row mlxvlm-$d env ${MB:+MLX_MAX_MB_PER_BUFFER=$MB} "$PY" tools/ref.py gen --model "$MLX" --ids "$IDS" \
-      --gen "$GEN" --bits "$BITS" --warmup 1024 --out "$REF" --tag compare --results -
+      --gen "$GEN" --bits "$BITS" --warmup 1024 --out "$REF" --tag "$TAG" --results -
   fi
   if has eryth; then
     extra=(); [[ -s $REF ]] && extra=(--ref-tokens "$REF")
     row eryth-$d ./build/eryth --model "$MLX" --ids "$IDS" --gen "$GEN" ${NSG:+--nsg $NSG} \
       --ctx "$d" --kv "$KV" --warmup 1024 --out "$OUT/eryth_$d.txt" --quiet --results - --exact-plain \
-      --tag compare ${extra[@]+"${extra[@]}"}
+      --tag "$TAG" ${extra[@]+"${extra[@]}"}
+  fi
+  if has erythv; then
+    extra=(); [[ -s $REF ]] && extra=(--ref-tokens "$REF")
+    while read -r vname vargs <&3; do
+      [[ -n $vname ]] || continue
+      # shellcheck disable=SC2086
+      row eryth-$vname-$d ./build/eryth --model "$MLX" --ids "$IDS" --gen "$GEN" ${NSG:+--nsg $NSG} \
+        --ctx "$d" --kv "$KV" --warmup 1024 --out "$OUT/eryth-${vname}_$d.txt" --quiet --results - \
+        --tag "$TAG" $vargs ${extra[@]+"${extra[@]}"}
+    done 3<<< "${ERYTH_VARIANTS:-}"
   fi
   if has llamabench; then
     reps=2; (( d > 16384 )) && reps=1
@@ -143,9 +162,14 @@ for d in $DEPTHS; do
     row llamaids-$d python3 tools/llama_h2h.py ids --bin "$LLAMA_BIN" --gguf "$GGUF" --ids "$IDS" --ctx "$d" --gen "$GEN" \
       --ref "$REF" --out "$OUT/llama_$d.txt" --log "$OUT/llama_server_$d.log"
   fi
+  if has mometal; then
+    row mometal-$d "${MOMBENCH:?set MOMBENCH for WHAT mometal}" "$n" "$d"
+  fi
 done
 
-if [ -s "$RESULTS" ]; then python3 tools/bench_table.py "$RESULTS" | tee "$OUT/table.md"; fi
+# tools/bench_table.py keys columns by kind and a few settings, so plain and variant eryth rows would share a column:
+# with erythv rows, make tables with tools/bench/canon_table.py after tools/bench/merge_canon.py instead
+if [ -s "$RESULTS" ] && ! has erythv; then python3 tools/bench_table.py "$RESULTS" | tee "$OUT/table.md"; fi
 if (( ${#FAILED[@]} )); then
   log "INCOMPLETE: ${#FAILED[@]} of the expected rows are missing or contended (also in $OUT/failed.txt):"
   for f in "${FAILED[@]}"; do log "  $f"; done

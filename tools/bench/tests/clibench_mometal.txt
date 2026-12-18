@@ -1,0 +1,4 @@
+[mometal] fixture: format of mometal d757431 src/cli/cli_eval.cpp:1301-1305 (values illustrative)
+  Prompt:  1792 tok (custom)
+  Prefill: 1792 tok in 1004.2 ms wall (1784.5 tok/s | gpu 980.1 ms)
+  Decode:  128 tok in 496.3 ms (257.91 tok/s | avg 3.88 ms/tok | min 6.10 ms/rnd | max 14.20 ms/rnd)
