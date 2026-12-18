@@ -383,20 +383,17 @@ def readme_perf(rows):
            f"Decode tok/s, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, canonical prompts `eryth-prompts-v1` (the same "
            f"token ids for every engine). {name}, 2026-12-17:", "",
            table(rows, head, cols, "decode_tps"), "",
-           "Every engine here is in an exact configuration (16-bit KV, full lm_head, no approximate path) or a "
-           "drafted one whose output was measured identical to its own greedy decoding; per engine and length the "
-           "fastest such configuration measured. eryth's default drafts (MTP at 4 bits, DFlash at 8 bits) and its "
-           "output equals `--exact-plain`" + (f"; it decodes {pct(g)} faster than "
-                                              f"`--exact-plain` here" if g else "") + ". "
-           "llama.cpp: llama-server on the Q4_0 GGUF (the GGUF closest in size to MLX 4-bit). Clocks: eryth is timed "
-           "in the engine, mometal, filliptm and llama.cpp on the client over their HTTP stream, mlx-vlm in Python. "
-           "† marks a cell with no uncontended attempt."]
+           "- **Exact only.** 16-bit KV, full lm_head, or drafting measured token-identical to the engine's own "
+           "greedy output. Fastest such setting per engine and length.",
+           "- **eryth speculative exact** is the default: it drafts and its output equals `--exact-plain`"
+           + (f", {pct(g)} faster here." if g else "."),
+           "- **llama.cpp** runs the Q4_0 GGUF, closest in size to MLX 4-bit.",
+           "- **Clocks:** eryth in the engine; mometal, filliptm and llama.cpp on the client; mlx-vlm in Python."]
+    if any("†" in str(c) for c in [table(rows, head, cols, "decode_tps")]):
+        out.append("- † marks a cell with no uncontended attempt.")
     if fastest:
-        out += ["", f"Lossy modes of the other engines (8-bit KV, approximate lm_head, drafting whose output "
-                    f"differs from their own greedy) decode faster, up to {fastest['decode_tps']:,.1f} tok/s here "
-                    f"({short_mode(fastest).split(' (`')[0].split(':')[0]}, {short_len(fastest['prompt_length'])}: "
-                    f"{short_mode(fastest).split(': ', 1)[1]}). They are listed separately in the benchmarks and are "
-                    f"not comparable with exact numbers."]
+        out.append(f"- **Lossy modes** of the other engines reach {fastest['decode_tps']:,.1f} tok/s here, but their "
+                   "output differs from their own greedy. They're in the [benchmarks](docs/benchmarks.md).")
     others = [m for m in HEADLINE if m in ms and m != head]
     out += ["", "Other machines (" + ", ".join(ms[m][0] for m in others) + "), every row, clock and the method: "
             "[docs/benchmarks.md](docs/benchmarks.md)." if others else
