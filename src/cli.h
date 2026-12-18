@@ -3,7 +3,7 @@
 #include "engine.h"
 
 // ------------------------------------------------------------------ text helpers and status lines
-static std::string jstr(const std::string& s) {
+inline std::string jstr(const std::string& s) {
   std::string r = "\"";
   for (char c : s) {
     if (c == '"' || c == '\\') { r += '\\'; r += c; }
@@ -13,7 +13,7 @@ static std::string jstr(const std::string& s) {
   }
   return r + "\"";
 }
-static std::string jints(const std::vector<int>& v) {
+inline std::string jints(const std::vector<int>& v) {
   std::string r = "[";
   for (size_t i = 0; i < v.size(); ++i) { if (i) r += ","; r += std::to_string(v[i]); }
   return r + "]";
@@ -22,13 +22,13 @@ static std::string jints(const std::vector<int>& v) {
 // watching. --log-requests / --no-log-requests (flag 1/0), else ERYTH_LOG (0/off/false/no: off, anything else: on,
 // empty: unset), else on when stderr is a terminal. `eryth server` turns them off in its engine: it writes its own.
 inline bool g_status = false;
-static bool status_wanted(int flag, const char* env, bool tty) {
+inline bool status_wanted(int flag, const char* env, bool tty) {
   if (flag >= 0) return flag != 0;
   if (env && *env) { std::string v = env; return !(v == "0" || v == "off" || v == "false" || v == "no"); }
   return tty;
 }
-static void status(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-static void status(const char* fmt, ...) {
+inline void status(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+inline void status(const char* fmt, ...) {
   if (!g_status) return;
   char ts[16], msg[1024];
   time_t t = time(nullptr);

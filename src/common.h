@@ -55,8 +55,8 @@ struct PleP {
 };
 struct PleTab { uint64_t w, s, b, rows; };
 
-static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-static void die(const char* fmt, ...) {
+inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+inline void die(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fputc('\n', stderr); exit(1);
 }
 // Waiting for the GPU (QW_SPIN, default 1): poll the command buffer's status, yielding, instead of sleeping in
@@ -65,7 +65,7 @@ static void die(const char* fmt, ...) {
 // decode pass takes 6.70 ms of GPU time with the CPU asleep and 6.01 ms polling (docs/design.md).
 // mometal (github.com/tinjakr/mometal) waits the same way. Costs one core while the GPU works. QW_SPIN=0: sleep
 // (the old behavior); QW_SPIN=2: spin without the 50 ms cap.
-static void gpu_wait(id<MTLCommandBuffer> cb) {
+inline void gpu_wait(id<MTLCommandBuffer> cb) {
   static const int spin = getenv("QW_SPIN") ? atoi(getenv("QW_SPIN")) : 1;
   if (spin) {
     const double t0 = now_s();
@@ -81,20 +81,20 @@ static void gpu_wait(id<MTLCommandBuffer> cb) {
 }
 
 // ------------------------------------------------------------------ PLE constants (n-gram hashing)
-static uint64_t splitmix64(uint64_t v) {
+inline uint64_t splitmix64(uint64_t v) {
   v += 0x9E3779B97F4A7C15ull;
   v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ull;
   v = (v ^ (v >> 27)) * 0x94D049BB133111EBull;
   return v ^ (v >> 31);
 }
-static bool is_prime(uint64_t v) {
+inline bool is_prime(uint64_t v) {
   if (v < 2) return false;
   if (v % 2 == 0) return v == 2;
   for (uint64_t d = 3; d * d <= v; d += 2) if (v % d == 0) return false;
   return true;
 }
 
-static int draft_lookup(const std::vector<int>& h, int k, int* out) {
+inline int draft_lookup(const std::vector<int>& h, int k, int* out) {
   int n = (int)h.size();
   for (int g = 3; g >= 2; --g) {
     if (n < g + 1) continue;

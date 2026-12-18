@@ -189,7 +189,7 @@ struct Store {
   }
 };
 
-static QMat rows_view(const QMat& m, int r0, int nr) {
+inline QMat rows_view(const QMat& m, int r0, int nr) {
   QMat v = m;
   size_t rowbytes = (size_t)m.K * m.bits / 8, G = m.K / 64;
   v.w += r0 * rowbytes; v.s += r0 * G * 2; v.b += r0 * G * 2; v.rows = nr;
