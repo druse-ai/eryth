@@ -948,8 +948,9 @@ template <int NT> kernel void delta_stepg(DSTEP_ARGS, device const bfloat* Z [[b
   delta_step_b<NT>(conv_out, ba, Aexp, dtb, state, y, P, tg, tid);
   const uint h = tg / 4;
   threadgroup uint lastf;
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  // the barrier first: the fence of the thread that counts must come after the writes of the whole threadgroup
   threadgroup_barrier(mem_flags::mem_device);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   if (tid == 0) lastf = atomic_fetch_add_explicit(&cnt[h], 1u, memory_order_relaxed) == 3;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!lastf) return;
@@ -1201,6 +1202,7 @@ template <int NT> inline void route_tg(device const float* logits, threadgroup R
         if (!(taken & (1u << i)) && l[i] >= bv) { bv = l[i]; bi = lane * 8 + i; }
       float gv = simd_max(bv);
       int gi = simd_max(bv == gv ? bi : -1);
+      if (gi < 0) gi = j;  // router logits that are not numbers: no maximum, but the id indexes weights
       if ((uint)gi / 8 == lane) taken |= 1u << (gi % 8);
       psel[j] = gv;
       if (lane == 0) R.e[t][j] = gi;
@@ -1301,6 +1303,7 @@ inline void route1(device const float* logits, device Route* route, threadgroup 
   const int n = simd_sum(nc);
   for (int i = 0; i < 8; ++i)
     if (l[i] >= t8) { cv[pos] = l[i]; ci[pos] = (int)lane * 8 + i; ++pos; }
+  if (lane < (uint)TOPK) { pst[lane] = 0.f; ist[lane] = (int)lane; }  // kept only if the logits are not numbers (n = 0)
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (int c = (int)lane; c < n; c += 32) {
     const float v = cv[c]; const int k = ci[c];
@@ -1368,8 +1371,9 @@ template <int BITS, int NT, int DENSE> kernel void router(ROUTER_ARGS) {
   threadgroup uint last;
   router_rows<BITS, NT, DENSE>(X, DWd, RW, RS, RB, GW, GS, GB, logits, row, lane);
   // the last threadgroup to finish computes the routing (softmax, top-8, unique experts) for moe_gate_up/down
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  // (barrier, then fence: see delta_stepg)
   threadgroup_barrier(mem_flags::mem_device);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   if (sg == 0 && lane == 0) last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == nrt - 1;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!last) return;
@@ -2262,7 +2266,7 @@ kernel void argmax_final(ARGMAX_ARGS) {
     float2 v = sb[lane];
     float m2 = simd_max(v.x);
     float i2 = simd_min(v.x == m2 ? v.y : 3.0e38f);
-    if (lane == 0) out[tg] = (int)i2;
+    if (lane == 0) out[tg] = i2 < 2.0e9f ? (int)i2 : 0;  // no row has a maximum: logits that are not numbers
   }
 }
 
@@ -2339,7 +2343,7 @@ kernel void head_rescore(device const bfloat* X [[buffer(0)]], device const uint
     }
     const float m2 = simd_max(bv);
     const int i2 = simd_min(bv == m2 ? bi : 0x7fffffff);
-    if (lane == 0) out[t] = i2;
+    if (lane == 0) out[t] = i2 == 0x7fffffff ? 0 : i2;  // no candidate: logits that are not numbers
   }
   if (P.write_logits) {
     device float* lo = logits + (ulong)t * vocab;
@@ -2437,7 +2441,7 @@ kernel void head_cert(device const bfloat* X [[buffer(0)]], device const uint* W
     const float v = rv[lane]; const int id = ri[lane];
     const float m2 = simd_max(v);
     const int i2 = simd_min(v == m2 ? id : 0x7fffffff);
-    if (lane == 0) out[t] = i2;
+    if (lane == 0) out[t] = i2 == 0x7fffffff ? 0 : i2;
   }
   if (P.write_logits) {  // the candidates' logits are exact, the others the pre-head's (callers needing all exact
     device float* lo = logits + (ulong)t * vocab;  // logits do not use the certified head)
@@ -2466,7 +2470,7 @@ kernel void argmax_rows(device const float* lg [[buffer(0)]], device int* out [[
     float2 v = sb[lane];
     float m2 = simd_max(v.x);
     float i2 = simd_min(v.x == m2 ? v.y : 3.0e38f);
-    if (lane == 0) out[tg] = (int)i2;
+    if (lane == 0) out[tg] = i2 < 2.0e9f ? (int)i2 : 0;  // no row has a maximum: logits that are not numbers
   }
 }
 
@@ -3033,6 +3037,7 @@ kernel void route_p(device const float* logits [[buffer(0)]], device int* re [[b
       if (!(taken & (1u << i)) && l[i] >= bv) { bv = l[i]; bi = lane * 8 + i; }
     float gv = simd_max(bv);
     int gi = simd_max(bv == gv ? bi : -1);
+    if (gi < 0) gi = j;  // as route_tg
     if ((uint)gi / 8 == lane) taken |= 1u << (gi % 8);
     psel[j] = gv; ids[j] = gi;
   }
@@ -3489,7 +3494,8 @@ kernel void df_topk(device const float* logits [[buffer(0)]], device int* cand [
       const float v2 = sv[lane]; const int i2 = si[lane];
       const float m2 = simd_max(v2);
       const int w = simd_min(v2 == m2 ? i2 : 0x7fffffff);
-      if (lane == 0) { win = w; cand[e * DFSK + k] = w; unary[e * DFSK + k] = m2; }
+      // no entry left (logits that are not numbers): id 0, which df_walk can index with
+      if (lane == 0) { win = w; cand[e * DFSK + k] = w == 0x7fffffff ? 0 : w; unary[e * DFSK + k] = m2; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (head < DFSK && ti[head] == win) ++head;

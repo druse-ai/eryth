@@ -11,6 +11,8 @@ ok() { if eval "$2"; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1";
 run() { $L "$@" --model $M --quiet --results - --warmup 0 > $T/last.out 2> $T/last.err; }
 ok "selftest-bk8" "$L $FIX selftest-bk8 > $T/bk8.txt; r=\$?; cat $T/bk8.txt; [ \$r = 0 ]"
 ok "selftest-spec" "$L $FIX selftest-spec > /dev/null"
+ok "selftest-dist" "$L $FIX selftest-dist > /dev/null"
+ok "selftest-nan" "$L $FIX selftest-nan > /dev/null"
 run $FIX --ids $I --gen 16 --ctx 4096 --out $T/g_fix.txt --dump-logits $T/d_fix.txt
 if [ -n "$BASE" ]; then  # same tokens and top-5 logit values as the old build
   run $BASE --ids $I --gen 16 --ctx 4096 --out $T/g_base.txt --dump-logits $T/d_base.txt
@@ -47,6 +49,23 @@ ok "QW_HSPLIT=3 rejected" "! QW_HSPLIT=3 run $FIX --ids $I --gen 2 && grep -q QW
 ok "QW_CMAX=0 rejected" "! QW_CMAX=0 run $FIX --ids $I --gen 2 && grep -q QW_CMAX $T/last.err"
 ok "QW_QBK=16 rejected" "! QW_QBK=16 run $FIX --ids $I --gen 2 && grep -q QW_QBK $T/last.err"
 ok "result row is valid JSON with an escaped tag" "run $FIX --ids $I --gen 2 --ctx 4096 --tag 'a\"b\\\\c' && tail -1 $T/last.out | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"tag\"] == \"a\\\"b\\\\\\\\c\"'"
+# without --results the row goes to stdout only
+before=$(ls -l "$(dirname "$FIX")/../results.jsonl" 2>/dev/null)
+$L $FIX --model $M --ids $I --gen 2 --ctx 4096 --warmup 0 --quiet > $T/last.out 2> $T/last.err
+ok "no --results: no file written" "[ \"\$before\" = \"\$(ls -l \"\$(dirname \"\$FIX\")/../results.jsonl\" 2>/dev/null)\" ] && grep -q '\"kind\": \"eryth\"' $T/last.out"
+# drafters (optional): DF=<drafter dir>, MTP=<MTP head of the model's bit width>; the output is plain greedy's
+if [ -n "${MTP:-}" ]; then
+  run $FIX --ids $I --gen 128 --ctx 4096 --out $T/p128.txt
+  run $FIX --ids $I --gen 128 --ctx 4096 --mtp 3 --mtp-weights $MTP --out $T/m128.txt
+  ok "--mtp 3 = greedy" "cmp -s $T/p128.txt $T/m128.txt"
+  if [ -n "${DF:-}" ]; then
+    # auto mode hands a run over to the MTP head after its probe rounds; a short probe hands over at different points
+    for p in 5 6 7 9 24; do
+      QW_DFAUTOP=$p run $FIX --ids $I --gen 128 --ctx 4096 --dflash $DF --mtp-weights $MTP --draft auto --out $T/a128.txt
+      ok "--draft auto, $p probe rounds ($(grep -o 'dflash_auto_pick\": \"[a-z]*' $T/last.out | cut -d'"' -f3)) = greedy" "cmp -s $T/p128.txt $T/a128.txt"
+    done
+  fi
+fi
 grep -h "note:" $T/last.err | head -1
 echo "cli tests: $pass pass, $fail fail"
 rm -rf $T

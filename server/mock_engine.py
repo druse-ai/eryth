@@ -14,7 +14,10 @@ Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when gener
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
 eryth, which feeds every generated token); MOCK_LOAD_S=<s> sleeps before the first reply (slow load);
 MOCK_DIE_AFTER=<n> exits after n commands (crash test); MOCK_NO_STREAM=1 imitates a protocol v0 engine (no
-"protocol"/"stream" in info, generate never sends token events).
+"protocol"/"stream" in info, generate never sends token events); MOCK_PREFILL_S=<s> sleeps per prefilled token;
+MOCK_NO_START=<path>: exits at once while that file exists (an engine that cannot come back);
+MOCK_GARBAGE=<path>: while that file exists, removes it and sends a line that is not JSON instead of a reply;
+MOCK_REFUSE_SEED=<n> refuses generate with that seed (ok:false, the state unchanged).
 
 Snapshot memory (as an engine with a snapshot budget): a snapshot costs 1000 + 10 bytes per token while the live
 state still starts with it (shared KV), 15 per token once the live state has diverged (a private copy). prefill,
@@ -26,14 +29,16 @@ every prefill so far).
 
 Streaming (generate with "stream": true): one {"event": "token", "ids": [...]} line per chunk, chunk sizes cycling
 through MOCK_STREAM_CHUNKS (default "1"; e.g. "1,3,2" imitates accepted speculative runs), MOCK_TOKEN_S seconds per
-token (real sleeping, default 0), then the usual reply. A line on stdin while streaming cancels, as in eryth: the
+token (real sleeping, default 0; also without "stream"), then the usual reply. A line on stdin while streaming cancels, as in eryth: the
 reply comes with finish "length" and the tokens sent so far (all in the live state), then the cancel line itself is
 answered {"ok": true}.
 """
 import argparse
 import json
+import math
 import os
 import select
+import struct
 import sys
 import time
 
@@ -94,6 +99,9 @@ def main():
     no_stream = os.environ.get("MOCK_NO_STREAM") == "1"
     send_sizes = os.environ.get("MOCK_NO_SNAPSHOT_BYTES") != "1"
     budget = int(os.environ.get("MOCK_SNAP_BUDGET", "0"))
+    prefill_s = float(os.environ.get("MOCK_PREFILL_S", "0"))
+    if os.path.exists(os.environ.get("MOCK_NO_START") or "/nonexistent"):
+        sys.exit(1)
     paths = []
     time.sleep(float(os.environ.get("MOCK_LOAD_S", "0")))
     print(f"mock engine: model {a.model}, ctx {a.ctx}", file=sys.stderr, flush=True)
@@ -105,6 +113,19 @@ def main():
 
     def size(ids):
         return 1000 + (10 if live[:len(ids)] == ids else 15) * len(ids)
+
+    def check_sampling(c):
+        """The parameters eryth refuses (it reads the floats as 32-bit)."""
+        def f32(k, d):
+            try:
+                return struct.unpack("f", struct.pack("f", float(c.get(k, d))))[0]
+            except OverflowError:
+                return math.inf
+        if not (0 <= f32("temperature", 0) < math.inf and 0 < f32("top_p", 1) <= 1 and 0 <= f32("min_p", 0) <= 1):
+            raise ValueError("temperature must be >= 0 and finite, top_p in (0, 1], min_p in [0, 1]")
+        for k, hi in (("top_k", 2**31 - 1), ("max_tokens", 2**31 - 1), ("spec", 3), ("mtp", 3)):
+            if not 0 <= int(c.get(k) or 0) <= hi:
+                raise ValueError(f"{k} must be an integer in [0, {hi}]")
 
     def evict(keep=None):
         while budget and sum(size(v) for v in snaps.values()) > budget:
@@ -118,6 +139,10 @@ def main():
         n_cmds += 1
         if die_after and n_cmds > die_after:
             sys.exit(3)
+        if os.path.exists(os.environ.get("MOCK_GARBAGE") or "/nonexistent"):
+            os.unlink(os.environ["MOCK_GARBAGE"])
+            print("not json", flush=True)
+            continue
         cmd = None
         try:
             c = json.loads(line)
@@ -137,12 +162,16 @@ def main():
                 ids = c["ids"]  # empty: a no-op, as in eryth
                 if len(live) + len(ids) > a.ctx:
                     raise ValueError("context full: n_tokens + ids > ctx")
+                time.sleep(prefill_s * len(ids))
                 live = live + list(ids)
                 paths.append(c.get("path"))
                 r.update(n_tokens=len(live), prompt_n=len(ids), prompt_ms=round(8.7 * len(ids), 3), prompt_tps=115.0)
             elif cmd == "generate":
                 if not live:
                     raise ValueError("empty state: prefill first")
+                check_sampling(c)
+                if c.get("seed") == int(os.environ.get("MOCK_REFUSE_SEED", "-1")):
+                    raise ValueError("refused")
                 state = list(live)
                 if n_gen < len(script):
                     text = script[n_gen]
@@ -173,6 +202,8 @@ def main():
                         if sent < len(ids) and stdin.pending():
                             ids, finish = ids[:sent], "length"  # as eryth: like reaching max_tokens
                             break
+                else:
+                    time.sleep(token_s * len(ids))
                 live = live + (ids if stop_in_state or finish != "stop" else ids[:-1])
                 r.update(ids=ids, finish=finish, predicted_n=len(ids), predicted_ms=round(12.6 * len(ids), 3),
                          predicted_tps=79.4, n_tokens=len(live))

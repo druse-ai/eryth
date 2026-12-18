@@ -7,11 +7,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eryth"
-version = "0.2.2"
+version = "0.2.3"
 description = "Metal inference engine for LLMs on Apple Silicon from druse.ai"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE", "THIRD_PARTY.md"]
+license-files = ["LICENSE", "THIRD_PARTY.md", "THIRD_PARTY_CRATES.txt"]
 requires-python = ">=3.10"
 dependencies = []
 keywords = ["llm", "inference", "metal", "apple-silicon", "moe", "openai"]
@@ -34,5 +34,6 @@ packages = ["python/eryth"]
 path = "hatch_build.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["src/", "server-rs/Cargo.toml", "server-rs/Cargo.lock", "server-rs/src/", "python/", "build.sh",
-           "hatch_build.py", "/README.md", "/LICENSE", "/THIRD_PARTY.md"]
+include = ["/src/", "/server-rs/Cargo.toml", "/server-rs/Cargo.lock", "/server-rs/src/", "/python/", "/build.sh",
+           "/hatch_build.py", "/README.md", "/LICENSE", "/THIRD_PARTY.md",
+           "/THIRD_PARTY_CRATES.txt"]

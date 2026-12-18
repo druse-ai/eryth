@@ -185,7 +185,7 @@ class Server:
         a = self.a
         cmd = [*SERVER_CMD, "--model", a.model, "--engine", a.engine, "--ctx", str(a.ctx), "--port", str(self.port),
                "--snapshots", str(a.snapshots), "--snapshot-gb", str(a.snapshot_gb), "--spec", str(a.spec),
-               "--max-queue", str(getattr(a, "max_queue", 64)), "--test-hooks"]
+               "--max-queue", str(getattr(a, "max_queue", 64)), "--test-hooks", *getattr(a, "server_args", ())]
         if getattr(a, "cache_generated", False):
             cmd.append("--cache-generated")
         for flag, v in (("--model-id", a.model_id), ("--kv", a.kv), ("--engine-args", a.engine_args or None),
@@ -193,8 +193,8 @@ class Server:
                         ("--mtp", getattr(a, "mtp", None)), ("--mtp-weights", getattr(a, "mtp_weights", None))):
             if v is not None:
                 cmd += [flag, str(v)]
-        self.proc = subprocess.Popen(cmd, env=dict(os.environ), stderr=None if os.environ.get("ERYTH_TEST_LOG")
-                                     else subprocess.DEVNULL)
+        self.proc = subprocess.Popen(cmd, env=dict(os.environ), stderr=getattr(a, "stderr", None) or (
+                                     None if os.environ.get("ERYTH_TEST_LOG") else subprocess.DEVNULL))
         for _ in range(600):
             if self.proc.poll() is not None:
                 raise RuntimeError(f"eryth server exited {self.proc.returncode}")
