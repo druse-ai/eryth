@@ -3263,6 +3263,26 @@ static std::string jints(const std::vector<int>& v) {
   for (size_t i = 0; i < v.size(); ++i) { if (i) r += ","; r += std::to_string(v[i]); }
   return r + "]";
 }
+// Status lines (docs/protocol.md): one line on stderr per generate, model load and refused command, for a person
+// watching. --log-requests / --no-log-requests (flag 1/0), else ERYTH_LOG (0/off/false/no: off, anything else: on,
+// empty: unset), else on when stderr is a terminal. `eryth server` turns them off in its engine: it writes its own.
+static bool g_status = false;
+static bool status_wanted(int flag, const char* env, bool tty) {
+  if (flag >= 0) return flag != 0;
+  if (env && *env) { std::string v = env; return !(v == "0" || v == "off" || v == "false" || v == "no"); }
+  return tty;
+}
+static void status(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void status(const char* fmt, ...) {
+  if (!g_status) return;
+  char ts[16], msg[1024];
+  time_t t = time(nullptr);
+  struct tm tm;
+  localtime_r(&t, &tm);
+  strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+  va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof(msg), fmt, ap); va_end(ap);
+  fprintf(stderr, "[%s] %s\n", ts, msg);
+}
 // ------------------------------------------------------------------ per-chip tuning profile (tools/autotune.py)
 // A profile holds launch-geometry knobs (QW_* variables and --nsg) that tools/autotune.py found fastest on one chip
 // and validated as exact there. Lookup: --tune FILE, else $QW_TUNE (a file; "off" disables), else every *.json in
@@ -3430,8 +3450,9 @@ static int open_dump_dir(const std::string& dir) {
 static int serve_main(int argc, char** argv) {
   std::string model, mtpw, tune;
   int dump_dir = -1;
-  int nsg = 0, ctx = 0, kv = 16;
+  int nsg = 0, ctx = 0, kv = 16, logreq = -1;
   bool nonax = false, plain = false, quiet = false;
+  const double t_load = now_s();
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     auto nx = [&]() { if (i + 1 >= argc) die("missing value for %s", a.c_str()); return std::string(argv[++i]); };
@@ -3445,10 +3466,14 @@ static int serve_main(int argc, char** argv) {
     else if (a == "--exact-plain" || a == "--no-fast-exact") plain = true;
     else if (a == "--fast-exact") plain = false;
     else if (a == "--quiet") quiet = true;
+    else if (a == "--log-requests") logreq = 1;
+    else if (a == "--no-log-requests") logreq = 0;
     else if (a == "--dump-dir") dump_dir = open_dump_dir(nx());
     else die("unknown arg %s", a.c_str());
   }
-  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain] [--quiet] [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
+  if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
+  g_status = status_wanted(logreq >= 0 ? logreq : quiet ? 0 : -1, getenv("ERYTH_LOG"), isatty(2));
+  status("loading %s (ctx %s, kv %d)", model.c_str(), ctx ? std::to_string(ctx).c_str() : "auto", kv);
   // fast exact decoding (default): the MTP head found by find_drafters (src/drafters.inc) unless given, and MTP drafts
   // for every generate that asks for neither `mtp` nor `spec`; --exact-plain: plain decoding unless asked
   if (mtpw.empty() && !plain) mtpw = find_drafters(model).mtp;
@@ -3465,6 +3490,8 @@ static int serve_main(int argc, char** argv) {
   double tw = now_s();
   page_in(e);
   fprintf(stderr, "[eryth] weights paged in %.2fs; serving (ctx %d)\n", now_s() - tw, e.maxctx);
+  if (mtp_dflt) status("ready in %.1f s: %d-bit · ctx %d · kv %d · mtp%d", now_s() - t_load, e.bits, e.maxctx, e.kvbits, mtp_dflt);
+  else status("ready in %.1f s: %d-bit · ctx %d · kv %d · no drafter", now_s() - t_load, e.bits, e.maxctx, e.kvbits);
   std::string mname = model;
   while (!mname.empty() && mname.back() == '/') mname.pop_back();
   {
@@ -3474,6 +3501,12 @@ static int serve_main(int argc, char** argv) {
     else mname = mname.substr(mname.find_last_of('/') + 1);
     for (size_t i = 0; i + 1 < mname.size(); ++i) if (mname[i] == '-' && mname[i + 1] == '-') { mname.replace(i, 2, "/"); }
   }
+  // for the status lines: tokens prefilled (and their time) since the live state was last restored, reset or generated
+  // from; the rest of a generate's prompt came from the cache
+  long pf_n = 0;
+  double pf_ms = 0;
+  int n_gen = 0;
+  bool stopped = false;  // a streaming generate was stopped by a line on stdin (the server's cancel)
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
@@ -3529,6 +3562,7 @@ static int serve_main(int argc, char** argv) {
       } else if (cmd == "reset") {
         e.flush_commit();
         e.reset();
+        pf_n = 0, pf_ms = 0;
         reply = "{\"ok\": true, \"n_tokens\": 0}";
       } else if (cmd == "prefill") {
         std::vector<int> ids = ints("ids");
@@ -3546,6 +3580,7 @@ static int serve_main(int argc, char** argv) {
           e.live_prefill(ids);
           e.prefill_mode = saved;
           double ms = (now_s() - t0) * 1e3;
+          pf_n += (long)ids.size(), pf_ms += ms;
           snprintf(buf, sizeof(buf), "{\"ok\": true, \"n_tokens\": %d, \"prompt_n\": %zu, \"prompt_ms\": %.3f, \"prompt_tps\": %.2f}",
                    e.n_tokens, ids.size(), ms, ms > 0 ? ids.size() / (ms / 1e3) : 0.0);
           reply = buf;
@@ -3561,13 +3596,14 @@ static int serve_main(int argc, char** argv) {
           // answered as a command of its own.
           e.streamed = 0;
           e.on_tokens = nullptr;
+          stopped = false;
           if (const JV* stv = r.get("stream"); stv && stv->t == JV::BOOL && stv->n != 0)
-            e.on_tokens = [](const int* ids, int n) {
+            e.on_tokens = [&stopped](const int* ids, int n) {
               std::string ev = "{\"event\": \"token\", \"ids\": " + jints(std::vector<int>(ids, ids + n)) + "}\n";
               fputs(ev.c_str(), stdout);
               fflush(stdout);
               struct pollfd pfd = {0, POLLIN, 0};
-              return poll(&pfd, 1, 0) > 0;
+              return stopped = poll(&pfd, 1, 0) > 0;
             };
           // seed: an exact integer (absent or null: random)
           const long long sd = inum("seed", -1, 0, INT64_MAX);
@@ -3587,9 +3623,19 @@ static int serve_main(int argc, char** argv) {
           } else if (mtp > 0 && !e.has_mtp) {
             reply = "{\"ok\": false, \"error\": \"mtp needs an MTP head: start the engine with --mtp-weights FILE\"}";
           } else {
+            const int n0 = e.n_tokens;
             std::vector<int> out = e.live_generate(maxn, p, stop_ids, hit, spec, mtp);
             double ms = (now_s() - t0) * 1e3;
             const Engine::GenStats& g = e.gs;
+            if (g_status) {
+              char pf[64] = "", dr[64] = "";
+              if (pf_n > 0) snprintf(pf, sizeof(pf), " prefill %.0f t/s", pf_ms > 0 ? pf_n / (pf_ms / 1e3) : 0.0);
+              if (g.drafted > 0)
+                snprintf(dr, sizeof(dr), " · %s%d acc %.2f", mtp > 0 ? "mtp" : "spec", mtp > 0 ? mtp : spec, (double)g.accepted / g.drafted);
+              status("#%d prompt %d (cache %ld)%s · decode %zu @ %.1f t/s%s · %s", ++n_gen, n0, std::max(0L, n0 - pf_n), pf,
+                     out.size(), ms > 0 ? out.size() / (ms / 1e3) : 0.0, dr, hit ? "stop" : stopped ? "cancelled" : "length");
+            }
+            pf_n = 0, pf_ms = 0;
             snprintf(buf, sizeof(buf), ", \"finish\": \"%s\", \"predicted_n\": %zu, \"predicted_ms\": %.3f, \"predicted_tps\": %.2f, "
                      "\"n_tokens\": %d, \"spec_drafted\": %d, \"spec_accepted\": %d, \"passes\": %d, \"gpu_draft_ms\": %.3f, "
                      "\"gpu_verify_ms\": %.3f", hit ? "stop" : "length", out.size(), ms, ms > 0 ? out.size() / (ms / 1e3) : 0.0,
@@ -3612,6 +3658,7 @@ static int serve_main(int argc, char** argv) {
         if (!s) reply = "{\"ok\": false, \"error\": \"no such snapshot\"}";
         else {
           e.restore_snapshot(*s);
+          pf_n = 0, pf_ms = 0;
           snprintf(buf, sizeof(buf), "{\"ok\": true, \"n_tokens\": %d, \"ms\": %.3f}", e.n_tokens, (now_s() - t0) * 1e3);
           reply = buf;
         }
@@ -3628,6 +3675,7 @@ static int serve_main(int argc, char** argv) {
           reply = "{\"ok\": false, \"error\": \"truncate needs n == n_tokens or the position of a snapshot of this prefix\"}";
         } else {
           e.restore_snapshot(*hitp);
+          pf_n = 0, pf_ms = 0;
           snprintf(buf, sizeof(buf), "{\"ok\": true, \"n_tokens\": %d, \"ms\": %.3f}", e.n_tokens, (now_s() - t0) * 1e3);
           reply = buf;
         }
@@ -3672,6 +3720,11 @@ static int serve_main(int argc, char** argv) {
         reply = "{\"ok\": false, \"error\": " + jstr("unknown cmd '" + cmd + "'") + "}";
       }
       cmd_done = cmd;
+    }
+    if (g_status && reply.compare(0, 13, "{\"ok\": false") == 0) {
+      size_t at = reply.find("\"error\": ");
+      std::string why = at == std::string::npos ? reply : reply.substr(at + 9, reply.size() - at - 10);
+      status("error %s: %s", cmd_done.empty() ? "(no cmd)" : cmd_done.c_str(), why.c_str());
     }
     // every command that can create, grow or evict snapshots reports their current sizes (a name missing here was
     // evicted to stay inside the GPU memory budget)

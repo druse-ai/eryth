@@ -4,10 +4,19 @@ v1 (eryth 0.2.0) adds token streaming: `generate` with `"stream": true`, and the
 `stream` every command behaves and replies as in v0 (eryth 0.1). `info` says `"protocol": 1` and `"stream": true`.
 
 `eryth serve --model <dir> [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE] [--exact-plain] [--quiet]
-[--no-nax] [--tune FILE|off]` loads the model once and reads commands from stdin, one JSON object per line, answering each with one JSON line on
+[--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off]` loads the model once and reads commands from stdin, one JSON object per line, answering each with one JSON line on
 stdout (logs go to stderr). Without `--mtp-weights` it loads the MTP head `eryth drafters` made, if it finds one
 (docs/design.md, fast exact decoding), unless `--exact-plain`; without any it prints one hint line to stderr
-(`--quiet` silences it). The OpenAI-compatible server (`eryth server`, `server-rs/`) owns tokenization, the chat
+(`--quiet` silences it).
+
+Status lines on stderr, for a person watching: one when loading starts, one when ready (load time, bits, context,
+KV bits, drafter), one per `generate` (a counter, the tokens in the state, how many of them came from a restored
+snapshot or the state before rather than from `prefill` since then, prefill and decode speed, MTP or prompt-lookup
+acceptance when it drafted, `stop`/`length`/`cancelled`) and one per refused command, e.g.
+`[20:51:07] #12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop`.
+On when stderr is a terminal, else off; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1|0`;
+`--quiet` turns them off too. Never on stdout. `eryth server` runs its engine with `ERYTH_LOG=0` and writes its
+own (docs/server.md). The OpenAI-compatible server (`eryth server`, `server-rs/`) owns tokenization, the chat
 template, tool-call and reasoning parsing and the prompt cache; the engine only sees token ids.
 
 All replies carry `"ok": true|false` and, on error, `"error": "<text>"`. Times are milliseconds, measured on the

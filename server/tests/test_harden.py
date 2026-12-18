@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 from util import MODEL_DIR, needs_model
 
@@ -276,6 +277,60 @@ class TestEngineErrors(Base):
             open(garbage, "w").close()
             r = self.srv.complete(body(HI))
             self.assertEqual((r["choices"][0]["message"]["content"], self.srv.restarts), ("Ok.", 1))
+
+
+class TestStatusLines(Base):
+    """One status line per request on stderr: on with --log-requests or ERYTH_LOG=1, else only on a terminal."""
+
+    def serve_logged(self, *a, env_log=None, **kw):
+        log = tempfile.NamedTemporaryFile("w+", suffix=".log")
+        self.addCleanup(log.close)
+        old = os.environ.pop("ERYTH_LOG", None)
+        if env_log is not None:
+            os.environ["ERYTH_LOG"] = env_log
+        try:
+            self.serve(*a, stderr=log, **kw)
+        finally:
+            os.environ.pop("ERYTH_LOG", None)
+            if old is not None:
+                os.environ["ERYTH_LOG"] = old
+        return lambda: Path(log.name).read_text()
+
+    def test_one_line_per_request(self):
+        log = self.serve_logged([OK, LONG, OK], MOCK_TOKEN_S=0.02, mtp=2, server_args=("--log-requests",))
+        self.srv.complete(body(HI))
+        s = self.send(body(HI))                        # 30 s of tokens; its client leaves
+        time.sleep(1)
+        s.close()
+        self.srv.complete(body(HI))
+        with self.assertRaises(HTTPError):
+            self.srv.complete(body(HI, temperature=-1))
+        self.wait(lambda: "refused 400" in log())
+        text = log()
+        self.assertRegex(text, r"\[\d\d:\d\d:\d\d\] engine ready in \d+\.\d s: \S+ \S+-bit · ctx 32768 · kv \S+ · mtp2\n")
+        self.assertRegex(text, r"\[\d\d:\d\d:\d\d\] #1 prompt (\d+) \(cache 0\) prefill \d+ t/s · decode \d+ @ "
+                               r"[\d.]+ t/s · mtp2 acc 0\.\d\d · stop · [\d.]+ s\n")
+        self.assertRegex(text, r"#2 prompt \d+ \(cache \d+\).* · client gone · ")
+        self.assertRegex(text, r"#3 prompt \d+ \(cache \d+\)")
+        self.assertIn("] refused 400: temperature must be at least 0, got -1.0\n", text)
+        self.assertNotIn("engine ready: {", text)
+
+    def test_env_turns_them_on(self):
+        log = self.serve_logged([OK], env_log="1")
+        self.srv.complete(body(HI))
+        self.wait(lambda: "#1 prompt" in log())
+
+    def test_off_when_stderr_is_not_a_terminal(self):
+        for kw in ({}, {"server_args": ("--no-log-requests",), "env_log": "1"}):
+            log = self.serve_logged([OK, OK], **kw)
+            self.srv.complete(body(HI))
+            self.srv.complete(body(HI))
+            self.srv.engine.stop()
+            os.unlink(self.srv.script_path)
+            self.srv = None
+            text = log()
+            self.assertIn("engine ready: {", text)     # the engine's start is logged either way
+            self.assertNotIn("#1", text)
 
 
 @needs_model

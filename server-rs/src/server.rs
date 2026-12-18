@@ -16,7 +16,7 @@
 //! (render_ms, tokenize_ms, cache_ms, wall_ms, cache source).
 
 use crate::chat::{self, ChatFormat};
-use crate::engine::{obj, Engine, EngineErr, Load, PromptCache, Reply, Totals};
+use crate::engine::{obj, Engine, EngineErr, PromptCache, Reply, Totals};
 use crate::py;
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
@@ -39,7 +39,7 @@ usage: eryth server --model DIR [--engine CMD] [--engine-args ARGS] [--engine-lo
                     [--kv {8,16}] [--host HOST] [--port PORT] [--model-id ID] [--snapshots K]
                     [--snapshot-gb GB] [--spec N] [--mtp K] [--mtp-weights FILE] [--exact-plain]
                     [--stats-log FILE] [--cache-generated] [--max-queue N] [--max-connections N]
-                    [--http-timeout S] [--keep-alive S]
+                    [--http-timeout S] [--keep-alive S] [--log-requests | --no-log-requests]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
 POST /v1/chat/completions, GET /v1/models, GET /health (503 until the engine has loaded).
@@ -72,7 +72,10 @@ options:
   --http-timeout S    close a connection that stalls this long while its request is read (or between requests), or
                       while it should read our reply (default 60; waiting for the model does not count)
   --keep-alive S      close a connection that has sent no new request for this long, or has not finished sending
-                      a request's headers in this long (default 300)";
+                      a request's headers in this long (default 300)
+  --log-requests      one status line per request on stderr (time, prompt, cache, prefill and decode speed,
+                      drafter acceptance, finish, clients that leave). Default: on when stderr is a terminal;
+  --no-log-requests   env ERYTH_LOG=0|1 decides when neither flag is given";
 
 /// request body bytes (a 1M-token prompt is ~4-8 MB of JSON)
 const MAX_BODY: usize = 64 << 20;
@@ -112,6 +115,8 @@ pub struct Args {
     pub http_timeout: f64,
     /// --keep-alive: idle time between requests (and time for a request's headers) before a connection is closed
     pub keep_alive: f64,
+    /// --log-requests / --no-log-requests (None: ERYTH_LOG, else whether stderr is a terminal)
+    pub log_requests: Option<bool>,
     /// /test/* endpoints for server/tests (the Python tests read the server's internals through them)
     pub test_hooks: bool,
     /// JSON-lines access to the chat formatting for server/tests, no HTTP, no engine
@@ -146,6 +151,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         max_connections: 256,
         http_timeout: 60.0,
         keep_alive: 300.0,
+        log_requests: None,
         test_hooks: false,
         harness: false,
     };
@@ -228,6 +234,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 a.keep_alive =
                     v.parse().ok().filter(|s| (0.1..=86400.0).contains(s)).ok_or_else(|| bad("--keep-alive", &v))?;
             }
+            "--log-requests" => a.log_requests = Some(true),
+            "--no-log-requests" => a.log_requests = Some(false),
             "--test-hooks" => a.test_hooks = true,
             "--harness" => a.harness = true,
             f => return Err(format!("unrecognized arguments: {f}")),
@@ -256,6 +264,44 @@ pub fn log(s: &str) {
         String::from_utf8_lossy(&buf[..n]).into_owned()
     };
     eprintln!("[{ts}] {s}");
+}
+
+/// Status lines (docs/server.md): one per request, client that leaves and engine start, for a person watching.
+static STATUS: AtomicBool = AtomicBool::new(false);
+
+/// Whether status lines are on: the flag, else ERYTH_LOG (0/off/false/no: off, anything else: on; empty: unset),
+/// else whether stderr is a terminal.
+fn status_wanted(flag: Option<bool>, env: Option<&str>, tty: bool) -> bool {
+    let env = env.map(str::trim).filter(|v| !v.is_empty());
+    flag.unwrap_or_else(|| env.map(|v| !matches!(v, "0" | "off" | "false" | "no")).unwrap_or(tty))
+}
+
+fn status(s: &str) {
+    if STATUS.load(Ordering::Relaxed) {
+        log(s);
+    }
+}
+
+/// A finished request's status line (after the time stamp), read from its reply: prompt tokens (cached ones),
+/// prefill and decode speed, the drafter's acceptance when it drafted, the finish reason (or why it was stopped),
+/// wall time.
+fn request_line(n: u64, resp: &Value, drafter: &str) -> String {
+    let t = &resp["timings"];
+    let f = |k: &str| t[k].as_f64().unwrap_or(0.0);
+    let mut s = format!("#{n} prompt {} (cache {})", resp["usage"]["prompt_tokens"], t["cache_n"]);
+    if f("prompt_n") > 0.0 {
+        s += &format!(" prefill {:.0} t/s", f("prompt_per_second"));
+    }
+    s += &format!(" · decode {} @ {:.1} t/s", t["predicted_n"], f("predicted_per_second"));
+    if f("draft_n") > 0.0 {
+        s += &format!(" · {drafter} acc {:.2}", f("draft_n_accepted") / f("draft_n"));
+    }
+    let finish = match t["cancelled"].as_str() {
+        Some("client") => "client gone",
+        Some("backlog") => "client not reading",
+        _ => resp["choices"][0]["finish_reason"].as_str().unwrap_or("?"),
+    };
+    s + &format!(" · {finish} · {:.1} s", f("wall_ms") / 1000.0)
 }
 
 fn now_s() -> f64 {
@@ -386,6 +432,8 @@ pub struct Worker {
     shared: Arc<Shared>,
     /// protocol v1 token events: from info ("stream", or "protocol" >= 1), None = not known yet
     engine_streams: Option<bool>,
+    /// chat completions taken from the queue so far (status lines number them)
+    n_req: u64,
 }
 
 /// The engine as next_job_with sees it.
@@ -450,6 +498,7 @@ impl Worker {
 
     // ---- engine lifecycle ----
     fn start_engine(&mut self) -> Result<(), EngineErr> {
+        let t0 = Instant::now();
         self.ready = false;
         self.publish();
         self.engine.start()?;
@@ -477,8 +526,46 @@ impl Worker {
         self.engine.sizes = None;
         self.ready = true;
         self.publish();
-        log(&format!("engine ready: {}", Value::Object(self.info.clone())));
+        if STATUS.load(Ordering::Relaxed) {
+            let i = |k: &str| self.info.get(k).map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+            let d = self.drafter();
+            log(&format!(
+                "engine ready in {:.1} s: {} {}-bit · ctx {} · kv {} · {}",
+                t0.elapsed().as_secs_f64(),
+                self.info.get("model").and_then(|v| v.as_str()).unwrap_or("?"),
+                i("bits"),
+                self.ctx,
+                i("kv_bits"),
+                if d.is_empty() { "no drafter" } else { &d }
+            ));
+        } else {
+            log(&format!("engine ready: {}", Value::Object(self.info.clone())));
+        }
         Ok(())
+    }
+
+    /// The drafting every request gets ("spec3", "mtp2"; empty: none): --spec, else --mtp, else the engine's default.
+    fn drafter(&self) -> String {
+        let mtp = if self.a.mtp > 0 {
+            self.a.mtp
+        } else {
+            self.info.get("mtp_default").and_then(|v| v.as_i64()).unwrap_or(0)
+        };
+        match (self.a.spec, mtp) {
+            (s, _) if s > 0 => format!("spec{s}"),
+            (_, m) if m > 0 => format!("mtp{m}"),
+            _ => String::new(),
+        }
+    }
+
+    /// The status line of a finished request, and the log line of a failed one (500s always, the rest as status).
+    fn report(&self, n: u64, r: &Result<Value, ReqErr>) {
+        match r {
+            Ok(resp) => status(&request_line(n, resp, &self.drafter())),
+            Err(e) if e.message.starts_with("ClientGone") => status(&format!("#{n} client gone during prefill")),
+            Err(e) if e.code == 500 => log(&format!("#{n} request failed: {}", e.message)),
+            Err(e) => status(&format!("#{n} error {}: {}", e.code, e.message)),
+        }
     }
 
     fn restart_engine(&mut self) -> Result<(), EngineErr> {
@@ -499,19 +586,26 @@ impl Worker {
         while let Some(job) = self.next_job(&jobs, &mut retry) {
             match job {
                 Job::Complete { ticket, out } => {
-                    let Some(held) = ticket.claim() else { continue }; // the client left while it was queued
+                    self.n_req += 1;
+                    let n = self.n_req;
+                    let Some(held) = ticket.claim() else {
+                        status(&format!("#{n} client gone while queued"));
+                        continue;
+                    };
                     // checked before it was queued: this parse does not fail
                     let body = obj(serde_json::from_slice(&held.data).unwrap_or(Value::Null));
                     match out {
                         Out::Plain(reply) => {
                             let r = self.complete(&body, &ticket.cancel, None);
                             self.publish();
+                            self.report(n, &r);
                             let _ = reply.send(r);
                         }
                         Out::Stream(ctx) => {
                             let tx = ctx.tx.clone();
                             let r = self.complete(&body, &ticket.cancel, Some(ctx));
                             self.publish();
+                            self.report(n, &r);
                             let _ = tx.send(match r {
                                 Ok(resp) => Item::End(resp),
                                 Err(e) => Item::Error(e),
@@ -798,7 +892,6 @@ impl Worker {
             let _ = writeln!(f, "{}", Value::Object(row));
             let _ = f.flush();
         }
-        log_request(prompt.len(), &load, pn, &timings, dn, finish, wall_ms, is_stream);
         Ok(resp)
     }
 }
@@ -902,25 +995,6 @@ fn check(body: &Map<String, Value>, g: &Map<String, Value>, spec: i64, mtp: i64)
         return Err(ReqErr::bad("chat_template_kwargs must be an object"));
     }
     Ok(Checked { samp: s, req_max: req_max.filter(|&m| m != -1), stops: chat::stop_list(body.get("stop")) })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn log_request(prompt: usize, load: &Load, pn: i64, t: &Value, dn: i64, finish: &str, wall_ms: f64, stream: bool) {
-    let mut s = format!(
-        "req prompt={prompt} cache={}({}) prefill={pn} {:.0}t/s gen={dn} {:.1}t/s finish={finish} wall={:.1}s",
-        load.cache_n,
-        load.source,
-        t["prompt_per_second"].as_f64().unwrap_or(0.0),
-        t["predicted_per_second"].as_f64().unwrap_or(0.0),
-        wall_ms / 1000.0
-    );
-    if stream {
-        s += &format!(" stream ttft={}ms", t["ttft_ms"]);
-    }
-    if let Some(c) = t.get("cancelled").and_then(|c| c.as_str()) {
-        s += &format!(" cancelled={c}");
-    }
-    log(&s);
 }
 
 /// One streaming request on the worker side: engine token events -> text pieces -> OpenAI deltas, sent to the
@@ -1135,6 +1209,12 @@ fn send_json(code: u16, v: &Value) -> Response<Body> {
     respond(code, "application/json", serde_json::to_vec(v).unwrap())
 }
 
+/// A chat completion refused before it was queued (a status line says so).
+fn refuse(e: &ReqErr) -> Response<Body> {
+    status(&format!("refused {}: {}", e.code, e.message));
+    send_error(e)
+}
+
 fn send_error(e: &ReqErr) -> Response<Body> {
     send_json(e.code, &json!({"error": {"code": e.code, "message": e.message, "type": e.etype}}))
 }
@@ -1260,9 +1340,6 @@ impl SseBody {
                 self.finish();
             }
             Item::Error(e) => {
-                if e.code == 500 {
-                    log(&format!("request failed: {}", e.message));
-                }
                 self.event(&json!({"error": {"code": e.code, "message": e.message, "type": e.etype}}));
                 self.finish();
             }
@@ -1394,7 +1471,7 @@ impl Http {
         let pending = Arc::new(AtomicUsize::new(0));
         let mut guard = match self.enqueue(held, Out::Stream(StreamCtx { tx, pending: pending.clone() })) {
             Ok(g) => g,
-            Err(e) => return send_error(&e),
+            Err(e) => return refuse(&e),
         };
         // queued, prefilling and until the first token: wait for start (or an error); a client that leaves drops
         // this future
@@ -1402,9 +1479,6 @@ impl Http {
             Some(Item::Start { id, created }) => (id, created),
             Some(Item::Error(e)) => {
                 guard.armed = false;
-                if e.code == 500 {
-                    log(&format!("request failed: {}", e.message));
-                }
                 return send_error(&e);
             }
             _ => {
@@ -1475,18 +1549,18 @@ impl Http {
         }
         let held = match self.read_body(req.into_body()).await {
             Ok(h) => h,
-            Err(e) => return send_error(&e),
+            Err(e) => return refuse(&e),
         };
         let body: Value = if held.data.is_empty() {
             json!({})
         } else {
             match serde_json::from_slice(&held.data) {
                 Ok(v) => v,
-                Err(e) => return send_error(&ReqErr::bad(format!("invalid JSON: {e}"))),
+                Err(e) => return refuse(&ReqErr::bad(format!("invalid JSON: {e}"))),
             }
         };
         let Value::Object(body) = body else {
-            return send_error(&ReqErr::bad("request body must be a JSON object"));
+            return refuse(&ReqErr::bad("request body must be a JSON object"));
         };
         if is_test {
             if body.contains_key("dump") {
@@ -1497,7 +1571,7 @@ impl Http {
         }
         // malformed fields: 400 now, not after waiting in the queue
         if let Err(e) = check(&body, &self.gen_config, self.spec, self.mtp) {
-            return send_error(&e);
+            return refuse(&e);
         }
         let stream = body.get("stream").map(py::truthy).unwrap_or(false);
         let include_usage =
@@ -1509,18 +1583,13 @@ impl Http {
         let (tx, rx) = oneshot::channel();
         let mut guard = match self.enqueue(held, Out::Plain(tx)) {
             Ok(g) => g,
-            Err(e) => return send_error(&e),
+            Err(e) => return refuse(&e),
         };
         let r = rx.await; // a client that leaves drops this future, and the guard
         guard.armed = false;
         match r {
             Ok(Ok(resp)) => send_json(200, &resp),
-            Ok(Err(e)) => {
-                if e.code == 500 {
-                    log(&format!("request failed: {}", e.message));
-                }
-                send_error(&e)
-            }
+            Ok(Err(e)) => send_error(&e),
             Err(_) => send_error(&ReqErr::internal("the worker dropped the request")),
         }
     }
@@ -1564,6 +1633,8 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     if a.harness {
         return crate::harness::run(&a.model);
     }
+    let tty = unsafe { libc::isatty(2) } == 1;
+    STATUS.store(status_wanted(a.log_requests, std::env::var("ERYTH_LOG").ok().as_deref(), tty), Ordering::Relaxed);
     let fmt = match ChatFormat::load(Path::new(&a.model)) {
         Ok(f) => f,
         Err(e) => {
@@ -1634,6 +1705,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         last: Value::Null,
         shared: shared.clone(),
         engine_streams: None,
+        n_req: 0,
     };
     std::thread::Builder::new()
         .name("engine".into())
@@ -1712,6 +1784,34 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_lines_follow_flag_then_env_then_terminal() {
+        assert!(status_wanted(None, None, true));
+        assert!(!status_wanted(None, None, false));
+        assert!(!status_wanted(None, Some("0"), true));
+        assert!(status_wanted(None, Some("1"), false));
+        assert!(!status_wanted(None, Some("off"), true));
+        assert!(status_wanted(None, Some(""), true)); // empty: unset
+        assert!(status_wanted(Some(true), Some("0"), false));
+        assert!(!status_wanted(Some(false), Some("1"), true));
+    }
+
+    #[test]
+    fn request_line_format() {
+        let resp = json!({"usage": {"prompt_tokens": 16384}, "choices": [{"finish_reason": "stop"}],
+            "timings": {"cache_n": 16000, "prompt_n": 384, "prompt_per_second": 2803.4, "predicted_n": 128,
+                        "predicted_per_second": 208.24, "draft_n": 100, "draft_n_accepted": 71, "wall_ms": 4213.0}});
+        assert_eq!(
+            request_line(12, &resp, "mtp2"),
+            "#12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop · 4.2 s"
+        );
+        // fully cached, no drafting, stopped because the client left
+        let resp = json!({"usage": {"prompt_tokens": 39}, "choices": [{"finish_reason": "length"}],
+            "timings": {"cache_n": 39, "prompt_n": 0, "predicted_n": 7, "predicted_per_second": 50.0,
+                        "cancelled": "client", "wall_ms": 150.0}});
+        assert_eq!(request_line(3, &resp, ""), "#3 prompt 39 (cache 39) · decode 7 @ 50.0 t/s · client gone · 0.1 s");
+    }
 
     struct Fake {
         up: bool,

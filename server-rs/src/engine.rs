@@ -70,6 +70,8 @@ impl Engine {
     pub fn start(&mut self) -> Result<(), EngineErr> {
         let mut c = Command::new(&self.cmd[0]);
         c.args(&self.cmd[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).process_group(0);
+        // the server writes the status lines (one per request); the engine's own per-generate lines would repeat them
+        c.env("ERYTH_LOG", "0");
         if let Some(p) = &self.log {
             let f = std::fs::OpenOptions::new()
                 .create(true)

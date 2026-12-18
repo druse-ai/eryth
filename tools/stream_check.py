@@ -124,7 +124,7 @@ def main():
     stats = os.path.join(a.out, "stats.jsonl")
     open(stats, "w").close()
     srv = subprocess.Popen([a.exe, "server", "--model", a.model, "--ctx", str(a.ctx), "--port", str(port), "--stats-log", stats,
-                            "--engine-log", os.path.join(a.out, "engine.log")],
+                            "--engine-log", os.path.join(a.out, "engine.log"), "--log-requests"],
                            stderr=open(os.path.join(a.out, "server.log"), "w"))
     res, checks = {}, {}
 
