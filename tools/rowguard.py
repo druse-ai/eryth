@@ -12,6 +12,10 @@ short-window estimate) flagged rows for system daemons that used well under 1 % 
    - memory: swap used <= SWAP_MAX_MB (2048) and kern.memorystatus_vm_pressure_level 1 (ALLOW_SWAP=1 skips this);
    - an idle GPU: ioreg IOAccelerator "Device Utilization %" reads 0 for GPU_IDLE_S (3) s in a row and no process
      gains GPU time (per-process accumulatedGPUTime of every AGXDeviceUserClient) meanwhile;
+   - a quiet machine: over the last IDLE_WINDOW_S (10) s, all other processes together use less than CPU_IDLE_MAX
+     (50) % of one core (ps TIME deltas) and the system disk moves less than DISK_IDLE_MBS (20) MB/s
+     (IOBlockStorageDriver byte counters); recorded as idle_pre. A GPU-idle check alone misses a CPU or disk burst
+     (a copy, a build) that would still be running when the row starts;
    - thermal state: macOS thermal pressure nominal; and, when rowguard.conf (next to this script) sets them, rest_s
      seconds since the previous row on this machine ended or the hottest GPU sensor below gpu_temp_max C. Laptops
      throttle when rows run back to back, so give them e.g. {"rest_s": 60, "gpu_temp_max": 60}.
@@ -25,6 +29,13 @@ short-window estimate) flagged rows for system daemons that used well under 1 % 
      1 % of the row's wall time; or one that opens a GPU client during the row and either gains GPU time or exits
      before the row ends (per-process GPU time is credited lazily, so a short job can finish unseen). A new client
      still alive with no GPU time is only recorded.
+   - Foreign disk I/O: per process from proc_pid_rusage (bytes read + written; mmap page-ins count, page-cache hits
+     do not), foreign when a process outside the tree moves more than DISK_FOREIGN_MB (200) MB over the row or more
+     than DISK_FOREIGN_MBS (50) MB/s over any DISK_WINDOW_S (10) s window. proc_pid_rusage cannot read other users'
+     processes (root daemons), so the I/O no readable process accounts for (system bytes minus every readable
+     process's bytes minus swap I/O) has the same limits, its total allowed to grow by DISK_UNATTR_ALLOW_MBS (0.5)
+     per second of the row. Swap I/O counts as the row's (the memory check starts it with swap clean). An own
+     process that starts and exits between two 1 s scans is not seen, and its I/O counts as unattributed.
    - Helpers: a system helper (e.g. MTLCompilerService compiling the row's shaders) whose macOS "responsible pid"
      (responsibility_get_pid_responsible_for_pid) is one of the row's pids, or is rowguard's own responsible pid while
      everything under that pid is rowguard's chain or the row, works for the row: own_helpers, not foreign. Under
@@ -39,11 +50,12 @@ on an exception, and on SIGTERM/SIGINT/SIGHUP. A SIGKILLed rowguard cannot conti
 first continues any stopped process under the prefixes and any pid left in ~/.cache/rowguard.paused; run
 `rowguard.py --cont-leftovers` to do the same by hand. System daemons are never paused.
 
-INFO_JSON gets: rule, gpu_idle_wait_s, gpu_util_pre, swap_mb_pre, mem_pressure_level_pre, thermal_start,
+INFO_JSON gets: rule, gpu_idle_wait_s, gpu_util_pre, idle_pre, swap_mb_pre, mem_pressure_level_pre, thermal_start,
 thermal_max_during, contended_thermal, own_procs, own_helpers, cpu_evidence {pid: cmd, cpu_s, avg_pct, ps_peak_pct,
 foreign}, foreign_cpu {pid: [cmd, avg %, responsible pid, CPU s]}, foreign_gpu_ms, foreign_gpu_clients_new(_flagged),
-own_gpu_ms, gpu_attribution, paused_during_row, leftovers_killed, contended_pid_rule. A row is contended when
-contended_pid_rule (foreign CPU or GPU) or contended_thermal (started above nominal pressure) is true; callers redo it.
+own_gpu_ms, gpu_attribution, disk_evidence {pid: cmd, mb, max_mbs, foreign}, foreign_disk {pid: [cmd, MB, max MB/s]},
+own_disk_mb, disk_unattributed, contended_disk, paused_during_row, leftovers_killed, contended_pid_rule. A row is
+contended when contended_pid_rule (foreign CPU, GPU or disk) or contended_thermal (started above nominal pressure) is true; callers redo it.
 """
 import json
 import os
@@ -66,6 +78,45 @@ def responsible(pid):
         return _resp(pid) if _resp else None
     except Exception:
         return None
+
+try:
+    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+except OSError:
+    _libproc = None
+
+
+class _RUsage(ctypes.Structure):  # struct rusage_info_v2 (sys/resource.h): uuid, then 18 uint64 counters
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [("f%d" % i, ctypes.c_uint64) for i in range(18)]
+
+
+def disk_bytes(pid):
+    """Bytes this process read from and wrote to disk since it started (ri_diskio_bytesread + ri_diskio_byteswritten;
+    counts mmap page-ins, not page-cache hits). None when not readable: processes of other users (root daemons)."""
+    if _libproc is None:
+        return None
+    r = _RUsage()
+    try:
+        if _libproc.proc_pid_rusage(ctypes.c_int(pid), ctypes.c_int(2), ctypes.byref(r)) != 0:
+            return None
+    except Exception:
+        return None
+    return r.f16 + r.f17
+
+
+def sys_disk_bytes():
+    """Bytes read + written by every block storage driver since boot (IOBlockStorageDriver Statistics)."""
+    o = sh("ioreg -c IOBlockStorageDriver -r -w0 -d1")
+    v = re.findall(r'"Bytes \((?:Read|Write)\)"=(\d+)', o)
+    return sum(int(x) for x in v) if v else None
+
+
+def swap_io_bytes():
+    """Bytes of swap I/O since boot (vm_stat Swapins + Swapouts pages times the page size)."""
+    o = sh("vm_stat")
+    m = re.search(r"page size of (\d+) bytes", o)
+    n = sum(int(x) for x in re.findall(r"^Swap(?:ins|outs):\s+(\d+)", o, re.M))
+    return n * int(m.group(1)) if m else 0
+
 
 GPU_IDLE_S = float(os.environ.get("GPU_IDLE_S", 3))
 GPU_IDLE_MAX = float(os.environ.get("GPU_IDLE_MAX", 600))
@@ -271,6 +322,16 @@ class Pauser:
 
 # foreign CPU: measured CPU seconds over the row (see the module docstring)
 CPU_AVG_MAX = float(os.environ.get("CPU_AVG_MAX", 5))
+# CPU and disk quiet before the start, foreign disk I/O during the row (see the module docstring)
+IDLE_WINDOW_S = float(os.environ.get("IDLE_WINDOW_S", 10))
+CPU_IDLE_MAX = float(os.environ.get("CPU_IDLE_MAX", 50))     # % of one core, all other processes summed, over the window
+DISK_IDLE_MBS = float(os.environ.get("DISK_IDLE_MBS", 20))   # system disk MB/s over the window
+DISK_FOREIGN_MB = float(os.environ.get("DISK_FOREIGN_MB", 200))    # foreign disk bytes over the row
+DISK_FOREIGN_MBS = float(os.environ.get("DISK_FOREIGN_MBS", 50))   # foreign disk MB/s over any DISK_WINDOW_S window
+DISK_WINDOW_S = float(os.environ.get("DISK_WINDOW_S", 10))
+# Unattributed I/O (other users' processes, the kernel) has a floor on an idle machine (an idle M5 Max: 0.09 MB/s),
+# so its total may also grow by DISK_UNATTR_ALLOW_MBS per second of the row; a flat limit would flag long rows.
+DISK_UNATTR_ALLOW_MBS = float(os.environ.get("DISK_UNATTR_ALLOW_MBS", 0.5))
 CPU_S_MAX = float(os.environ.get("CPU_S_MAX", 3))
 
 
@@ -293,8 +354,12 @@ def main():
         sys.exit("usage: rowguard.py INFO_JSON CMD... | rowguard.py --cont-leftovers")
     info_path, cmd = sys.argv[1], sys.argv[2:]
     me = os.getpid()
-    info = {"rule": "rowguard v5 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds)",
-            "cpu_avg_max": CPU_AVG_MAX, "cpu_s_max": CPU_S_MAX, "foreign_gpu_ms_min": FOREIGN_GPU_MS}
+    info = {"rule": "rowguard v6 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds, "
+                    "CPU and disk idle before the start, foreign disk I/O)",
+            "cpu_avg_max": CPU_AVG_MAX, "cpu_s_max": CPU_S_MAX, "foreign_gpu_ms_min": FOREIGN_GPU_MS,
+            "idle_gate": {"window_s": IDLE_WINDOW_S, "cpu_max_pct_of_core": CPU_IDLE_MAX, "disk_max_mbs": DISK_IDLE_MBS},
+            "disk_rule": {"foreign_mb": DISK_FOREIGN_MB, "foreign_mbs": DISK_FOREIGN_MBS, "window_s": DISK_WINDOW_S,
+                          "unattributed_allow_mbs": DISK_UNATTR_ALLOW_MBS}}
     th = Thermal()
     conf = {}
     try:
@@ -324,6 +389,29 @@ def main():
                             "probes": [n for n, p in (("smc", th.smc), ("thermal_pressure", th.tp)) if p is not None]}
     # 1. idle GPU (and cool enough, rested) before the start
     t0 = time.time(); reads = []; idle_since = None; base = gpu_clients(); tstate = {}
+    win = []          # [(t, {pid: CPU s}, system disk bytes)] every 2 s; CPU of rowguard and its children left out
+    last_win = 0.0; quiet = None
+
+    def win_sample():
+        rows = procs()
+        mine = {me} | {pid for pid, ppid, _, _, _ in rows if ppid == me}
+        win.append((time.time(), {pid: CPUT[pid] for pid in CPUT if pid not in mine}, sys_disk_bytes()))
+
+    def win_rates():
+        """CPU (% of one core, all other processes) and disk MB/s over the last IDLE_WINDOW_S; None until it spans it."""
+        now_t, c1, d1 = win[-1]
+        old = [w for w in win if now_t - w[0] >= IDLE_WINDOW_S]
+        if not old:
+            return None
+        t_, c0, d0 = old[-1]
+        dt = now_t - t_
+        per = {pid: c - c0.get(pid, 0.0) for pid, c in c1.items()}  # new pid: all its CPU is inside the window
+        top = sorted(((round(100 * v / dt, 1), pid) for pid, v in per.items() if v > 0), reverse=True)[:5]
+        cpu = 100 * sum(max(0.0, v) for v in per.values()) / dt
+        disk = (d1 - d0) / dt / 1e6 if d1 is not None and d0 is not None else 0.0
+        del win[:max(0, win.index(old[-1]))]
+        return {"window_s": round(dt, 1), "cpu_pct_of_core": round(cpu, 1), "disk_mbs": round(disk, 1),
+                "top_cpu": [[pid, pct] for pct, pid in top]}
     while True:
         u = gpu_util(); now = time.time(); reads.append([round(now - t0, 1), u])
         cl = gpu_clients()
@@ -332,16 +420,23 @@ def main():
         tok, tstate = th.ok(since_last())
         busy = (u or 0) > 0 or any(ms > FOREIGN_GPU_MS for _, ms in gained.values()) or not mok or not tok
         base = cl
+        if now - last_win >= 2:
+            win_sample(); last_win = now
+            quiet = win_rates()
+        sys_quiet = quiet is not None and quiet["cpu_pct_of_core"] < CPU_IDLE_MAX and quiet["disk_mbs"] < DISK_IDLE_MBS
         if busy:
             idle_since = None
         elif idle_since is None:
             idle_since = now
-        if (idle_since is not None and now - idle_since >= GPU_IDLE_S) or os.environ.get("ROWGUARD_SKIP_IDLE") == "1":
+        if (idle_since is not None and now - idle_since >= GPU_IDLE_S and sys_quiet) or \
+                os.environ.get("ROWGUARD_SKIP_IDLE") == "1":
             break  # ROWGUARD_SKIP_IDLE=1: self-test on a desktop Mac only, never in a benchmark driver
         if now - t0 > GPU_IDLE_MAX:
             info.update(gpu_idle_wait_s=round(now - t0, 1), gpu_util_pre=reads[-8:],
                         refused=("swap %s MB / memory pressure level %s" % (swap, lvl)) if not mok else
-                                ("thermal: %s" % tstate) if not tok else "GPU not idle",
+                                ("thermal: %s" % tstate) if not tok else
+                                "GPU not idle" if busy or idle_since is None else "CPU or disk not idle: %s" % quiet,
+                        idle_pre=quiet,
                         gpu_busy_procs={p: [n, round(ms, 1)] for p, (n, ms) in gained.items() if ms > 0})
             json.dump(info, open(info_path, "w"))
             print(f"rowguard: {info['refused']} for {GPU_IDLE_MAX:.0f} s, row refused", file=sys.stderr)
@@ -349,6 +444,7 @@ def main():
         time.sleep(0.5)
     info["gpu_idle_wait_s"] = round(time.time() - t0, 1)
     info["gpu_util_pre"] = reads[-6:]
+    info["idle_pre"] = quiet   # CPU and disk of the whole machine over the last window before the start
     info["swap_mb_pre"], info["mem_pressure_level_pre"] = mem_ok()[1:]
     sl = since_last()
     info["thermal_start"] = dict(tstate, since_last_row_s=sl and round(sl, 1))
@@ -360,6 +456,11 @@ def main():
     g0 = gpu_clients(); gmax = {}
     pauser.stop(first=True)
     procs(); cpu0 = dict(CPUT)    # CPU seconds of every process at the start (foreign verdict = CPU used in the row)
+    dio0 = {pid: b for pid in CPUT for b in [disk_bytes(pid)] if b is not None}   # disk bytes at the start
+    dio = {}                      # pid -> [cmd, start bytes, last bytes, max MB/s over a DISK_WINDOW_S window]
+    dhist = {}                    # pid -> [(t, bytes)] of the last DISK_WINDOW_S + 2 s, only for pids doing I/O
+    sys0, swap0 = sys_disk_bytes(), swap_io_bytes()
+    resid = []                    # [(t, system bytes - readable pids' bytes - swap bytes)] every 2 s
     seen = {}                     # pid -> [cmd, first CPU s, last CPU s, ps %cpu peak, responsible pid]
     try:
         p = subprocess.Popen(cmd, start_new_session=True)
@@ -396,7 +497,21 @@ def main():
             if y not in rdesc:
                 rdesc.add(y); stack.extend(kids.get(y, []))
         r_exclusive = bool(rdesc) and rdesc <= (tree | chain)
+        tn = time.time()
         for pid, ppid, pgid, cpu, c in rows:
+            b = disk_bytes(pid)
+            if b is not None:
+                e = dio.get(pid)
+                if e is None or e[0][:60] != c[:60]:   # new pid (all its I/O is in the row) or a reused one
+                    e = dio[pid] = [c, dio0.get(pid, 0) if e is None else 0, b, 0.0]
+                if b != e[2] or pid in dhist:
+                    h = dhist.setdefault(pid, [(tn, e[2])])
+                    h.append((tn, b))
+                    while len(h) > 2 and tn - h[1][0] >= DISK_WINDOW_S:
+                        h.pop(0)
+                    if tn - h[0][0] >= DISK_WINDOW_S:
+                        e[3] = max(e[3], (b - h[0][1]) / (tn - h[0][0]) / 1e6)
+                e[2] = b
             if pid in tree:
                 own.setdefault(pid, [pid, c, now, now])[3] = now
             elif pid in chain or pid == os.getppid() or parent.get(pid) == me:
@@ -418,10 +533,17 @@ def main():
         for pid, (n, ns) in gpu_clients().items():
             gmax[pid] = (n, max(ns, gmax.get(pid, (n, 0))[1]))
 
+    def disk_scan():   # disk bytes no readable process accounts for (root daemons, the kernel), swap I/O left out
+        sd = sys_disk_bytes()
+        if sd is None or sys0 is None:
+            return
+        attributed = sum(max(0, e[2] - e[1]) for e in dio.values())
+        resid.append((time.time(), sd - sys0 - attributed - (swap_io_bytes() - swap0)))
+
     while p.poll() is None:
         scan()
         if time.time() - last_gpu >= 2:
-            gpu_scan(); last_gpu = time.time()
+            gpu_scan(); disk_scan(); last_gpu = time.time()
             pauser.stop()   # a listed app's process that started during the row
             t = th.read()
             if t.get("gpu_temp_c") is not None:
@@ -432,6 +554,7 @@ def main():
         time.sleep(1)
     rc = p.returncode
     gpu_scan()
+    scan(); disk_scan()
     # 3. wait for the whole tree: 15 s for leftovers to exit on their own, then SIGTERM to the group and to each
     # leftover, SIGKILL after another 15 s. A recorded pid counts only while it still runs the recorded command (pid reuse).
     scan()
@@ -505,7 +628,38 @@ def main():
                 own_gpu_ms=round(sum((ns - g0.get(pid, (n, 0))[1]) / 1e6 for pid, (n, ns) in gmax.items()
                                      if pid in own), 1))
     info["gpu_attribution"] = "per-process" if info["own_gpu_ms"] > 0 else "unavailable (own GPU time 0)"
-    info["contended_pid_rule"] = bool(foreign_cpu or fg or new_flag)
+    # foreign disk I/O (v6): a readable process outside the row's tree that read + wrote more than DISK_FOREIGN_MB over
+    # the row, or more than DISK_FOREIGN_MBS over any DISK_WINDOW_S window; and the same limits for the I/O that no
+    # readable process accounts for (other users' processes: root daemons, the kernel; swap I/O is left out and
+    # recorded: the memory gate starts every row with clean swap, so swap during the row is the row's own).
+    foreign_disk, disk_ev = {}, {}
+    for pid, (c, b0, b1, mx) in dio.items():
+        if pid in own or pid in excluded or pid == me:
+            continue
+        mb = (b1 - b0) / 1e6
+        flag = mb > DISK_FOREIGN_MB or mx > DISK_FOREIGN_MBS
+        if flag or mb >= 20:
+            disk_ev[str(pid)] = {"cmd": c, "mb": round(mb, 1), "max_mbs": round(mx, 1), "foreign": flag,
+                                 "helper": pid in helpers}
+        if flag and pid not in helpers:
+            foreign_disk[pid] = [c, round(mb, 1), round(mx, 1)]
+    own_mb = sum(max(0, b1 - b0) for pid, (c, b0, b1, mx) in dio.items() if pid in own) / 1e6
+    un_mb = resid[-1][1] / 1e6 if resid else None
+    un_mx = 0.0
+    for i, (t1, r1) in enumerate(resid):
+        for t0w, r0 in reversed(resid[:i]):
+            if t1 - t0w >= DISK_WINDOW_S:
+                un_mx = max(un_mx, (r1 - r0) / (t1 - t0w) / 1e6)
+                break
+    un_lim = DISK_FOREIGN_MB + DISK_UNATTR_ALLOW_MBS * (time.time() - ts)
+    un_flag = un_mb is not None and (un_mb > un_lim or un_mx > DISK_FOREIGN_MBS)
+    info.update(disk_evidence=disk_ev, foreign_disk=foreign_disk, own_disk_mb=round(own_mb, 1),
+                disk_unattributed={"mb": un_mb and round(un_mb, 1), "max_mbs": round(un_mx, 1), "flag": un_flag,
+                                   "limit_mb": round(un_lim, 1),
+                                   "swap_io_mb": round((swap_io_bytes() - swap0) / 1e6, 1),
+                                   "system_mb": round((sys_disk_bytes() - sys0) / 1e6, 1) if sys0 is not None else None},
+                contended_disk=bool(foreign_disk) or un_flag)
+    info["contended_pid_rule"] = bool(foreign_cpu or fg or new_flag or foreign_disk or un_flag)
     info["thermal_max_during"] = tmax
     json.dump(info, open(info_path, "w"))
     try:

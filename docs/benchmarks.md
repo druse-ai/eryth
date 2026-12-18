@@ -203,14 +203,22 @@ by process id and measured use instead of the 20% ps peak:
 - Before a row: memory clean (swap at most 2 GB, normal memory pressure), the GPU idle for 3 s (no utilisation and no
   process gaining GPU time), thermal pressure nominal, and, when `tools/rowguard.conf` sets them, `rest_s` seconds
   since the previous row or the GPU below `gpu_temp_max` C (laptops throttle when rows run back to back; we use
-  `{"rest_s": 60, "gpu_temp_max": 60}` on MacBook Pros). If these do not come within 10 minutes the attempt is
+  `{"rest_s": 60, "gpu_temp_max": 60}` on MacBook Pros), and the whole machine quiet over the last 10 s: all other
+  processes together under 50% of one core and the system disk under 20 MB/s (a GPU-idle check alone misses a copy
+  or a build that is still running when the row starts). If these do not come within 10 minutes the attempt is
   refused, not run.
 - During the row: the row's own processes are the command's process tree and group, followed by pid. Any other
   process is foreign CPU when the CPU seconds it used during the row average more than 5% of one core, or exceed 3 s
   in a row shorter than 60 s; foreign GPU when it gains more than 50 ms (and 1% of the row) of GPU time, or opens a
   GPU client during the row and does GPU work or exits before the row ends. System helpers that macOS attributes to
   the row (its "responsible pid", e.g. `MTLCompilerService` compiling the row's shaders) count as the row's own.
-- The row records the evidence per process (`rowguard.cpu_evidence`, `foreign_cpu`, `foreign_gpu_ms`), the thermal
+- Disk I/O outside the row's tree: per process from `proc_pid_rusage` (bytes read and written, mmap page-ins
+  included), foreign above 200 MB over the row or 50 MB/s over any 10 s window. Other users' processes (root daemons)
+  cannot be read per process, so the I/O no readable process accounts for (system counters minus every readable
+  process, minus swap I/O) gets the same limits, its total allowed 0.5 MB more per second of the row (an idle M5 Max
+  moves about 0.09 MB/s of it).
+- The row records the evidence per process (`rowguard.cpu_evidence`, `foreign_cpu`, `foreign_gpu_ms`,
+  `disk_evidence`, `foreign_disk`, `disk_unattributed`), the machine's CPU and disk before the start (`idle_pre`), the thermal
   state at the start and the worst during the row, and swap and vm_stat deltas around it (`tools/rowannotate.py`).
   `contended` is the pid rule or a start above nominal thermal pressure; the old name-based flag is kept as
   `contended_name_rule`, a record only (ps %CPU is a short-window estimate, and flagged rows for daemons that used
