@@ -45,10 +45,11 @@ used snapshots (created or restored) first; it never allocates past the budget f
 `snapshot_bytes` is gone.
 
 **Request validation.** A line that is not one JSON object, an `ids` / `stop_ids` that is not a list of integers, an
-id outside the vocabulary, a non-integer or out-of-range `max_tokens`, `seed`, `top_k`, `spec`, `mtp` or `n`, or
-`temperature` < 0, `top_p` outside (0, 1], `min_p` outside [0, 1] give `ok: false` with an error and leave the
-state unchanged. `seed` absent or null: random. A GPU command buffer that fails stops the engine (exit 1) before any
-state is published; the server restarts it.
+id outside the vocabulary, a non-integer or out-of-range `max_tokens`, `seed`, `top_k`, `spec`, `mtp`, `dflash` or `n`,
+a `temperature`, `top_p` or `min_p` that is not a number, a `stream` that is not a boolean, a `draft` other than
+`"preset"` or `"none"`, or `temperature` < 0, `top_p` outside (0, 1], `min_p` outside [0, 1] give `ok: false` with an error and leave the state unchanged. A field
+that is null counts as absent. `seed` absent or null: random. A GPU command buffer that fails stops the engine (exit 1)
+before any state is published; the server restarts it.
 
 Generated tokens are part of the live state after `generate` (their KV and recurrent state are in), so a follow-up
 `prefill` continues from them.

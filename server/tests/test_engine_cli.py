@@ -180,6 +180,47 @@ class TestDrafterConfig(unittest.TestCase):
             self.assertTrue(r.stderr.strip(), kw)
 
 
+class TestServeRequests(unittest.TestCase):
+    """`eryth serve`'s request reader (docs/protocol.md): a field of the wrong type is an error, never a default."""
+
+    def generate(self, req):
+        r = run("selftest-serve", "generate", json.dumps({"cmd": "generate", **req}))
+        return r.returncode, json.loads(r.stdout)
+
+    def test_wrong_types_are_refused(self):
+        for k, v in (("temperature", "x"), ("temperature", True), ("top_p", "0.9"), ("min_p", []), ("seed", 1.5),
+                     ("max_tokens", "3"), ("top_k", {}), ("mtp", 4), ("spec", -1), ("stream", "yes"), ("stream", 1),
+                     ("stop_ids", [1, "a"]), ("stop_ids", 2), ("dflash", "3"), ("dflash", 8), ("draft", 1),
+                     ("draft", "fast")):
+            code, out = self.generate({k: v})
+            self.assertEqual((code, out["ok"]), (1, False), (k, v, out))
+            self.assertIn(k, out["error"], (k, v))
+
+    def test_values_and_defaults(self):
+        code, out = self.generate({"temperature": 0.5, "top_p": 0.25, "min_p": 0.125, "top_k": 40, "seed": 7,
+                                   "max_tokens": 9, "mtp": 2, "dflash": 3, "draft": "none", "stream": True,
+                                   "stop_ids": [5, 6]})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out, {"ok": True, "temperature": 0.5, "top_p": 0.25, "min_p": 0.125, "top_k": 40, "seed": 7,
+                               "max_tokens": 9, "spec": 0, "mtp": 2, "dflash": 3, "draft": "none", "stream": True,
+                               "stop_ids": [5, 6]})
+        for req in ({}, {k: None for k in ("temperature", "top_p", "min_p", "seed", "stream", "stop_ids", "dflash", "draft")}):
+            code, out = self.generate(req)
+            self.assertEqual(code, 0, out)
+            self.assertEqual({k: out[k] for k in ("temperature", "top_p", "min_p", "seed", "mtp", "dflash", "draft", "stream",
+                                                  "stop_ids")},
+                             {"temperature": 0, "top_p": 1, "min_p": 0, "seed": -1, "mtp": -1, "dflash": -1, "draft": "",
+                              "stream": False, "stop_ids": []})
+        self.assertEqual(self.generate({"temperature": -1})[0], 1)
+
+    def test_info_with_a_long_model_name(self):
+        for name in ("m" * 600, 'a "quoted" \\ name \u00e9 ' * 40):
+            r = run("selftest-serve", "info", name)
+            self.assertEqual(r.returncode, 0, r)
+            info = json.loads(r.stdout)
+            self.assertEqual((info["model"], info["snapshots"], info["protocol"]), (name, ["a", name], 1))
+
+
 class TestOptions(unittest.TestCase):
     def test_df_width(self):
         for v in ("8", "-1", "100", "x", "", "3x"):

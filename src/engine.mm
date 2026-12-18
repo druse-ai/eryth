@@ -3451,6 +3451,115 @@ static int open_dump_dir(const std::string& dir) {
 
 #include "presets.h"  // --preset, `presets` (after drafters.inc: drafter_cache())
 
+// One request line of `eryth serve` (docs/protocol.md). Fields are read by type: absent or null gives the default,
+// a field of another type is the request's error (the first one found), never a silent default.
+struct ServeReq {
+  JV r;
+  std::string bad;
+  explicit ServeReq(const std::string& line) {
+    JP jp{line.data(), line.data() + line.size()};
+    r = jp.doc();
+    if (jp.bad || r.t != JV::OBJ) bad = "malformed JSON request";
+  }
+  void fail(const std::string& m) { if (bad.empty()) bad = m; }
+  const JV* field(const char* k) const { const JV* v = r.get(k); return v && v->t != JV::NUL ? v : nullptr; }
+  double fnum(const char* k, double d) {
+    const JV* v = field(k);
+    if (!v) return d;
+    if (v->t == JV::NUM) return v->n;
+    fail(std::string(k) + " must be a number");
+    return d;
+  }
+  // an integer field in [lo, hi]
+  long long inum(const char* k, long long d, long long lo, long long hi) {
+    const JV* v = field(k);
+    long long x;
+    if (!v) return d;
+    if (v->is_int(lo, hi, &x)) return x;
+    fail(std::string(k) + " must be an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+    return d;
+  }
+  bool flag(const char* k) {
+    const JV* v = field(k);
+    if (!v) return false;
+    if (v->t == JV::BOOL) return v->n != 0;
+    fail(std::string(k) + " must be true or false");
+    return false;
+  }
+  std::vector<int> ints(const char* k) {
+    std::vector<int> v;
+    const JV* a = field(k);
+    if (!a) return v;
+    long long x;
+    if (a->t == JV::ARR)
+      for (auto& y : a->a) {
+        if (!y.is_int(INT32_MIN, INT32_MAX, &x)) break;
+        v.push_back((int)x);
+      }
+    if (a->t != JV::ARR || v.size() != a->a.size()) {
+      fail(std::string(k) + " must be an array of integers");
+      v.clear();
+    }
+    return v;
+  }
+  std::string str(const char* k) const { const JV* v = field(k); return v && v->t == JV::STR ? v->s : std::string(); }
+};
+
+// the fields of a `generate` request; errors go to q.bad
+struct GenReq {
+  Engine::SampleP p;
+  long long seed = -1;  // -1: random
+  int maxn = 256, spec = 0, mtp = -1, df = -1;  // mtp, dflash -1: not asked (the defaults)
+  std::string draft;  // "", "preset" or "none"
+  bool stream = false;
+  std::vector<int> stop_ids;
+};
+static GenReq gen_req(ServeReq& q) {
+  GenReq g;
+  g.p.temperature = (float)q.fnum("temperature", 0);
+  g.p.top_p = (float)q.fnum("top_p", 1);
+  g.p.min_p = (float)q.fnum("min_p", 0);
+  g.stream = q.flag("stream");
+  g.seed = q.inum("seed", -1, 0, INT64_MAX);
+  g.maxn = (int)q.inum("max_tokens", 256, 0, INT32_MAX);
+  g.spec = (int)q.inum("spec", 0, 0, 3);
+  g.mtp = (int)q.inum("mtp", -1, 0, 3);
+  g.df = (int)q.inum("dflash", -1, 0, NTMAX - 1);
+  if (const JV* v = q.field("draft"); v && (v->t != JV::STR || (v->s != "preset" && v->s != "none")))
+    q.fail("draft must be \"preset\" or \"none\"");
+  else g.draft = q.str("draft");
+  g.p.top_k = (int)q.inum("top_k", 0, 0, INT32_MAX);
+  g.stop_ids = q.ints("stop_ids");
+  if (!(g.p.temperature >= 0.f && g.p.temperature <= FLT_MAX) || !(g.p.top_p > 0.f && g.p.top_p <= 1.f) ||
+      !(g.p.min_p >= 0.f && g.p.min_p <= 1.f))
+    q.fail("temperature must be >= 0 and finite, top_p in (0, 1], min_p in [0, 1]");
+  return g;
+}
+
+// the `info` reply
+struct ServeInfo {
+  std::string model;
+  int bits = 0, ctx = 0, n_tokens = 0, kv_bits = 0, bk_bits = 0, mtp_default = 0, dflash_default = 0, mtp_default_sampled = 0;
+  size_t kv_bytes_per_token = 0, gpu_alloc = 0, snap_budget = 0;
+  bool nax = false, mtp = false, dflash = false;
+  std::string preset, settings = "null";  // settings: preset_json()
+  std::vector<std::string> snaps;
+};
+static std::string info_json(const ServeInfo& i) {
+  auto n = [](auto x) { return std::to_string(x); };
+  std::string sn = "[";
+  for (size_t k = 0; k < i.snaps.size(); ++k) sn += (k ? "," : "") + jstr(i.snaps[k]);
+  return "{\"ok\": true, \"model\": " + jstr(i.model) + ", \"bits\": " + n(i.bits) + ", \"vocab\": " + n(VOCAB) +
+         ", \"ctx\": " + n(i.ctx) + ", \"n_tokens\": " + n(i.n_tokens) + ", \"kv_bits\": " + n(i.kv_bits) +
+         ", \"bk_bits\": " + n(i.bk_bits) + ", \"kv_bytes_per_token\": " + n(i.kv_bytes_per_token) +
+         ", \"nax\": " + (i.nax ? "true" : "false") + ", \"mtp\": " + (i.mtp ? "true" : "false") +
+         ", \"mtp_default\": " + n(i.mtp_default) + ", \"protocol\": 1, \"stream\": true, \"gpu_alloc_bytes\": " +
+         n(i.gpu_alloc) + ", \"snapshot_budget_bytes\": " + n(i.snap_budget) + ", \"snapshots\": " + sn + "]" +
+         ", \"dflash\": " + (i.dflash ? "true" : "false") + ", \"dflash_default\": " + n(i.dflash_default) +
+         ", \"mtp_default_sampled\": " + n(i.mtp_default_sampled) + ", \"preset\": " + jstr(i.preset) +
+         ", \"settings\": " + i.settings + "}";
+}
+
 static int serve_main(int argc, char** argv) {
   std::string model, tune;
   PresetReq rq;  // --preset and the flags that override it (presets.h)
@@ -3543,54 +3652,26 @@ static int serve_main(int argc, char** argv) {
     std::string reply, cmd_done;
     double t0 = now_s();
     @autoreleasepool {
-      JP jp{line.data(), line.data() + line.size()};
-      JV r = jp.doc();
-      std::string bad = jp.bad || r.t != JV::OBJ ? "malformed JSON request" : "";  // first request error
+      ServeReq q(line);
       e.evicted.clear();
-      const JV* cmdv = r.get("cmd");
-      std::string cmd = bad.empty() && cmdv && cmdv->t == JV::STR ? cmdv->s : "";
-      auto num = [&](const char* k, double d) { const JV* v = r.get(k); return v && v->t == JV::NUM ? v->n : d; };
-      // an integer field in [lo, hi] (absent or null: d); anything else is a request error
-      auto inum = [&](const char* k, long long d, long long lo, long long hi) {
-        const JV* v = r.get(k);
-        long long x;
-        if (!v || v->t == JV::NUL) return d;
-        if (v->is_int(lo, hi, &x)) return x;
-        if (bad.empty()) bad = std::string(k) + " must be an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]";
-        return d;
-      };
-      auto ints = [&](const char* k) {
-        std::vector<int> v;
-        const JV* a = r.get(k);
-        if (!a || a->t == JV::NUL) return v;
-        long long x;
-        if (a->t == JV::ARR)
-          for (auto& y : a->a) {
-            if (!y.is_int(INT32_MIN, INT32_MAX, &x)) break;
-            v.push_back((int)x);
-          }
-        if (a->t != JV::ARR || v.size() != a->a.size()) {
-          if (bad.empty()) bad = std::string(k) + " must be an array of integers";
-          v.clear();
-        }
-        return v;
-      };
-      auto str = [&](const char* k) { const JV* v = r.get(k); return v && v->t == JV::STR ? v->s : std::string(); };
+      const std::string cmd = q.str("cmd");
+      auto inum = [&](const char* k, long long d, long long lo, long long hi) { return q.inum(k, d, lo, hi); };
+      auto ints = [&](const char* k) { return q.ints(k); };
+      auto str = [&](const char* k) { return q.str(k); };
+      std::string& bad = q.bad;
+      const JV& r = q.r;
       char buf[512];
       if (!bad.empty()) {
         reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
       } else if (cmd == "info") {
-        std::string sn = "[";
-        for (size_t i = 0; i < e.snaps.size(); ++i) { if (i) sn += ","; sn += jstr(e.snaps[i].name); }
-        sn += "]";
-        snprintf(buf, sizeof(buf), "{\"ok\": true, \"model\": %s, \"bits\": %d, \"vocab\": %d, \"ctx\": %d, \"n_tokens\": %d, "
-                 "\"kv_bits\": %d, \"bk_bits\": %d, \"kv_bytes_per_token\": %zu, \"nax\": %s, \"mtp\": %s, \"mtp_default\": %d, "
-                 "\"protocol\": 1, \"stream\": true, \"gpu_alloc_bytes\": %zu, \"snapshot_budget_bytes\": %zu, \"snapshots\": ",
-                 jstr(mname).c_str(), e.bits, VOCAB, e.maxctx, e.n_tokens, e.kvbits, e.bk8 ? 8 : 16, e.kv_bytes_per_token(),
-                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", mtp_g, (size_t)e.dev.currentAllocatedSize, e.snap_budget());
-        reply = buf + sn + ", \"dflash\": " + (e.has_df ? "true" : "false") + ", \"dflash_default\": " + std::to_string(df_g) +
-                ", \"mtp_default_sampled\": " + std::to_string(mtp_s) + ", \"preset\": " + jstr(ps.name) +
-                ", \"settings\": " + preset_json(ps, e.maxctx) + "}";
+        ServeInfo in;
+        in.model = mname; in.bits = e.bits; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = e.kvbits;
+        in.bk_bits = e.bk8 ? 8 : 16; in.kv_bytes_per_token = e.kv_bytes_per_token(); in.nax = e.nax; in.mtp = e.has_mtp;
+        in.mtp_default = mtp_g; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize; in.snap_budget = e.snap_budget();
+        for (auto& sn : e.snaps) in.snaps.push_back(sn.name);
+        in.dflash = e.has_df; in.dflash_default = df_g; in.mtp_default_sampled = mtp_s;
+        in.preset = ps.name; in.settings = preset_json(ps, e.maxctx);
+        reply = info_json(in);
       } else if (cmd == "reset") {
         e.flush_commit();
         e.reset();
@@ -3620,16 +3701,15 @@ static int serve_main(int argc, char** argv) {
       } else if (cmd == "generate") {
         if (e.n_tokens == 0) reply = "{\"ok\": false, \"error\": \"empty state: prefill first\"}";
         else {
-          Engine::SampleP p;
-          p.temperature = (float)num("temperature", 0); p.top_p = (float)num("top_p", 1);
-          p.min_p = (float)num("min_p", 0);
+          GenReq gr = gen_req(q);
+          Engine::SampleP p = gr.p;
           // "stream": true -> one {"event": "token", "ids": [...]} line per batch of decoded tokens (docs/protocol.md). A line
           // arriving on stdin meanwhile (the server's cancel) stops generation at the next token; it is then read and
           // answered as a command of its own.
           e.streamed = 0;
           e.on_tokens = nullptr;
           stopped = false;
-          if (const JV* stv = r.get("stream"); stv && stv->t == JV::BOOL && stv->n != 0)
+          if (gr.stream)
             e.on_tokens = [&stopped](const int* ids, int n) {
               std::string ev = "{\"event\": \"token\", \"ids\": " + jints(std::vector<int>(ids, ids + n)) + "}\n";
               fputs(ev.c_str(), stdout);
@@ -3637,27 +3717,20 @@ static int serve_main(int argc, char** argv) {
               struct pollfd pfd = {0, POLLIN, 0};
               return stopped = poll(&pfd, 1, 0) > 0;
             };
-          // seed: an exact integer (absent or null: random)
-          const long long sd = inum("seed", -1, 0, INT64_MAX);
-          p.seed = sd >= 0 ? (uint64_t)sd : (uint64_t)std::random_device{}();
-          int maxn = (int)inum("max_tokens", 256, 0, INT32_MAX);
+          p.seed = gr.seed >= 0 ? (uint64_t)gr.seed : (uint64_t)std::random_device{}();  // absent or null: random
+          const int maxn = gr.maxn, spec = gr.spec;
+          int mtp = gr.mtp;
+          const std::vector<int>& stop_ids = gr.stop_ids;
           bool hit = false;
-          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", -1, 0, 3), df = (int)inum("dflash", -1, 0, NTMAX - 1);
+          int df = gr.df;
           // a request that names no drafter (spec > 0, mtp or dflash) gets the default drafts above; "draft": "none"
           // decodes plainly, "draft": "preset" is the default
-          const std::string draft = str("draft");
-          if (!draft.empty() && draft != "preset" && draft != "none" && bad.empty()) bad = "draft must be \"preset\" or \"none\"";
-          if (!(spec > 0 || mtp >= 0 || df >= 0) && draft != "none") {
+          if (!(spec > 0 || mtp >= 0 || df >= 0) && gr.draft != "none") {
             if (p.temperature > 0.f) mtp = mtp_s;
             else { mtp = mtp_g; df = df_g; }
           }
           mtp = std::max(mtp, 0); df = std::max(df, 0);
           e.df_k = e.has_df ? std::min(df, e.df_B - 1) : 0;
-          p.top_k = (int)inum("top_k", 0, 0, INT32_MAX);
-          std::vector<int> stop_ids = ints("stop_ids");
-          if (!(p.temperature >= 0.f && p.temperature <= FLT_MAX) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p >= 0.f && p.min_p <= 1.f)) {
-            if (bad.empty()) bad = "temperature must be >= 0 and finite, top_p in (0, 1], min_p in [0, 1]";
-          }
           if (!bad.empty()) {
             e.on_tokens = nullptr;
             reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
@@ -4117,6 +4190,25 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "selftest-dflash") {  // DIR: the checks on a drafter's config.json
     Engine e; e.df_path = argv[2]; e.df_config();
     printf("ok\n");
+    return 0;
+  }
+  if (argc == 4 && std::string(argv[1]) == "selftest-serve") {  // serve's request reader and info reply, no model
+    const std::string what = argv[2];
+    if (what == "info") {  // NAME: the info reply for a model of that name
+      ServeInfo in;
+      in.model = argv[3];
+      in.snaps = {"a", argv[3]};
+      printf("%s\n", info_json(in).c_str());
+      return 0;
+    }
+    if (what != "generate") die("selftest-serve info NAME | generate LINE");
+    ServeReq q(argv[3]);  // LINE: the fields a generate request carries, or the request's error
+    GenReq g = gen_req(q);
+    if (!q.bad.empty()) { printf("{\"ok\": false, \"error\": %s}\n", jstr(q.bad).c_str()); return 1; }
+    printf("{\"ok\": true, \"temperature\": %.9g, \"top_p\": %.9g, \"min_p\": %.9g, \"top_k\": %d, \"seed\": %lld, "
+           "\"max_tokens\": %d, \"spec\": %d, \"mtp\": %d, \"dflash\": %d, \"draft\": %s, \"stream\": %s, \"stop_ids\": %s}\n",
+           g.p.temperature, g.p.top_p, g.p.min_p, g.p.top_k, g.seed, g.maxn, g.spec, g.mtp, g.df, jstr(g.draft).c_str(),
+           g.stream ? "true" : "false", jints(g.stop_ids).c_str());
     return 0;
   }
   if (argc == 4 && std::string(argv[1]) == "selftest-dump") {  // DIR NAME: the serve `logits` dump, no model

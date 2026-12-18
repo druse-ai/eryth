@@ -24,6 +24,7 @@ Checks (all greedy unless noted):
      tokens (also across a restore, a stop and a plain/drafted mix), and sampled requests stay seed-reproducible;
      with a DFlash drafter loaded the same for "dflash": 3. Plain vs drafted speed over --stream-gen tokens, greedy
      and sampled
+  9. a generate field of the wrong type is refused; info with a model directory name of 250 characters is valid JSON
 The engine starts with --preset none unless --preset names one (the MTP checks then run if the preset found a head).
 Prints one JSON row at the end (speed + results) for tools/bench.sh.
 """
@@ -486,7 +487,24 @@ def main():
     e(cmd="drop", name="A")
     info = e(cmd="info")
     check("drop", info["snapshots"] == ["AB"], str(info["snapshots"]))
+    # a field of the wrong type is an error that leaves the state as it was, never a silent default
+    wt = [e(cmd="generate", max_tokens=4, _expect_fail=True, **{k: v})
+          for k, v in (("temperature", "x"), ("top_p", "1"), ("min_p", [0]), ("stream", "yes"))]
+    check("generate_wrong_types_refused", all(not w["ok"] for w in wt) and e(cmd="info")["n_tokens"] == info["n_tokens"],
+          "; ".join(w.get("error", "") for w in wt))
     e.close()
+    # info with a long model name (the directory's name): one valid JSON line
+    long_dir = os.path.join(tmp, "m" * 250)
+    os.symlink(os.path.abspath(a.model), long_dir)
+    e2 = Engine(a.exe, long_dir, a.ctx, ["--exact-plain", "--quiet"])
+    try:
+        li = e2(cmd="info")
+        check("info_long_model_name", li.get("model") == "m" * 250, f"model name of {len(li.get('model', ''))} chars")
+    except json.JSONDecodeError as x:
+        check("info_long_model_name", False, f"not JSON: {x}")
+    e2.p.kill()
+    e2.p.wait()
+    os.remove(long_dir)
     for f in (f1, f2):
         os.remove(f)
     os.rmdir(tmp)
