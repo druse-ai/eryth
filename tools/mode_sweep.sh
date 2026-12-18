@@ -45,11 +45,17 @@ md=${M%/}
 echo "model: $(basename "$(dirname "$(dirname "$md")")" | sed 's/^models--//; s/--/\//') (snapshot $(basename "$md" | cut -c1-12))"
 echo
 
+# eryth <= 0.2.3 finds the MTP head by itself for the default but needs --mtp-weights for an explicit --mtp K.
+bits=$(grep -o '"bits": *[0-9]*' "$M/config.json" 2>/dev/null | head -1 | grep -o '[0-9]*$' || true)
+MTPW=$(find "$M" "${ERYTH_CACHE:-$HOME/.cache/eryth}" -name "*mtp*${bits:-4}bit*.safetensors" 2>/dev/null | head -1 || true)
+[ -n "$MTPW" ] && echo "MTP head: found" || echo "MTP head: not found (run: eryth drafters --model DIR)"
+
 MODES=("--exact-plain" "default" "--mtp 1" "--mtp 2" "--mtp 3")
 tagof() { echo "$1" | tr -d ' -'; }
 for round in 1 2 3; do
   for mode in "${MODES[@]}"; do
     flag=$mode; [ "$mode" = default ] && flag=""
+    case "$mode" in --mtp*) [ -n "$MTPW" ] && flag="$flag --mtp-weights $MTPW";; esac
     tag=$(tagof "$mode"); log=$W/$tag-$round.log
     # shellcheck disable=SC2086
     eryth --model "$M" --ids "$IDS" --gen 128 $flag --out "$W/$tag-$round.tok" > /dev/null 2> "$log" && rc=0 || rc=$?
@@ -57,7 +63,10 @@ for round in 1 2 3; do
     line=$(grep -h '^\[eryth\] decode ' "$log" | tail -1 || true)
     if [ -z "$line" ]; then line="FAILED (exit $rc): $(grep -v '^\[eryth\] *drafts:\|ctx:' "$log" | tail -2 | tr '\n' ' ')"; fi
     printf '%-14s round %d  %s\n' "$mode" "$round" "$line"
-    if [ "$round" = 1 ]; then grep -h '^\[eryth\] preset ' "$log" | sed 's/^/                 /' || true; fi
+    # Round 1 also shows the drafter, preset and tune lines, with the home dir shortened to ~.
+    if [ "$round" = 1 ]; then
+      grep -h -E '^\[eryth\] (preset |MTP head|dflash drafter|tune: )' "$log" | sed "s#$HOME#~#g; s/^/                 /" || true
+    fi
     [ "$round$mode" = "3--mtp 3" ] || sleep 10
   done
 done
