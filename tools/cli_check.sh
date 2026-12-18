@@ -18,6 +18,9 @@ ok "selftest-dist" "$L $FIX selftest-dist > /dev/null"
 ok "selftest-nan" "$L $FIX selftest-nan > /dev/null"
 ok "selftest-presets" "$FIX selftest-presets > $T/ps.txt; r=\$?; cat $T/ps.txt; [ \$r = 0 ]"
 run $FIX --ids $I --gen 16 --ctx 4096 --out $T/g_fix.txt --dump-logits $T/d_fix.txt
+ok "logit dump: one row per token" "[ \$(wc -l < $T/d_fix.txt) -eq 16 ]"
+ok "logit dump with --mtp K refused, no file" "! run $FIX --ids $I --gen 16 --mtp 1 --mtp-weights x --dump-logits $T/dx.txt && grep -q 'plain decoding only' $T/last.err && [ ! -e $T/dx.txt ]"
+ok "logit dump with --df K refused" "! run $FIX --ids $I --gen 16 --dflash x --df 3 --dump-logits $T/dx.txt && grep -q 'plain decoding only' $T/last.err"
 if [ "${ONLY:-}" != presets ]; then
 if [ -n "$BASE" ]; then  # same tokens and top-5 logit values as the old build
   run $BASE --ids $I --gen 16 --ctx 4096 --out $T/g_base.txt --dump-logits $T/d_base.txt
@@ -63,6 +66,13 @@ if [ -n "${MTP:-}" ]; then
   run $FIX --ids $I --gen 128 --ctx 4096 --out $T/p128.txt
   run $FIX --ids $I --gen 128 --ctx 4096 --mtp 3 --mtp-weights $MTP --out $T/m128.txt
   ok "--mtp 3 = greedy" "cmp -s $T/p128.txt $T/m128.txt"
+  # drafter weights given without a width: the dump run decodes plainly, one row per token, the plain rows
+  run $FIX --ids $I --gen 16 --ctx 4096 --mtp-weights $MTP --out $T/gm.txt --dump-logits $T/dm.txt
+  ok "logit dump with --mtp-weights: plain, one row per token" "[ \$(wc -l < $T/dm.txt) -eq 16 ] && cmp -s $T/dm.txt $T/d_fix.txt && cmp -s $T/gm.txt $T/g_fix.txt"
+  if [ -n "${DF:-}" ]; then
+    run $FIX --ids $I --gen 16 --ctx 4096 --dflash $DF --mtp-weights $MTP --out $T/gd.txt --dump-logits $T/dd.txt
+    ok "logit dump with --dflash: plain, one row per token" "[ \$(wc -l < $T/dd.txt) -eq 16 ] && cmp -s $T/dd.txt $T/d_fix.txt && cmp -s $T/gd.txt $T/g_fix.txt"
+  fi
   if [ -n "${DF:-}" ]; then
     # auto mode hands a run over to the MTP head after its probe rounds; a short probe hands over at different points
     for p in 5 6 7 9 24; do

@@ -188,6 +188,17 @@ class TestOptions(unittest.TestCase):
             self.assertIn("--df must be an integer in [0, 7]", r.stderr)
         self.assertNotIn("--df must", run("--model", "/nonexistent", "--df", "7").stderr)
 
+    def test_logit_dump_refuses_drafting(self):
+        # the drafting loops write no dump rows: refused before anything loads, and no file is made
+        with tempfile.TemporaryDirectory() as d:
+            dump = Path(d) / "top5.txt"
+            for extra in (("--mtp", "1", "--mtp-weights", "w"), ("--dflash", d, "--df", "3"),
+                          ("--dflash", d, "--mtp-weights", "w", "--draft", "auto"), ("--profile",), ("--verify-bench", "3")):
+                r = run("--model", "/nonexistent", "--ids", "x", "--dump-logits", dump, *extra)
+                self.assertEqual(r.returncode, 1, (extra, r))
+                self.assertIn("--dump-logits", r.stderr, extra)
+                self.assertFalse(dump.exists(), extra)
+
     def test_kernel_knobs(self):
         for k, values in {"QW_MVTK": "0 3 16 -4", "QW_MVTU": "0 3 -1 4096", "QW_TLB": "0 3 8", "QW_TLU": "0 -2 5",
                           "QW_TLT": "3 -1", "QW_DFVOCAB": "0 15 -1", "QW_ECAP": "-1 1001"}.items():

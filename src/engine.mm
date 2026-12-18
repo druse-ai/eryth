@@ -4218,6 +4218,12 @@ int main(int argc, char** argv) {
     if (mtpk > 0 && spec > 0) die("--mtp and --spec are exclusive");
     if (gen < 1) die("--gen must be >= 1 (it counts the first token, which comes from the prefill)");
     if (spec < 0 || mtpk < 0) die("--spec and --mtp must be >= 0");
+    // the logit dump has one row per emitted token, written by the plain and prompt-lookup loops only: a mode that
+    // writes fewer rows is refused, never a short file (drafter weights alone are fine: the run then decodes plainly)
+    if (!dump_logits.empty() && (mtpk > 0 || dfk > 0 || dfauto))
+      die("--dump-logits records plain decoding only: drop --mtp K, --df K and --draft auto (drafter weights may stay)");
+    if (!dump_logits.empty() && (prof || vbench > 0 || !tf_path.empty()))
+      die("--dump-logits records a decode run: not with --profile, --verify-bench or --tf");
     apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
     Engine e;
     e.kvbits = kv;
@@ -4273,6 +4279,7 @@ int main(int argc, char** argv) {
     const std::vector<int> eos = {248046, 248044};
     auto is_eos = [&](int t) { return std::find(eos.begin(), eos.end(), t) != eos.end(); };
     FILE* fl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "w");
+    if (!dump_logits.empty() && !fl) die("--dump-logits %s: %s", dump_logits.c_str(), strerror(errno));
     auto log_top = [&](int step, int t) {
       if (!fl) return;
       const float* lg = (const float*)e.logits.contents + (size_t)t * VOCAB;
@@ -4319,6 +4326,7 @@ int main(int argc, char** argv) {
     // which was faster (M4 Max, canon 2K: 165 vs 150 tok/s with DFlash; presets record)
     if (df_found && dfk < 0 && e.bits < 8 && !e.nax && !e.has_mtp) e.df_k = 0;
     if (e.has_df && dfk < 0 && (fast || e.fast_vp)) e.df_k = std::max(0, std::min(getenv("QW_FASTK") ? atoi(getenv("QW_FASTK")) : (e.fast_vp ? 7 : 3), e.df_B - 1));
+    if (fl) e.df_k = 0;  // a logit dump decodes plainly (docs/design.md): the drafter rule below does not apply
     if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet && (!ps.on() || !ps.found)) drafter_hint();
     if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
     e.df_auto = dfauto;
@@ -4326,7 +4334,8 @@ int main(int argc, char** argv) {
     // On M5 Max that rule was within 3% of the better of the two in 14 of 18 cells and above --draft auto's probe
     // (geomean 137.7 vs 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4; docs/design.md).
     const char* draft_choice = dfauto ? "auto" : ps.on() && ps.draft != "none" && ps.why_draft != "set on the command line" ? "preset" : "explicit";
-    if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
+    if (fl) {  // a logit dump: plain decoding, whatever drafters are loaded
+    } else if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
       // --fast / --fast-exact at 4 bits on M5 (tensor ops): a chain of 2 MTP drafts (cheaper verify rows made 2 pay:
       // 228 vs 221 tok/s for 1, 204 for 3, M5 Max canon 2K); on M4 Pro a chain of 2 lost (106 vs 116 tok/s, 2K)
       // (docs/design.md, fast exact mode)

@@ -221,7 +221,8 @@ drafting off; `--fast-exact`, the 0.2.1 flag, is accepted and changes nothing.
   but a seed can give different tokens than plain sampling with that seed.
 - Prompt lookup (`--spec K`) is not combined with the default drafting: with `--spec`, nothing is looked up. Neither
   do diagnostic runs (`--dump-logits`, `--dump-layers`, `--profile`, `--verify-bench`, `--tf`, `--probe`,
-  `--draft-test`, `--bw`): they measure or dump the plain pass.
+  `--draft-test`, `--bw`): they measure or dump the plain pass. A `--dump-logits` run decodes plainly even with
+  drafter weights given, and refuses `--mtp K`, `--df K` and `--draft auto`, whose loop writes no dump rows.
 
 Two of its levers are on by default in every mode since 0.2.2, because they change no arithmetic and plain 1-token
 decode stayed the same within noise:
