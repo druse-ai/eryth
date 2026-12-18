@@ -211,8 +211,10 @@ static std::string hf_token() {
   return s;
 }
 
-// a token Hugging Face refuses (401) is dropped for the rest of the run: the repos are public
-static std::string g_hf_tok = hf_token();
+// read on first use (http_fetch), not at program start: most commands never download. A token Hugging Face refuses
+// (401) is dropped for the rest of the run: the repos are public.
+static std::string g_hf_tok;
+static bool g_hf_tok_read = false;
 
 // Downloads: https only, and only from Hugging Face: huggingface.co, which gets the token, and the CDN hosts its
 // resolve URLs redirect to (*.hf.co, *.huggingface.co), which do not. A redirect anywhere else is refused. Every
@@ -332,6 +334,7 @@ static std::string http_fetch(const std::string& url, long long a, long long b, 
     c.timeoutIntervalForRequest = 600;
     sess = [NSURLSession sessionWithConfiguration:c delegate:d delegateQueue:q];
   }
+  if (!g_hf_tok_read) { g_hf_tok = hf_token(); g_hf_tok_read = true; }
   for (int attempt = 0;; ++attempt) {
     const std::string tok = tok_host ? g_hf_tok : "";
     NSMutableURLRequest* rq = [NSMutableURLRequest requestWithURL:u];
@@ -755,6 +758,7 @@ static int selftest_drafters(int argc, char** argv) {
     if (argc >= 8) g_hosts.hosts.push_back(argv[7]);
     const char* t = getenv("HF_TOKEN");
     g_hf_tok = t ? t : "";
+    g_hf_tok_read = true;
     const std::string b = http_fetch(argv[3], atoll(argv[4]), atoll(argv[5]), atoll(argv[6]));
     unsigned char d[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(b.data(), (CC_LONG)b.size(), d);

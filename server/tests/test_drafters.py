@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import os
 import subprocess
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -107,6 +108,18 @@ class DraftersTest(unittest.TestCase):
         r = subprocess.run([BIN, "selftest-drafters"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(r.stdout.startswith("ok: "), r.stdout)
+
+    def test_token_is_read_only_to_download(self):
+        # a token file that blocks when read (a FIFO): commands that download nothing must not open it
+        with tempfile.TemporaryDirectory() as home:
+            hf = Path(home) / ".cache" / "huggingface"
+            hf.mkdir(parents=True)
+            os.mkfifo(hf / "token")
+            env = {k: v for k, v in os.environ.items() if k != "HF_TOKEN"}
+            env["HOME"] = home
+            for args in (["selftest-dist"], ["selftest-spec"]):
+                r = subprocess.run([BIN, *args], capture_output=True, text=True, timeout=20, env=env)
+                self.assertEqual(r.returncode, 0, (args, r.stderr))
 
     def test_range_and_whole(self):
         self.ok(self.fetch("/ok", 100, 300), BLOB[100:300])
