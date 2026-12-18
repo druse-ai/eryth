@@ -1,0 +1,6 @@
+{
+  "_doc": "Source files over source_max_lines (tools/ci/limits.json) when the ceiling was set, at their line counts then. A listed file may not grow. When it shrinks, lower its number here to the new count in the same pull request (check.py warns until you do), and remove the entry once the file is under the ceiling. Never raise a number or add a file.",
+  "server-rs/src/server.rs": 1966,
+  "src/engine.mm": 4875,
+  "src/kernels.metal": 3618
+}

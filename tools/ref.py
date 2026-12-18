@@ -98,7 +98,8 @@ def cmd_gen(a):
                                             temperature=0.0)):
             if i >= 7:
                 break
-        mx.clear_cache()
+        # no mx.clear_cache() here: it emptied MLX's buffer cache right before the timer, so the timed prefill
+        # paid for fresh allocations that the warm-up had just made (about 0.5 % slower prefill, M4 Pro 2K)
     inp = mx.array([ids])
     out, tops, tt = [], [], []
     t0 = time.perf_counter()

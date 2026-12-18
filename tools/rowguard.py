@@ -8,7 +8,8 @@ machine competed with it by process id and measured CPU and GPU time, never by p
 Why: a name-based ignore list let another job of the same engine pass as "ours", and ps %CPU (a decaying
 short-window estimate) flagged rows for system daemons that used well under 1 % of a core over the row.
 
-1. Before CMD starts (inside the lock), rowguard waits up to GPU_IDLE_MAX (600) s for:
+1. Before CMD starts (inside the lock), rowguard first stops the pause_during_row apps (below), then waits up to
+   GPU_IDLE_MAX (600) s for:
    - memory: swap used <= SWAP_MAX_MB (2048) and kern.memorystatus_vm_pressure_level 1 (ALLOW_SWAP=1 skips this);
    - an idle GPU: ioreg IOAccelerator "Device Utilization %" reads 0 for GPU_IDLE_S (3) s in a row and no process
      gains GPU time (per-process accumulatedGPUTime of every AGXDeviceUserClient) meanwhile;
@@ -16,10 +17,13 @@ short-window estimate) flagged rows for system daemons that used well under 1 % 
      (50) % of one core (ps TIME deltas) and the system disk moves less than DISK_IDLE_MBS (20) MB/s
      (IOBlockStorageDriver byte counters); recorded as idle_pre. A GPU-idle check alone misses a CPU or disk burst
      (a copy, a build) that would still be running when the row starts;
-   - thermal state: macOS thermal pressure nominal; and, when rowguard.conf (next to this script) sets them, rest_s
+   - thermal state: macOS thermal pressure nominal (a pressure that cannot be read does not pass); and, when
+     rowguard.conf (next to this script) sets them, rest_s
      seconds since the previous row on this machine ended or the hottest GPU sensor below gpu_temp_max C. Laptops
      throttle when rows run back to back, so give them e.g. {"rest_s": 60, "gpu_temp_max": 60}.
-   If any condition still fails at the end, the row is refused: exit 75, nothing run (callers retry).
+   If any condition still fails at the end, the row is refused: exit 75, nothing run (callers retry). The baselines
+   of the row (per-process GPU time, CPU seconds and disk bytes, system disk and swap I/O) are read after the gates
+   pass, right before CMD starts.
 2. CMD runs in its own session and process group. Every second the
    process table is read. The row's own processes are CMD's pid, its descendants and its process group.
    - Foreign CPU: a process outside the row's tree is foreign when the CPU seconds it used during the row (ps TIME,
@@ -42,6 +46,12 @@ short-window estimate) flagged rows for system daemons that used well under 1 % 
      ssh + nohup this is exact; in a GUI terminal the responsible pid is the terminal app, and helpers stay foreign.
 3. After CMD exits, leftovers of the process group get SIGTERM (SIGKILL after 30 s), and rowguard waits until every
    recorded own pid has exited, so the lock is held until the row's whole process tree is gone.
+4. Failed probes fail closed. A probe that cannot be read (ioreg, ps, vm_stat or sysctl failing or timing out, output
+   without the expected field, the thermal pressure key) never counts as idle or as zero: before the start it keeps
+   the machine "busy", so a probe that keeps failing gets the row refused; from the baselines to the end of the row
+   it marks the row contended (contended_probe, folded into contended_pid_rule). Each failure is listed in
+   probe_failures as {probe, phase, count}. Thermal readings during the row are a record only, so their failures are
+   listed but do not mark the row.
 
 pause_during_row (rowguard.conf, optional): executable path prefixes under /Applications of desktop apps to stop
 (SIGSTOP) right before the row and continue (SIGCONT) right after its tree has exited, e.g. a chat app that wakes up
@@ -54,8 +64,9 @@ INFO_JSON gets: rule, gpu_idle_wait_s, gpu_util_pre, idle_pre, swap_mb_pre, mem_
 thermal_max_during, contended_thermal, own_procs, own_helpers, cpu_evidence {pid: cmd, cpu_s, avg_pct, ps_peak_pct,
 foreign}, foreign_cpu {pid: [cmd, avg %, responsible pid, CPU s]}, foreign_gpu_ms, foreign_gpu_clients_new(_flagged),
 own_gpu_ms, gpu_attribution, disk_evidence {pid: cmd, mb, max_mbs, foreign}, foreign_disk {pid: [cmd, MB, max MB/s]},
-own_disk_mb, disk_unattributed, contended_disk, paused_during_row, leftovers_killed, contended_pid_rule. A row is
-contended when contended_pid_rule (foreign CPU, GPU or disk) or contended_thermal (started above nominal pressure) is true; callers redo it.
+own_disk_mb, disk_unattributed, contended_disk, paused_during_row, leftovers_killed, probe_failures, contended_probe,
+contended_pid_rule. A row is contended when contended_pid_rule (foreign CPU, GPU or disk, or a failed probe) or
+contended_thermal (started above nominal pressure) is true; callers redo it.
 """
 import json
 import os
@@ -104,18 +115,42 @@ def disk_bytes(pid):
 
 
 def sys_disk_bytes():
-    """Bytes read + written by every block storage driver since boot (IOBlockStorageDriver Statistics)."""
+    """Bytes read + written by every block storage driver since boot (IOBlockStorageDriver Statistics); None (and a
+    recorded probe failure) when ioreg fails or shows no counters."""
     o = sh("ioreg -c IOBlockStorageDriver -r -w0 -d1")
-    v = re.findall(r'"Bytes \((?:Read|Write)\)"=(\d+)', o)
-    return sum(int(x) for x in v) if v else None
+    v = re.findall(r'"Bytes \((?:Read|Write)\)"=(\d+)', o or "")
+    if not v:
+        probe_failed("sys_disk_bytes")
+        return None
+    return sum(int(x) for x in v)
 
 
 def swap_io_bytes():
-    """Bytes of swap I/O since boot (vm_stat Swapins + Swapouts pages times the page size)."""
-    o = sh("vm_stat")
+    """Bytes of swap I/O since boot (vm_stat Swapins + Swapouts pages times the page size); None (and a recorded probe
+    failure) when vm_stat fails or its output lacks the page size or the swap counters."""
+    o = sh("vm_stat") or ""
     m = re.search(r"page size of (\d+) bytes", o)
-    n = sum(int(x) for x in re.findall(r"^Swap(?:ins|outs):\s+(\d+)", o, re.M))
-    return n * int(m.group(1)) if m else 0
+    v = re.findall(r"^Swap(?:ins|outs):\s+(\d+)", o, re.M)
+    if not m or len(v) != 2:
+        probe_failed("swap_io_bytes")
+        return None
+    return sum(int(x) for x in v) * int(m.group(1))
+
+
+# Probe failures (see 4. in the docstring): {(probe, phase): count}. PHASE is where main() is: "pre_start" (the gates),
+# "row" (baselines, the row, the end of the row), "row_record" (thermal reads during the row: recorded only).
+FAILS = {}
+PHASE = ["pre_start"]
+
+
+def probe_failed(name, phase=None):
+    k = (name, phase or PHASE[0])
+    FAILS[k] = FAILS.get(k, 0) + 1
+
+
+def failures(phases=None):
+    return [{"probe": n, "phase": ph, "count": c} for (n, ph), c in sorted(FAILS.items())
+            if phases is None or ph in phases]
 
 
 GPU_IDLE_S = float(os.environ.get("GPU_IDLE_S", 3))
@@ -125,43 +160,77 @@ FOREIGN_GPU_MS = float(os.environ.get("FOREIGN_GPU_MS", 50))
 
 
 def sh(cmd):
+    """stdout of cmd, or None when it could not run, timed out or exited non-zero."""
     try:
-        return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10).stdout
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
     except Exception:
-        return ""
+        return None
+    return r.stdout if r.returncode == 0 else None
 
 
 def gpu_util():
-    m = re.search(r'"Device Utilization %"=(\d+)', sh("ioreg -r -d 1 -c IOAccelerator"))
-    return int(m.group(1)) if m else None
+    """IOAccelerator "Device Utilization %", or None (and a recorded probe failure) when it cannot be read."""
+    m = re.search(r'"Device Utilization %"=(\d+)', sh("ioreg -r -d 1 -c IOAccelerator") or "")
+    if not m:
+        probe_failed("gpu_util")
+        return None
+    return int(m.group(1))
+
+
+def parse_gpu_clients(text):
+    """{pid: (name, accumulated GPU ns)} from `ioreg -l -w0 -r -c AGXDeviceUserClient` output, summed over each
+    process's user clients. Each `+-o` object is read on its own: its AppUsage GPU time goes to the creator pid of the
+    same object, so the order of the keys inside an object does not matter, and an object with no creator line is
+    skipped (its time is attributed to nobody, never to a neighbouring object's pid)."""
+    out = {}
+    blocks, cur = [], None
+    for line in text.splitlines():
+        if line.lstrip(" |").startswith("+-o "):
+            cur = []
+            blocks.append(cur)
+        elif cur is not None:
+            cur.append(line)
+    for b in blocks:
+        ns, who = 0, None
+        for line in b:
+            if '"AppUsage"' in line:
+                ns += sum(int(x) for x in re.findall(r'"accumulatedGPUTime"=(\d+)', line))
+            m = re.search(r'"IOUserClientCreator" = "pid (\d+), ([^"]*)"', line)
+            if m:
+                who = (int(m.group(1)), m.group(2))
+        if who is None:
+            continue
+        name, ns0 = out.get(who[0], (who[1], 0))
+        out[who[0]] = (name, ns0 + ns)
+    return out
 
 
 def gpu_clients():
-    """{pid: (name, accumulated GPU ns)} summed over a process's AGX user clients."""
-    out, cur = {}, 0
-    for line in sh("ioreg -l -w0 -r -c AGXDeviceUserClient").splitlines():
-        if '"AppUsage"' in line:
-            cur = sum(int(x) for x in re.findall(r'"accumulatedGPUTime"=(\d+)', line))
-        m = re.search(r'"IOUserClientCreator" = "pid (\d+), ([^"]*)"', line)
-        if m:
-            pid = int(m.group(1))
-            name, ns = out.get(pid, (m.group(2), 0))
-            out[pid] = (name, ns + cur)
-            cur = 0
-    return out
+    """{pid: (name, accumulated GPU ns)} of every AGX user client, or None (and a recorded probe failure) when ioreg
+    fails."""
+    o = sh("ioreg -l -w0 -r -c AGXDeviceUserClient")
+    if o is None:
+        probe_failed("gpu_clients")
+        return None
+    return parse_gpu_clients(o)
 
 
 SWAP_MAX_MB = float(os.environ.get("SWAP_MAX_MB", 2048))
 
 
 def mem_ok():
-    """(ok, swap used MB, kern.memorystatus_vm_pressure_level): swap <= SWAP_MAX_MB and pressure 1 (normal)."""
-    m = re.search(r"used = ([\d.]+)M", sh("sysctl vm.swapusage"))
+    """(ok, swap used MB, kern.memorystatus_vm_pressure_level): swap <= SWAP_MAX_MB and pressure 1 (normal). A value
+    that cannot be read is a probe failure and never ok (unless ALLOW_SWAP=1)."""
+    m = re.search(r"used = ([\d.]+)M", sh("sysctl vm.swapusage") or "")
     swap = float(m.group(1)) if m else None
     try:
-        lvl = int(sh("sysctl -n kern.memorystatus_vm_pressure_level").strip())
+        lvl = int((sh("sysctl -n kern.memorystatus_vm_pressure_level") or "").strip())
     except ValueError:
         lvl = None
+    if swap is None:
+        probe_failed("swap")
+    if lvl is None:
+        probe_failed("mem_pressure")
     ok = os.environ.get("ALLOW_SWAP") == "1" or (swap is not None and swap <= SWAP_MAX_MB and lvl == 1)
     return ok, swap, lvl
 
@@ -177,10 +246,12 @@ def parse_time(t):
 
 
 def procs():
-    """[(pid, ppid, pgid, pcpu, command)]; also refreshes CPUT (ps TIME, cumulative CPU seconds per pid)"""
+    """[(pid, ppid, pgid, pcpu, command)]; also refreshes CPUT (ps TIME, cumulative CPU seconds per pid). None (and a
+    recorded probe failure, CPUT empty) when ps fails or lists no process."""
     rows = []
     CPUT.clear()
-    for line in sh("ps -Ao pid=,ppid=,pgid=,pcpu=,time=,command=").splitlines():
+    o = sh("ps -Ao pid=,ppid=,pgid=,pcpu=,time=,command=")
+    for line in (o or "").splitlines():
         f = line.split(None, 5)
         if len(f) == 6:
             try:
@@ -188,10 +259,15 @@ def procs():
                 CPUT[int(f[0])] = parse_time(f[4])
             except ValueError:
                 pass
+    if not rows:
+        probe_failed("ps")
+        CPUT.clear()
+        return None
     return rows
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+LAST_ROW_END = os.path.expanduser("~/.cache/rowguard.last_row_end")   # one file per user: rest counts across drivers
 
 
 class Thermal:
@@ -235,7 +311,9 @@ class Thermal:
 
     def ok(self, since_last):
         t = self.read()
-        press_ok = t["thermal_pressure"] in (None, "nominal")
+        if t["thermal_pressure"] is None:   # no probe, or it failed: never counts as nominal
+            probe_failed("thermal_pressure")
+        press_ok = t["thermal_pressure"] == "nominal"
         # an absent GPU reading (power-gated sensors read ~0 and are dropped) never counts as cool: then only rest counts
         cool = self.gpu_temp_max > 0 and t["gpu_temp_c"] is not None and t["gpu_temp_c"] < self.gpu_temp_max
         rested = since_last is None or since_last >= self.rest_s
@@ -247,7 +325,7 @@ def by_exe(prefixes):
     out = []
     if not prefixes:
         return out
-    for line in sh("ps -axo pid=,stat=,comm=").splitlines():
+    for line in (sh("ps -axo pid=,stat=,comm=") or "").splitlines():
         f = line.split(None, 2)
         if len(f) == 3 and f[2].startswith(tuple(prefixes)):
             out.append((int(f[0]), f[1], f[2]))
@@ -354,8 +432,9 @@ def main():
         sys.exit("usage: rowguard.py INFO_JSON CMD... | rowguard.py --cont-leftovers")
     info_path, cmd = sys.argv[1], sys.argv[2:]
     me = os.getpid()
-    info = {"rule": "rowguard v6 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds, "
-                    "CPU and disk idle before the start, foreign disk I/O)",
+    info = {"rule": "rowguard v7 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds, "
+                    "CPU and disk idle before the start, foreign disk I/O, failed probes fail closed, gates after "
+                    "the pause, baselines right before the start)",
             "cpu_avg_max": CPU_AVG_MAX, "cpu_s_max": CPU_S_MAX, "foreign_gpu_ms_min": FOREIGN_GPU_MS,
             "idle_gate": {"window_s": IDLE_WINDOW_S, "cpu_max_pct_of_core": CPU_IDLE_MAX, "disk_max_mbs": DISK_IDLE_MBS},
             "disk_rule": {"foreign_mb": DISK_FOREIGN_MB, "foreign_mbs": DISK_FOREIGN_MBS, "window_s": DISK_WINDOW_S,
@@ -378,8 +457,8 @@ def main():
         os.kill(os.getpid(), sig)
     for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(_sig, on_signal)
-    # one file per user, so the rest counts from the last row of any driver on this machine
-    last_file = os.path.expanduser("~/.cache/rowguard.last_row_end")
+    last_file = LAST_ROW_END
+
     def since_last():
         try:
             return time.time() - os.path.getmtime(last_file)
@@ -387,43 +466,59 @@ def main():
             return None
     info["thermal_gate"] = {"rest_s": th.rest_s, "gpu_temp_max": th.gpu_temp_max,
                             "probes": [n for n, p in (("smc", th.smc), ("thermal_pressure", th.tp)) if p is not None]}
+    # 0. stop the pause_during_row apps first (this may wait up to pause_min_run_s so they ran long enough since the
+    # last row), so the gates below see the machine as the row will: a sleep here can no longer outdate them
+    pauser.stop(first=True)
     # 1. idle GPU (and cool enough, rested) before the start
-    t0 = time.time(); reads = []; idle_since = None; base = gpu_clients(); tstate = {}
-    win = []          # [(t, {pid: CPU s}, system disk bytes)] every 2 s; CPU of rowguard and its children left out
+    PHASE[0] = "pre_start"
+    t0 = time.time(); reads = []; idle_since = None; base = gpu_clients() or {}; tstate = {}
+    win = []          # [(t, {pid: CPU s} or None, system disk bytes or None)] every 2 s; rowguard and its children left out
     last_win = 0.0; quiet = None
 
     def win_sample():
         rows = procs()
-        mine = {me} | {pid for pid, ppid, _, _, _ in rows if ppid == me}
-        win.append((time.time(), {pid: CPUT[pid] for pid in CPUT if pid not in mine}, sys_disk_bytes()))
+        cpu = None
+        if rows is not None:
+            mine = {me} | {pid for pid, ppid, _, _, _ in rows if ppid == me}
+            cpu = {pid: CPUT[pid] for pid in CPUT if pid not in mine}
+        win.append((time.time(), cpu, sys_disk_bytes()))
 
     def win_rates():
-        """CPU (% of one core, all other processes) and disk MB/s over the last IDLE_WINDOW_S; None until it spans it."""
+        """CPU (% of one core, all other processes) and disk MB/s over the last IDLE_WINDOW_S; None until it spans it.
+        A window whose end samples lack a probe reading is not quiet (probe_failed lists what was missing)."""
         now_t, c1, d1 = win[-1]
         old = [w for w in win if now_t - w[0] >= IDLE_WINDOW_S]
         if not old:
             return None
         t_, c0, d0 = old[-1]
         dt = now_t - t_
+        del win[:max(0, win.index(old[-1]))]
+        missing = [n for n, v in (("ps", c0), ("ps", c1), ("sys_disk_bytes", d0), ("sys_disk_bytes", d1)) if v is None]
+        if missing:
+            return {"window_s": round(dt, 1), "probe_failed": sorted(set(missing))}
         per = {pid: c - c0.get(pid, 0.0) for pid, c in c1.items()}  # new pid: all its CPU is inside the window
         top = sorted(((round(100 * v / dt, 1), pid) for pid, v in per.items() if v > 0), reverse=True)[:5]
         cpu = 100 * sum(max(0.0, v) for v in per.values()) / dt
-        disk = (d1 - d0) / dt / 1e6 if d1 is not None and d0 is not None else 0.0
-        del win[:max(0, win.index(old[-1]))]
+        disk = (d1 - d0) / dt / 1e6
         return {"window_s": round(dt, 1), "cpu_pct_of_core": round(cpu, 1), "disk_mbs": round(disk, 1),
                 "top_cpu": [[pid, pct] for pct, pid in top]}
     while True:
         u = gpu_util(); now = time.time(); reads.append([round(now - t0, 1), u])
         cl = gpu_clients()
-        gained = {p: (n, (ns - base.get(p, (n, 0))[1]) / 1e6) for p, (n, ns) in cl.items() if p != me}
+        gained = {p: (n, (ns - base.get(p, (n, 0))[1]) / 1e6) for p, (n, ns) in (cl or {}).items() if p != me}
         mok, swap, lvl = mem_ok()
         tok, tstate = th.ok(since_last())
-        busy = (u or 0) > 0 or any(ms > FOREIGN_GPU_MS for _, ms in gained.values()) or not mok or not tok
-        base = cl
+        # a probe that could not be read never counts as idle (u None, cl None)
+        busy = u is None or u > 0 or cl is None or any(ms > FOREIGN_GPU_MS for _, ms in gained.values()) or \
+            not mok or not tok
+        if cl is not None:
+            base = cl
         if now - last_win >= 2:
             win_sample(); last_win = now
             quiet = win_rates()
-        sys_quiet = quiet is not None and quiet["cpu_pct_of_core"] < CPU_IDLE_MAX and quiet["disk_mbs"] < DISK_IDLE_MBS
+            pauser.stop()   # a listed app's process that started while we wait
+        sys_quiet = quiet is not None and "probe_failed" not in quiet and quiet["cpu_pct_of_core"] < CPU_IDLE_MAX \
+            and quiet["disk_mbs"] < DISK_IDLE_MBS
         if busy:
             idle_since = None
         elif idle_since is None:
@@ -432,11 +527,16 @@ def main():
                 os.environ.get("ROWGUARD_SKIP_IDLE") == "1":
             break  # ROWGUARD_SKIP_IDLE=1: self-test on a desktop Mac only, never in a benchmark driver
         if now - t0 > GPU_IDLE_MAX:
+            failed_now = [n for n, bad in (("gpu_util", u is None), ("gpu_clients", cl is None),
+                                           ("swap", swap is None), ("mem_pressure", lvl is None),
+                                           ("thermal_pressure", tstate.get("thermal_pressure") is None)) if bad]
+            failed_now += (quiet or {}).get("probe_failed", [])
             info.update(gpu_idle_wait_s=round(now - t0, 1), gpu_util_pre=reads[-8:],
-                        refused=("swap %s MB / memory pressure level %s" % (swap, lvl)) if not mok else
+                        refused=("probe failed: %s" % ", ".join(failed_now)) if failed_now else
+                                ("swap %s MB / memory pressure level %s" % (swap, lvl)) if not mok else
                                 ("thermal: %s" % tstate) if not tok else
                                 "GPU not idle" if busy or idle_since is None else "CPU or disk not idle: %s" % quiet,
-                        idle_pre=quiet,
+                        idle_pre=quiet, probe_failures=failures(),
                         gpu_busy_procs={p: [n, round(ms, 1)] for p, (n, ms) in gained.items() if ms > 0})
             json.dump(info, open(info_path, "w"))
             print(f"rowguard: {info['refused']} for {GPU_IDLE_MAX:.0f} s, row refused", file=sys.stderr)
@@ -449,12 +549,16 @@ def main():
     sl = since_last()
     info["thermal_start"] = dict(tstate, since_last_row_s=sl and round(sl, 1))
     # started hot or throttled (only possible with ROWGUARD_SKIP_IDLE or a probe that changed in the last instant)
-    info["contended_thermal"] = tstate.get("thermal_pressure") not in (None, "nominal")
+    info["contended_thermal"] = tstate.get("thermal_pressure") != "nominal"
     tmax = {"thermal_pressure": tstate.get("thermal_pressure"), "gpu_temp_c": tstate.get("gpu_temp_c")}
     LEVELS = ["nominal", "moderate", "heavy", "trapping", "sleeping"]
-    # 2. run, tracking the tree
+    # 2. baselines, right after the gates and right before the start; from here on a failed probe marks the row
+    PHASE[0] = "row"
+    if _libproc is None:
+        probe_failed("proc_pid_rusage")   # no per-process disk bytes: foreign disk I/O cannot be judged
     g0 = gpu_clients(); gmax = {}
-    pauser.stop(first=True)
+    if g0 is None:
+        g0 = {}
     procs(); cpu0 = dict(CPUT)    # CPU seconds of every process at the start (foreign verdict = CPU used in the row)
     dio0 = {pid: b for pid in CPUT for b in [disk_bytes(pid)] if b is not None}   # disk bytes at the start
     dio = {}                      # pid -> [cmd, start bytes, last bytes, max MB/s over a DISK_WINDOW_S window]
@@ -476,6 +580,8 @@ def main():
     def scan():
         now = round(time.time() - ts, 1)
         rows = procs()
+        if rows is None:
+            return   # recorded as a probe failure (the row is contended)
         kids = {}
         for pid, ppid, pgid, cpu, c in rows:
             kids.setdefault(ppid, []).append(pid)
@@ -530,15 +636,15 @@ def main():
                     h = helpers.setdefault(pid, [c[:160], 0.0, rp]); h[1] = max(h[1], cpu)
 
     def gpu_scan():
-        for pid, (n, ns) in gpu_clients().items():
+        for pid, (n, ns) in (gpu_clients() or {}).items():
             gmax[pid] = (n, max(ns, gmax.get(pid, (n, 0))[1]))
 
     def disk_scan():   # disk bytes no readable process accounts for (root daemons, the kernel), swap I/O left out
-        sd = sys_disk_bytes()
-        if sd is None or sys0 is None:
-            return
+        sd, sw = sys_disk_bytes(), swap_io_bytes()
+        if sd is None or sys0 is None or sw is None or swap0 is None:
+            return   # a failed read is recorded (the row is contended); a missing baseline was recorded at the start
         attributed = sum(max(0, e[2] - e[1]) for e in dio.values())
-        resid.append((time.time(), sd - sys0 - attributed - (swap_io_bytes() - swap0)))
+        resid.append((time.time(), sd - sys0 - attributed - (sw - swap0)))
 
     while p.poll() is None:
         scan()
@@ -546,6 +652,8 @@ def main():
             gpu_scan(); disk_scan(); last_gpu = time.time()
             pauser.stop()   # a listed app's process that started during the row
             t = th.read()
+            if t.get("thermal_pressure") is None:
+                probe_failed("thermal_pressure", "row_record")   # thermal during the row is a record only
             if t.get("gpu_temp_c") is not None:
                 tmax["gpu_temp_c"] = max(tmax.get("gpu_temp_c") or 0, t["gpu_temp_c"])
             if t.get("thermal_pressure") in LEVELS and (tmax.get("thermal_pressure") not in LEVELS or
@@ -559,11 +667,20 @@ def main():
     # leftover, SIGKILL after another 15 s. A recorded pid counts only while it still runs the recorded command (pid reuse).
     scan()
     def leftovers():
-        live = {pid: c for pid, _, _, _, c in procs()}
+        """Own pids still running their recorded command; None when ps failed (then nothing is killed unverified)."""
+        rows = procs()
+        if rows is None:
+            return None
+        live = {pid: c for pid, _, _, _, c in rows}
         return [pid for pid, (_, c, _, _) in own.items() if pid != p.pid and live.get(pid, "")[:60] == c[:60]]
     killed, t3 = [], time.time()
     while True:
         alive = leftovers()
+        if alive is None:   # ps failed: wait and read again, up to 30 s, without signalling pids we cannot verify
+            if time.time() - t3 > 30:
+                break
+            time.sleep(0.5)
+            continue
         if not alive:
             break
         waited = time.time() - t3
@@ -613,7 +730,8 @@ def main():
     # A new client flags only with evidence of GPU work (system daemons open GPU clients and do nothing): it gained
     # GPU time, or it was gone at the end (a short job whose time may not have been credited before it exited).
     g_end = gpu_clients()
-    new_flag = {pid: n for pid, n in new_clients.items() if gmax[pid][1] > 0 or pid not in g_end}
+    new_flag = {pid: n for pid, n in new_clients.items()
+                if gmax[pid][1] > 0 or (g_end is not None and pid not in g_end)}
     info["foreign_gpu_clients_new_flagged"] = new_flag
     fg = {}
     for pid, (n, ns) in gmax.items():
@@ -653,13 +771,17 @@ def main():
                 break
     un_lim = DISK_FOREIGN_MB + DISK_UNATTR_ALLOW_MBS * (time.time() - ts)
     un_flag = un_mb is not None and (un_mb > un_lim or un_mx > DISK_FOREIGN_MBS)
+    sw1, sd1 = swap_io_bytes(), sys_disk_bytes()
     info.update(disk_evidence=disk_ev, foreign_disk=foreign_disk, own_disk_mb=round(own_mb, 1),
                 disk_unattributed={"mb": un_mb and round(un_mb, 1), "max_mbs": round(un_mx, 1), "flag": un_flag,
                                    "limit_mb": round(un_lim, 1),
-                                   "swap_io_mb": round((swap_io_bytes() - swap0) / 1e6, 1),
-                                   "system_mb": round((sys_disk_bytes() - sys0) / 1e6, 1) if sys0 is not None else None},
+                                   "swap_io_mb": round((sw1 - swap0) / 1e6, 1) if None not in (sw1, swap0) else None,
+                                   "system_mb": round((sd1 - sys0) / 1e6, 1) if None not in (sd1, sys0) else None},
                 contended_disk=bool(foreign_disk) or un_flag)
-    info["contended_pid_rule"] = bool(foreign_cpu or fg or new_flag or foreign_disk or un_flag)
+    # failed probes fail closed: any failure from the baselines to the end of the row marks the row
+    info["probe_failures"] = failures()
+    info["contended_probe"] = bool(failures(("row",)))
+    info["contended_pid_rule"] = bool(foreign_cpu or fg or new_flag or foreign_disk or un_flag or info["contended_probe"])
     info["thermal_max_during"] = tmax
     json.dump(info, open(info_path, "w"))
     try:

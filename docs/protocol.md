@@ -1,7 +1,7 @@
 # eryth serve protocol (engine <-> server), v1
 
-v1 (eryth 0.2.0) adds token streaming: `generate` with `"stream": true`, and the `cancel` command. Without
-`stream` every command behaves and replies as in v0 (eryth 0.1). `info` says `"protocol": 1` and `"stream": true`.
+v1 has token streaming: `generate` with `"stream": true`, and the `cancel` command. Without `stream` every command
+behaves and replies as in v0. `info` says `"protocol": 1` and `"stream": true`.
 
 `eryth serve --model <dir> [--preset NAME] [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE|off]
 [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off]
@@ -67,7 +67,7 @@ size per delta layer).
 
 `serve --preset fastest|balanced|max-context|exact|none` (default balanced, or `$QW_PRESET`) picks the KV width, the
 context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--dflash` override it. The rules are in
-[design](design.md#presets). `info` reports `preset` (the name) and `settings`, the values it resolved to on this Mac:
+[presets](presets.md). `info` reports `preset` (the name) and `settings`, the values it resolved to on this Mac:
 
 | field | meaning |
 |---|---|
@@ -104,7 +104,7 @@ cancel line is then read as an ordinary command and answered `{"ok": true}`, so 
 reply per line it wrote, also when the cancel arrives after generation had already ended. The engine checks with a
 non-blocking `poll` on stdin after each event, so a cancel needs streaming on.
 
-A v0 engine (eryth 0.1) ignores `stream` and replies once; `eryth server` then sends the whole answer as the
+A v0 engine ignores `stream` and replies once; `eryth server` then sends the whole answer as the
 stream's deltas when it arrives.
 
 One request at a time (the server queues).
@@ -158,21 +158,11 @@ next-token row is written inside `--dump-dir`; without that flag, or with a path
 
   It also reports, without asserting, the batched prefill against the 8-token path (see "Prefill exactness").
 
-  Runs on the M4 Pro (all checks pass, split-prefill logprob diff 0.0 every time; development measurements on prompts that are not public (`docs/benchmarks.md`, section 1); their rows were taken out of `results.jsonl`, and the numbers will be replaced after the rerun on the canonical prompt set):
-
-  | prompt | prefill (8-token path) | prefill (batched) | greedy | sampled | spec 3 drafted/accepted |
-  |---|---|---|---|---|---|
-  | 511 | 125 tok/s | | 81.8 tok/s | 76.3 tok/s | |
-  | 2,045 | 117 tok/s | 737 tok/s | 82.7 tok/s | 77.3 tok/s | 63 / 38 |
-  | 16,381 | 114 tok/s | 674 tok/s | 80.9 tok/s | 73.9 tok/s | 49 / 27 |
-
-  Snapshot 65.5 MB in 2.5-2.9 ms; restore 0.8 ms.
-- **`spec`.** `generate` takes an optional `spec` (0-3, capped at 3 because a verify pass may span at most 4 of
-  the 5 delta-state slots). Greedy only; ignored when sampling. Replies add `spec_drafted`, `spec_accepted` and
-  `passes`. On thinking-mode text it is about even with plain greedy (which keeps two passes in flight).
-- **`mtp`.** `generate` takes an optional `mtp` (1-3) when the engine has an MTP head (the
-  model's multi-token-prediction head: found by the preset, or `--mtp-weights FILE`). Each pass verifies the next token plus up to `mtp`
-  drafts from the MTP head. Greedy keeps the longest prefix the model agrees with; sampled uses speculative sampling,
+- **`spec`.** `generate` takes an optional `spec` (0-3; verify passes of up to 4 tokens). Greedy only; ignored when
+  sampling. Replies add `spec_drafted`, `spec_accepted` and `passes`. On thinking-mode text it is about even with plain greedy (which keeps two passes in flight).
+- **`mtp`.** `generate` takes an optional `mtp` (0-3) when the engine has an MTP head (found by the preset, or
+  `--mtp-weights FILE`); absent, the defaults in `info` apply. Each pass verifies the next token plus up
+  to `mtp` drafts from the MTP head. Greedy keeps the longest prefix the model agrees with; sampled uses speculative sampling,
   so the output follows the model's own distribution. Greedy output is the plain greedy output token for token
   (see [correctness](correctness.md#speculative-decoding)). With both `spec` and `mtp`, `mtp` is used.
 - **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set instead

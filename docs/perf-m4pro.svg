@@ -1,9 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="384" viewBox="0 0 900 384" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1250" height="384" viewBox="0 0 1250 384" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
 <style>
 .surf{fill:#191919}.ink{fill:#efefef}.ink2{fill:#9c9c9c}.grid{stroke:#2e2e2e}.s0{fill:#338ced}.s1{fill:#e76624}
 .s2{fill:#00a888}.s3{fill:#d28e05}.s4{fill:#e24d8b}.s5{fill:#0aac23}
 </style>
-<rect width="900" height="384" rx="6" class="surf"/>
+<defs>
+<pattern id="hs2" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="s2" fill-opacity="0.35"/><rect width="3" height="6" class="s2"/></pattern>
+<pattern id="hs3" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="s3" fill-opacity="0.35"/><rect width="3" height="6" class="s3"/></pattern>
+<pattern id="hs4" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="s4" fill-opacity="0.35"/><rect width="3" height="6" class="s4"/></pattern>
+</defs>
+<rect width="1250" height="384" rx="6" class="surf"/>
 <text x="20" y="24" font-size="13" class="ink">Qwen4-35B-A3B · MacBook Pro, Apple M4 Pro (20-core GPU), 48 GB, 4-bit weights</text>
 <rect x="20" y="38" width="12" height="12" rx="2" class="s0"/>
 <text x="38" y="48" font-size="12" class="ink">eryth speculative exact</text>
@@ -15,65 +20,88 @@
 <text x="487.3999999999999" y="48" font-size="12" class="ink">filliptm</text>
 <rect x="564.1999999999999" y="38" width="12" height="12" rx="2" class="s2"/>
 <text x="582.1999999999999" y="48" font-size="12" class="ink">llama.cpp</text>
-<text x="20" y="372" font-size="11" class="ink2">greedy, 128 tokens, eryth-prompts-v1; every engine exact or measured lossless; n/m = not measured</text>
-<text x="70" y="74" font-size="14" font-weight="600" class="ink">Decode, tok/s</text>
-<line x1="70" x2="430" y1="310.0" y2="310.0" class="grid" stroke-width="1"/>
+<rect x="665.5999999999999" y="38" width="12" height="12" rx="2" fill="url(#hs2)"/>
+<text x="683.5999999999999" y="48" font-size="12" class="ink">hatched = lossy mode</text>
+<text x="20" y="372" font-size="11" class="ink2">greedy, 128 tokens, eryth-prompts-v1, one run per bar; plain: 16-bit KV, full lm_head; drafted: each engine's fastest drafted mode per length; n/m = not measured</text>
+<text x="70" y="74" font-size="14" font-weight="600" class="ink">Plain decode, tok/s</text>
+<line x1="70" x2="400" y1="310.0" y2="310.0" class="grid" stroke-width="1"/>
 <text x="62" y="314.0" font-size="11" text-anchor="end" class="ink2">0</text>
-<line x1="70" x2="430" y1="255.0" y2="255.0" class="grid" stroke-width="1"/>
+<line x1="70" x2="400" y1="255.0" y2="255.0" class="grid" stroke-width="1"/>
 <text x="62" y="259.0" font-size="11" text-anchor="end" class="ink2">50</text>
-<line x1="70" x2="430" y1="200.0" y2="200.0" class="grid" stroke-width="1"/>
+<line x1="70" x2="400" y1="200.0" y2="200.0" class="grid" stroke-width="1"/>
 <text x="62" y="204.0" font-size="11" text-anchor="end" class="ink2">100</text>
-<line x1="70" x2="430" y1="145.0" y2="145.0" class="grid" stroke-width="1"/>
+<line x1="70" x2="400" y1="145.0" y2="145.0" class="grid" stroke-width="1"/>
 <text x="62" y="149.0" font-size="11" text-anchor="end" class="ink2">150</text>
-<line x1="70" x2="430" y1="90.0" y2="90.0" class="grid" stroke-width="1"/>
+<line x1="70" x2="400" y1="90.0" y2="90.0" class="grid" stroke-width="1"/>
 <text x="62" y="94.0" font-size="11" text-anchor="end" class="ink2">200</text>
-<text x="130.0" y="328" font-size="12" text-anchor="middle" class="ink2">2K</text>
-<path d="M82.0,310.0 V182.7 Q82.0,178.7 86.0,178.7 H95.6 Q99.6,178.7 99.6,182.7 V310.0 Z" class="s0"/>
-<path d="M101.6,310.0 V205.4 Q101.6,201.4 105.6,201.4 H115.2 Q119.2,201.4 119.2,205.4 V310.0 Z" class="s5"/>
-<path d="M121.2,310.0 V210.2 Q121.2,206.2 125.2,206.2 H134.8 Q138.8,206.2 138.8,210.2 V310.0 Z" class="s4"/>
-<path d="M140.8,310.0 V210.1 Q140.8,206.1 144.8,206.1 H154.4 Q158.4,206.1 158.4,210.1 V310.0 Z" class="s3"/>
-<path d="M160.4,310.0 V252.0 Q160.4,248.0 164.4,248.0 H174.0 Q178.0,248.0 178.0,252.0 V310.0 Z" class="s2"/>
-<text x="250.0" y="328" font-size="12" text-anchor="middle" class="ink2">16K</text>
-<path d="M202.0,310.0 V191.7 Q202.0,187.7 206.0,187.7 H215.6 Q219.6,187.7 219.6,191.7 V310.0 Z" class="s0"/>
-<path d="M221.6,310.0 V209.4 Q221.6,205.4 225.6,205.4 H235.2 Q239.2,205.4 239.2,209.4 V310.0 Z" class="s5"/>
-<path d="M241.2,310.0 V210.3 Q241.2,206.3 245.2,206.3 H254.8 Q258.8,206.3 258.8,210.3 V310.0 Z" class="s4"/>
-<path d="M260.8,310.0 V207.9 Q260.8,203.9 264.8,203.9 H274.4 Q278.4,203.9 278.4,207.9 V310.0 Z" class="s3"/>
-<path d="M280.4,310.0 V254.1 Q280.4,250.1 284.4,250.1 H294.0 Q298.0,250.1 298.0,254.1 V310.0 Z" class="s2"/>
-<text x="370.0" y="328" font-size="12" text-anchor="middle" class="ink2">64K</text>
-<path d="M322.0,310.0 V183.7 Q322.0,179.7 326.0,179.7 H335.6 Q339.6,179.7 339.6,183.7 V310.0 Z" class="s0"/>
-<path d="M341.6,310.0 V211.9 Q341.6,207.9 345.6,207.9 H355.2 Q359.2,207.9 359.2,211.9 V310.0 Z" class="s5"/>
-<path d="M361.2,310.0 V211.9 Q361.2,207.9 365.2,207.9 H374.8 Q378.8,207.9 378.8,211.9 V310.0 Z" class="s4"/>
-<path d="M380.8,310.0 V211.3 Q380.8,207.3 384.8,207.3 H394.4 Q398.4,207.3 398.4,211.3 V310.0 Z" class="s3"/>
-<path d="M400.4,310.0 V261.2 Q400.4,257.2 404.4,257.2 H414.0 Q418.0,257.2 418.0,261.2 V310.0 Z" class="s2"/>
-<text x="250.0" y="346" font-size="11" text-anchor="middle" class="ink2">prompt tokens</text>
-<text x="520" y="74" font-size="14" font-weight="600" class="ink">Prefill, tok/s</text>
-<line x1="520" x2="880" y1="310.0" y2="310.0" class="grid" stroke-width="1"/>
-<text x="512" y="314.0" font-size="11" text-anchor="end" class="ink2">0</text>
-<line x1="520" x2="880" y1="255.0" y2="255.0" class="grid" stroke-width="1"/>
-<text x="512" y="259.0" font-size="11" text-anchor="end" class="ink2">250</text>
-<line x1="520" x2="880" y1="200.0" y2="200.0" class="grid" stroke-width="1"/>
-<text x="512" y="204.0" font-size="11" text-anchor="end" class="ink2">500</text>
-<line x1="520" x2="880" y1="145.0" y2="145.0" class="grid" stroke-width="1"/>
-<text x="512" y="149.0" font-size="11" text-anchor="end" class="ink2">750</text>
-<line x1="520" x2="880" y1="90.0" y2="90.0" class="grid" stroke-width="1"/>
-<text x="512" y="94.0" font-size="11" text-anchor="end" class="ink2">1,000</text>
-<text x="580.0" y="328" font-size="12" text-anchor="middle" class="ink2">2K</text>
-<path d="M532.0,310.0 V156.0 Q532.0,152.0 536.0,152.0 H545.6 Q549.6,152.0 549.6,156.0 V310.0 Z" class="s0"/>
-<path d="M551.6,310.0 V150.7 Q551.6,146.7 555.6,146.7 H565.2 Q569.2,146.7 569.2,150.7 V310.0 Z" class="s5"/>
-<path d="M571.2,310.0 V137.0 Q571.2,133.0 575.2,133.0 H584.8 Q588.8,133.0 588.8,137.0 V310.0 Z" class="s4"/>
-<path d="M590.8,310.0 V110.4 Q590.8,106.4 594.8,106.4 H604.4 Q608.4,106.4 608.4,110.4 V310.0 Z" class="s3"/>
-<path d="M610.4,310.0 V166.7 Q610.4,162.7 614.4,162.7 H624.0 Q628.0,162.7 628.0,166.7 V310.0 Z" class="s2"/>
-<text x="700.0" y="328" font-size="12" text-anchor="middle" class="ink2">16K</text>
-<path d="M652.0,310.0 V166.3 Q652.0,162.3 656.0,162.3 H665.6 Q669.6,162.3 669.6,166.3 V310.0 Z" class="s0"/>
-<path d="M671.6,310.0 V160.6 Q671.6,156.6 675.6,156.6 H685.2 Q689.2,156.6 689.2,160.6 V310.0 Z" class="s5"/>
-<path d="M691.2,310.0 V132.8 Q691.2,128.8 695.2,128.8 H704.8 Q708.8,128.8 708.8,132.8 V310.0 Z" class="s4"/>
-<path d="M710.8,310.0 V99.9 Q710.8,95.9 714.8,95.9 H724.4 Q728.4,95.9 728.4,99.9 V310.0 Z" class="s3"/>
-<path d="M730.4,310.0 V172.2 Q730.4,168.2 734.4,168.2 H744.0 Q748.0,168.2 748.0,172.2 V310.0 Z" class="s2"/>
-<text x="820.0" y="328" font-size="12" text-anchor="middle" class="ink2">64K</text>
-<path d="M772.0,310.0 V170.4 Q772.0,166.4 776.0,166.4 H785.6 Q789.6,166.4 789.6,170.4 V310.0 Z" class="s0"/>
-<path d="M791.6,310.0 V164.7 Q791.6,160.7 795.6,160.7 H805.2 Q809.2,160.7 809.2,164.7 V310.0 Z" class="s5"/>
-<path d="M811.2,310.0 V130.0 Q811.2,126.0 815.2,126.0 H824.8 Q828.8,126.0 828.8,130.0 V310.0 Z" class="s4"/>
-<path d="M830.8,310.0 V107.5 Q830.8,103.5 834.8,103.5 H844.4 Q848.4,103.5 848.4,107.5 V310.0 Z" class="s3"/>
-<path d="M850.4,310.0 V178.3 Q850.4,174.3 854.4,174.3 H864.0 Q868.0,174.3 868.0,178.3 V310.0 Z" class="s2"/>
-<text x="700.0" y="346" font-size="11" text-anchor="middle" class="ink2">prompt tokens</text>
+<text x="125.0" y="328" font-size="12" text-anchor="middle" class="ink2">2K</text>
+<path d="M82.0,310.0 V205.4 Q82.0,201.4 86.0,201.4 H98.0 Q102.0,201.4 102.0,205.4 V310.0 Z" class="s5"/>
+<path d="M104.0,310.0 V210.2 Q104.0,206.2 108.0,206.2 H120.0 Q124.0,206.2 124.0,210.2 V310.0 Z" class="s4"/>
+<path d="M126.0,310.0 V210.1 Q126.0,206.1 130.0,206.1 H142.0 Q146.0,206.1 146.0,210.1 V310.0 Z" class="s3"/>
+<path d="M148.0,310.0 V252.0 Q148.0,248.0 152.0,248.0 H164.0 Q168.0,248.0 168.0,252.0 V310.0 Z" class="s2"/>
+<text x="235.0" y="328" font-size="12" text-anchor="middle" class="ink2">16K</text>
+<path d="M192.0,310.0 V209.4 Q192.0,205.4 196.0,205.4 H208.0 Q212.0,205.4 212.0,209.4 V310.0 Z" class="s5"/>
+<path d="M214.0,310.0 V210.3 Q214.0,206.3 218.0,206.3 H230.0 Q234.0,206.3 234.0,210.3 V310.0 Z" class="s4"/>
+<path d="M236.0,310.0 V207.9 Q236.0,203.9 240.0,203.9 H252.0 Q256.0,203.9 256.0,207.9 V310.0 Z" class="s3"/>
+<path d="M258.0,310.0 V254.1 Q258.0,250.1 262.0,250.1 H274.0 Q278.0,250.1 278.0,254.1 V310.0 Z" class="s2"/>
+<text x="345.0" y="328" font-size="12" text-anchor="middle" class="ink2">64K</text>
+<path d="M302.0,310.0 V211.9 Q302.0,207.9 306.0,207.9 H318.0 Q322.0,207.9 322.0,211.9 V310.0 Z" class="s5"/>
+<path d="M324.0,310.0 V211.9 Q324.0,207.9 328.0,207.9 H340.0 Q344.0,207.9 344.0,211.9 V310.0 Z" class="s4"/>
+<path d="M346.0,310.0 V211.3 Q346.0,207.3 350.0,207.3 H362.0 Q366.0,207.3 366.0,211.3 V310.0 Z" class="s3"/>
+<path d="M368.0,310.0 V261.2 Q368.0,257.2 372.0,257.2 H384.0 Q388.0,257.2 388.0,261.2 V310.0 Z" class="s2"/>
+<text x="235.0" y="346" font-size="11" text-anchor="middle" class="ink2">prompt tokens</text>
+<text x="480" y="74" font-size="14" font-weight="600" class="ink">Fastest drafted decode, tok/s</text>
+<line x1="480" x2="810" y1="310.0" y2="310.0" class="grid" stroke-width="1"/>
+<text x="472" y="314.0" font-size="11" text-anchor="end" class="ink2">0</text>
+<line x1="480" x2="810" y1="255.0" y2="255.0" class="grid" stroke-width="1"/>
+<text x="472" y="259.0" font-size="11" text-anchor="end" class="ink2">50</text>
+<line x1="480" x2="810" y1="200.0" y2="200.0" class="grid" stroke-width="1"/>
+<text x="472" y="204.0" font-size="11" text-anchor="end" class="ink2">100</text>
+<line x1="480" x2="810" y1="145.0" y2="145.0" class="grid" stroke-width="1"/>
+<text x="472" y="149.0" font-size="11" text-anchor="end" class="ink2">150</text>
+<line x1="480" x2="810" y1="90.0" y2="90.0" class="grid" stroke-width="1"/>
+<text x="472" y="94.0" font-size="11" text-anchor="end" class="ink2">200</text>
+<text x="535.0" y="328" font-size="12" text-anchor="middle" class="ink2">2K</text>
+<path d="M492.0,310.0 V182.7 Q492.0,178.7 496.0,178.7 H508.0 Q512.0,178.7 512.0,182.7 V310.0 Z" class="s0"/>
+<path d="M514.0,310.0 V149.3 Q514.0,145.3 518.0,145.3 H530.0 Q534.0,145.3 534.0,149.3 V310.0 Z" fill="url(#hs4)"/>
+<path d="M536.0,310.0 V145.2 Q536.0,141.2 540.0,141.2 H552.0 Q556.0,141.2 556.0,145.2 V310.0 Z" fill="url(#hs3)"/>
+<path d="M558.0,310.0 V249.8 Q558.0,245.8 562.0,245.8 H574.0 Q578.0,245.8 578.0,249.8 V310.0 Z" fill="url(#hs2)"/>
+<text x="645.0" y="328" font-size="12" text-anchor="middle" class="ink2">16K</text>
+<path d="M602.0,310.0 V191.7 Q602.0,187.7 606.0,187.7 H618.0 Q622.0,187.7 622.0,191.7 V310.0 Z" class="s0"/>
+<path d="M624.0,310.0 V163.9 Q624.0,159.9 628.0,159.9 H640.0 Q644.0,159.9 644.0,163.9 V310.0 Z" fill="url(#hs4)"/>
+<path d="M646.0,310.0 V165.7 Q646.0,161.7 650.0,161.7 H662.0 Q666.0,161.7 666.0,165.7 V310.0 Z" fill="url(#hs3)"/>
+<path d="M668.0,310.0 V257.9 Q668.0,253.9 672.0,253.9 H684.0 Q688.0,253.9 688.0,257.9 V310.0 Z" fill="url(#hs2)"/>
+<text x="755.0" y="328" font-size="12" text-anchor="middle" class="ink2">64K</text>
+<path d="M712.0,310.0 V183.7 Q712.0,179.7 716.0,179.7 H728.0 Q732.0,179.7 732.0,183.7 V310.0 Z" class="s0"/>
+<path d="M734.0,310.0 V166.3 Q734.0,162.3 738.0,162.3 H750.0 Q754.0,162.3 754.0,166.3 V310.0 Z" fill="url(#hs4)"/>
+<path d="M756.0,310.0 V154.6 Q756.0,150.6 760.0,150.6 H772.0 Q776.0,150.6 776.0,154.6 V310.0 Z" fill="url(#hs3)"/>
+<path d="M778.0,310.0 V262.9 Q778.0,258.9 782.0,258.9 H794.0 Q798.0,258.9 798.0,262.9 V310.0 Z" fill="url(#hs2)"/>
+<text x="645.0" y="346" font-size="11" text-anchor="middle" class="ink2">prompt tokens</text>
+<text x="890" y="74" font-size="14" font-weight="600" class="ink">Prefill (plain runs), tok/s</text>
+<line x1="890" x2="1220" y1="310.0" y2="310.0" class="grid" stroke-width="1"/>
+<text x="882" y="314.0" font-size="11" text-anchor="end" class="ink2">0</text>
+<line x1="890" x2="1220" y1="255.0" y2="255.0" class="grid" stroke-width="1"/>
+<text x="882" y="259.0" font-size="11" text-anchor="end" class="ink2">250</text>
+<line x1="890" x2="1220" y1="200.0" y2="200.0" class="grid" stroke-width="1"/>
+<text x="882" y="204.0" font-size="11" text-anchor="end" class="ink2">500</text>
+<line x1="890" x2="1220" y1="145.0" y2="145.0" class="grid" stroke-width="1"/>
+<text x="882" y="149.0" font-size="11" text-anchor="end" class="ink2">750</text>
+<line x1="890" x2="1220" y1="90.0" y2="90.0" class="grid" stroke-width="1"/>
+<text x="882" y="94.0" font-size="11" text-anchor="end" class="ink2">1,000</text>
+<text x="945.0" y="328" font-size="12" text-anchor="middle" class="ink2">2K</text>
+<path d="M902.0,310.0 V150.7 Q902.0,146.7 906.0,146.7 H918.0 Q922.0,146.7 922.0,150.7 V310.0 Z" class="s5"/>
+<path d="M924.0,310.0 V137.0 Q924.0,133.0 928.0,133.0 H940.0 Q944.0,133.0 944.0,137.0 V310.0 Z" class="s4"/>
+<path d="M946.0,310.0 V110.4 Q946.0,106.4 950.0,106.4 H962.0 Q966.0,106.4 966.0,110.4 V310.0 Z" class="s3"/>
+<path d="M968.0,310.0 V166.7 Q968.0,162.7 972.0,162.7 H984.0 Q988.0,162.7 988.0,166.7 V310.0 Z" class="s2"/>
+<text x="1055.0" y="328" font-size="12" text-anchor="middle" class="ink2">16K</text>
+<path d="M1012.0,310.0 V160.6 Q1012.0,156.6 1016.0,156.6 H1028.0 Q1032.0,156.6 1032.0,160.6 V310.0 Z" class="s5"/>
+<path d="M1034.0,310.0 V132.8 Q1034.0,128.8 1038.0,128.8 H1050.0 Q1054.0,128.8 1054.0,132.8 V310.0 Z" class="s4"/>
+<path d="M1056.0,310.0 V99.9 Q1056.0,95.9 1060.0,95.9 H1072.0 Q1076.0,95.9 1076.0,99.9 V310.0 Z" class="s3"/>
+<path d="M1078.0,310.0 V172.2 Q1078.0,168.2 1082.0,168.2 H1094.0 Q1098.0,168.2 1098.0,172.2 V310.0 Z" class="s2"/>
+<text x="1165.0" y="328" font-size="12" text-anchor="middle" class="ink2">64K</text>
+<path d="M1122.0,310.0 V164.7 Q1122.0,160.7 1126.0,160.7 H1138.0 Q1142.0,160.7 1142.0,164.7 V310.0 Z" class="s5"/>
+<path d="M1144.0,310.0 V130.0 Q1144.0,126.0 1148.0,126.0 H1160.0 Q1164.0,126.0 1164.0,130.0 V310.0 Z" class="s4"/>
+<path d="M1166.0,310.0 V107.5 Q1166.0,103.5 1170.0,103.5 H1182.0 Q1186.0,103.5 1186.0,107.5 V310.0 Z" class="s3"/>
+<path d="M1188.0,310.0 V178.3 Q1188.0,174.3 1192.0,174.3 H1204.0 Q1208.0,174.3 1208.0,178.3 V310.0 Z" class="s2"/>
+<text x="1055.0" y="346" font-size="11" text-anchor="middle" class="ink2">prompt tokens</text>
 </svg>
