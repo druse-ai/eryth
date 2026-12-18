@@ -208,5 +208,19 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+class TestServeStatusLines(unittest.TestCase):
+    """serve's status lines (here the "loading" line, written before the model is opened) follow --log-requests /
+    --no-log-requests, then ERYTH_LOG, then whether stderr is a terminal (it is a pipe here); --quiet turns them off."""
+
+    def test_gating(self):
+        for args, env, on in (((), "", False), ((), "1", True), ((), "0", False), (("--log-requests",), "0", True),
+                              (("--no-log-requests",), "1", False), (("--quiet",), "1", False),
+                              (("--quiet", "--log-requests"), "", True)):
+            r = run("serve", "--model", "/nonexistent", *args, env={"ERYTH_LOG": env})
+            self.assertNotEqual(r.returncode, 0, r)
+            self.assertEqual("] loading /nonexistent (ctx auto, kv 16)\n" in r.stderr, on, (args, env, r.stderr))
+            self.assertEqual(r.stdout, "", r)          # stdout is the protocol stream: never a status line
+
+
 if __name__ == "__main__":
     unittest.main()

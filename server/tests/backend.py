@@ -193,8 +193,8 @@ class Server:
                         ("--mtp", getattr(a, "mtp", None)), ("--mtp-weights", getattr(a, "mtp_weights", None))):
             if v is not None:
                 cmd += [flag, str(v)]
-        self.proc = subprocess.Popen(cmd, env=dict(os.environ), stderr=None if os.environ.get("ERYTH_TEST_LOG")
-                                     else subprocess.DEVNULL)
+        self.proc = subprocess.Popen(cmd, env=dict(os.environ), stderr=getattr(a, "stderr", None) or (
+                                     None if os.environ.get("ERYTH_TEST_LOG") else subprocess.DEVNULL))
         for _ in range(600):
             if self.proc.poll() is not None:
                 raise RuntimeError(f"eryth server exited {self.proc.returncode}")

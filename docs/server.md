@@ -11,6 +11,7 @@ The server runs the same binary's `serve` as its engine process and speaks [the 
 eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engine CMD] [--stats-log FILE]
              [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S]
              [--keep-alive S] [--spec N | --mtp K] [--mtp-weights FILE] [--exact-plain]
+             [--log-requests | --no-log-requests]
 ```
 
 It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
@@ -112,6 +113,24 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   - `prompt_n` (the tokens actually prefilled), `prompt_ms`, `predicted_n`, `predicted_ms` and `cache_n`;
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
+- **Status lines.** For a person watching, the server writes one short line per event to stderr: the engine ready
+  (load time, model, bits, context, KV bits, drafter), each request done (a counter, prompt tokens and how many came
+  from the cache, prefill and decode speed, the drafter's acceptance rate when it drafted, the finish reason or
+  `client gone` / `client not reading`, wall time), a client that leaves while queued or during prefill, and
+  requests refused or failed. The numbers are the reply's `usage` and `timings`.
+
+  ```
+  [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit 4-bit · ctx 285696 · kv 16 · mtp2
+  [20:51:07] #12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop · 0.8 s
+  [20:51:09] #13 prompt 16530 (cache 16384) prefill 2911 t/s · decode 40 @ 207.5 t/s · mtp2 acc 0.70 · client gone · 0.3 s
+  [20:51:10] #14 client gone while queued
+  [20:51:12] refused 400: temperature must be at least 0, got -1.0
+  ```
+
+  On when stderr is a terminal, off otherwise (tests, logs redirected to a file); `--log-requests` /
+  `--no-log-requests` decide, else `ERYTH_LOG=1` / `ERYTH_LOG=0`. When off, the engine's start is logged as before
+  (`engine ready: {info}`), and so are engine crashes and failed requests. The engine the server runs gets
+  `ERYTH_LOG=0`: its own per-generate lines would repeat the server's.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
   the protocol: 97 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
   state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
