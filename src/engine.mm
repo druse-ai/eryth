@@ -2019,7 +2019,7 @@ struct Engine {
       // K slices down to fvk_min); the partials then hold only C rows
       const int tg_goal = pverify ? fvk_tg : 16, kmin = pverify ? fvk_min : 256;
       const size_t prow = pverify ? (size_t)q.M : (size_t)CMAX;
-      while (ntile * ks < tg_goal && q.K / (ks * 2) >= kmin && (q.K / (ks * 2)) % kstep == 0 &&
+      while (ntile * ks < tg_goal && q.K / (ks * 2) >= (uint32_t)kmin && (q.K / (ks * 2)) % kstep == 0 &&
              (size_t)ks * 2 * prow * q.N * 4 <= PART_BYTES) ks *= 2;
       if (ks > 1 && (size_t)ks * prow * q.N * 4 > PART_BYTES) die("split-K partials exceed %zu bytes", PART_BYTES);
       q2.ks = ks;
