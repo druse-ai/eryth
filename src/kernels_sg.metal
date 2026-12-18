@@ -91,8 +91,9 @@ kernel void qmm2(QMM_ARGS) {
       }
     }
     device const uint* wp = Wp + k0 * BITS / 32;
-    if (WW % 4 == 0) for (int i = 0; i < WW; i += 4) { uint4 v = *(device const uint4*)(wp + i); wq[i] = v.x; wq[i + 1] = v.y; wq[i + 2] = v.z; wq[i + 3] = v.w; }
-    else if (WW % 2 == 0) for (int i = 0; i < WW; i += 2) { uint2 v = *(device const uint2*)(wp + i); wq[i] = v.x; wq[i + 1] = v.y; }
+    // weights are 4-byte aligned only (see ldw): packed loads
+    if (WW % 4 == 0) for (int i = 0; i < WW; i += 4) { packed_uint4 v = *(device const packed_uint4*)(wp + i); wq[i] = v.x; wq[i + 1] = v.y; wq[i + 2] = v.z; wq[i + 3] = v.w; }
+    else if (WW % 2 == 0) for (int i = 0; i < WW; i += 2) { packed_uint2 v = *(device const packed_uint2*)(wp + i); wq[i] = v.x; wq[i + 1] = v.y; }
     else for (int i = 0; i < WW; ++i) wq[i] = wp[i];
     s = float(Sp[(k0 + wc) / 64]); b = float(Bp[(k0 + wc) / 64]);
   };
