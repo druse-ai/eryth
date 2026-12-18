@@ -3,14 +3,13 @@
 What is planned for eryth, roughly in order. Every item keeps eryth's rule: greedy output stays exact unless an
 option says otherwise, and every published number comes with the commands and prompts to reproduce it.
 
-## Next release (0.2)
+## Shipped
 
-- One native binary: the OpenAI-compatible server is now Rust, linked into `eryth`. No Python at runtime.
-- Token streaming over SSE, with cancel on client disconnect.
-- Faster prefill on M5 Macs using the GPU's matrix units (Metal 4 tensor operations).
-- Faster decode kernels and multi-token prediction (MTP) speculative decoding, lossless.
-- `eryth tune`: per-chip tuning of kernel launch settings, verified exact before it is applied.
-- Benchmarks rerun on a public, hash-pinned prompt set on every supported machine.
+- 0.2.0: one native binary, with the OpenAI-compatible server in Rust; SSE token streaming with cancel on client
+  disconnect; prefill on Metal 4 tensor ops on M5 Macs; faster decode kernels; lossless MTP drafting; `eryth tune`.
+- 0.2.1: DFlash 2 drafting in the CLI, greedy and lossless.
+- 0.2.2: drafting by default, with output equal to plain greedy decoding; `eryth drafters` builds the drafter
+  weights. Benchmarks on the public, hash-pinned prompt set on three Macs.
 
 ## Serving
 
@@ -24,7 +23,7 @@ option says otherwise, and every published number comes with the commands and pr
 
 - Block-drafter (DFlash) speculative decoding for sampled output; greedy requests have it, lossless.
 - Faster long-prompt prefill and long-context decode.
-- Per-chip kernel search beyond launch settings.
+- Tune profiles for the measured Macs, and per-chip kernel search beyond launch settings.
 - Multi-Mac inference over Thunderbolt.
 
 ## Models
@@ -35,4 +34,5 @@ option says otherwise, and every published number comes with the commands and pr
 ## Quality of the project
 
 - CI on every pull request, including GPU exactness tests on real Macs.
-- Energy per token and thermal behavior recorded with benchmarks.
+- Benchmarks with at least 3 interleaved repeats per cell, medians and spread, `eryth server` over HTTP, and tokens
+  per joule; every script behind them in this repository.
