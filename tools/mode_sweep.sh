@@ -35,8 +35,12 @@ EOF
 fi
 
 echo "eryth: $(eryth --version 2>&1 | head -1)"
-echo "chip: $(sysctl -n machdep.cpu.brand_string), $(($(sysctl -n hw.memsize) / 1073741824)) GB, macOS $(sw_vers -productVersion)"
-echo "wired limit: $(sysctl -n iogpu.wired_limit_mb 2>/dev/null) MB, thermal: $(pmset -g therm 2>/dev/null | grep -o 'CPU_Speed_Limit.*' || echo n/a)"
+# The chip name alone is not a machine: the same chip ships with different CPU and GPU core counts.
+gpu=$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Total Number of Cores/{print $2; exit}')
+pc=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo ?); ec=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo ?)
+echo "machine: $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string), CPU ${pc}P+${ec}E, GPU ${gpu:-?} cores, $(($(sysctl -n hw.memsize) / 1073741824)) GB, macOS $(sw_vers -productVersion)"
+wl=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 0); [ "$wl" = 0 ] && wl="default" || wl="$wl MB"
+echo "wired limit: $wl, power: $(pmset -g batt 2>/dev/null | grep -o "'.*'" | tr -d "'" || echo ?), thermal: $(pmset -g therm 2>/dev/null | grep -o 'CPU_Speed_Limit.*' || echo n/a)"
 md=${M%/}
 echo "model: $(basename "$(dirname "$(dirname "$md")")" | sed 's/^models--//; s/--/\//') (snapshot $(basename "$md" | cut -c1-12))"
 echo
