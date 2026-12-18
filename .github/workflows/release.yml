@@ -35,6 +35,8 @@ jobs:
           [ "$py" = "$rs" ] || { echo "pyproject.toml $py != server-rs/Cargo.toml $rs"; exit 1; }
       - name: license notices match Cargo.lock
         run: python3 tools/crate_licenses.py --check
+      - name: server unit tests
+        run: cargo test --release --locked --manifest-path server-rs/Cargo.toml
       - run: uv build --build-constraints .github/build-constraints.txt --require-hashes
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:

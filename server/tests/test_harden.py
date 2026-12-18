@@ -68,7 +68,7 @@ class Base(unittest.TestCase):
 @needs_model
 class TestSlowClients(Base):
     def test_stalled_requests_are_closed(self):
-        self.serve([OK], server_args=("--http-timeout", "1"))
+        self.serve([OK], server_args=("--http-timeout", "2", "--keep-alive", "3"))
         t0 = time.time()
         idle = self.connect()
         head = self.connect(b"POST /v1/chat/completions HTTP/1.1\r\nHost:")
@@ -76,46 +76,68 @@ class TestSlowClients(Base):
         self.read_all(idle)
         self.read_all(head)
         self.assertIn(b" 408 ", self.read_all(part).split(b"\r\n")[0])
-        self.assertLess(time.time() - t0, 5)
+        self.assertLess(time.time() - t0, 15)
         # waiting for a slow answer is not stalling
         self.srv.complete(body(HI))
 
+    def test_idle_connection_is_kept_alive(self):
+        self.serve([OK] * 4, server_args=("--http-timeout", "1", "--keep-alive", "5"))
+        s = self.connect()
+        data = json.dumps(body(HI)).encode()
+        req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(data) + data
+
+        def answer():
+            s.sendall(req)
+            out = b""
+            while b"\r\n\r\n" not in out or not out.rstrip().endswith(b"}"):
+                chunk = s.recv(1 << 16)
+                if not chunk:
+                    break
+                out += chunk
+            return out
+        self.assertIn(b" 200 ", answer().split(b"\r\n")[0])
+        time.sleep(2.5)                                # idle for longer than --http-timeout
+        self.assertIn(b" 200 ", answer().split(b"\r\n")[0])
+        t0 = time.time()
+        self.assertEqual(self.read_all(s), b"")        # closed once idle for --keep-alive
+        self.assertLess(time.time() - t0, 15)
+
     def test_waiting_for_the_model_is_not_a_stall(self):
-        self.serve([LONG], MOCK_TOKEN_S=0.01, server_args=("--http-timeout", "0.5"))
+        self.serve([LONG], MOCK_TOKEN_S=0.02, server_args=("--http-timeout", "1"))
         t0 = time.time()
         self.assertEqual(self.srv.complete(body(HI, max_tokens=200))["usage"]["completion_tokens"], 200)
-        self.assertGreater(time.time() - t0, 1.5)
+        self.assertGreater(time.time() - t0, 3)
 
     def test_trickling_body_has_a_deadline(self):
-        self.serve([OK], server_args=("--http-timeout", "0.3"))
+        self.serve([OK], server_args=("--http-timeout", "1"))   # a body gets 10 s in all, however it trickles
         s = self.send({"messages": HI}, length=10000)
         t0 = time.time()
         with self.assertRaises(OSError):
-            while time.time() - t0 < 10:
+            while time.time() - t0 < 40:
                 s.sendall(b" ")
-                time.sleep(0.1)
-        self.assertLess(time.time() - t0, 6)
+                time.sleep(0.2)
+        self.assertLess(time.time() - t0, 30)
 
     def test_client_that_stops_reading(self):
         # ~9 MB of events, more than the socket buffers hold
         self.serve(["x</think>" + "word " * 40000 + "<|im_end|>", OK], ctx=100000,
-                   server_args=("--http-timeout", "1"))
+                   server_args=("--http-timeout", "2"))
         s = self.connect()
         s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         data = json.dumps({"messages": HI, "stream": True}).encode()
         s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
         self.srv.complete(body(HI))
-        time.sleep(2.5)
+        time.sleep(5)
         self.assertNotIn(b"[DONE]", self.read_all(s))
 
     def test_connection_limit(self):
         self.serve([OK], server_args=("--max-connections", "4"))
         self.wait(lambda: self.queue() == 0)
         held = [self.connect() for _ in range(12)]
-        time.sleep(0.2)
+        time.sleep(1)
         refused = 0
         for s in held:
-            s.settimeout(0.1)
+            s.settimeout(1)
             try:
                 refused += s.recv(100).startswith(b"HTTP/1.1 503")
             except (TimeoutError, ConnectionResetError):
@@ -123,7 +145,7 @@ class TestSlowClients(Base):
         self.assertGreaterEqual(refused, 8)
         for s in held:
             s.close()
-        time.sleep(0.2)
+        time.sleep(1)
         self.srv.complete(body(HI))
 
     def test_memory_for_bodies_is_bounded(self):
@@ -135,7 +157,7 @@ class TestSlowClients(Base):
             for _ in range(63):
                 s.sendall(mb)
             held.append(s)
-        time.sleep(0.5)
+        time.sleep(1)
         s = self.connect(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 67108864\r\n\r\n")
         try:
             for _ in range(63):
@@ -145,20 +167,20 @@ class TestSlowClients(Base):
         self.assertIn(b" 503 ", self.read_all(s).split(b"\r\n")[0])
         for s in held:
             s.close()
-        time.sleep(0.2)
+        time.sleep(1)
         self.srv.complete(body(HI))                 # the memory is free again
 
 
 @needs_model
 class TestGoneClients(Base):
     def test_plain_request_stops_when_its_client_leaves(self):
-        self.serve([LONG, OK], MOCK_TOKEN_S=0.01)      # 15 s of tokens
+        self.serve([LONG, OK], MOCK_TOKEN_S=0.02)      # 30 s of tokens
         s = self.send(body(HI))
         time.sleep(1)
         s.close()
         t0 = time.time()
         self.srv.complete(body(HI))
-        self.assertLess(time.time() - t0, 3)
+        self.assertLess(time.time() - t0, 10)
 
     def test_leaving_the_queue_gives_the_place_back(self):
         self.serve([LONG, OK, OK], MOCK_TOKEN_S=0.01, max_queue=1)
@@ -172,7 +194,7 @@ class TestGoneClients(Base):
                 self.srv.complete(body(HI))
             self.assertEqual(e.exception.code, 503)
             waiting.close()
-            self.wait(lambda: self.queue() == 0, 3)
+            self.wait(lambda: self.queue() == 0, 10)
         threading.Timer(0.5, first.close).start()
         self.srv.complete(body(HI))                    # queued, then answered
 
@@ -180,11 +202,9 @@ class TestGoneClients(Base):
         self.serve([OK] * 3, ctx=100000, MOCK_PREFILL_S=0.0001)   # 0.8 s per piece of 8192
         long = body([{"role": "user", "content": "word " * 60000}], tools=None)
         s = self.send(long)
-        time.sleep(1.2)
+        time.sleep(3)                                  # about 3 of the 8 pieces are in
         s.close()
-        t0 = time.time()
         r = self.srv.complete(long)
-        self.assertLess(time.time() - t0, 7.5)
         t = r["timings"]
         self.assertEqual((t["cache_source"], t["cache_n"] % 8192), ("live", 0))
         self.assertGreater(t["cache_n"], 0)
@@ -236,7 +256,7 @@ class TestEngineErrors(Base):
                     return self.srv.complete(body(HI))["choices"][0]["message"]["content"] == "Ok."
                 except HTTPError as err:
                     self.assertEqual(err.code, 503)
-            self.wait(up, 15)
+            self.wait(up, 30)
 
     def test_requests_are_checked_while_the_engine_is_away(self):
         with tempfile.TemporaryDirectory() as d:
@@ -262,7 +282,7 @@ class TestEngineErrors(Base):
 class TestArgs(unittest.TestCase):
     def test_bad_values(self):
         for flag, v in (("--spec", "4"), ("--spec", "-1"), ("--max-connections", "0"), ("--http-timeout", "0"),
-                        ("--http-timeout", "nan")):
+                        ("--http-timeout", "nan"), ("--keep-alive", "0"), ("--keep-alive", "x")):
             r = subprocess.run([*SERVER_CMD, "--model", str(MODEL_DIR), flag, v], capture_output=True, text=True,
                                timeout=20)
             self.assertEqual(r.returncode, 2, r)

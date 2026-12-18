@@ -10,7 +10,7 @@ The server runs the same binary's `serve` as its engine process and speaks [the 
 ```
 eryth server --model <snapshot dir> [--ctx auto] [--kv 8] [--port 8104] [--engine CMD] [--stats-log FILE]
              [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S]
-             [--spec N | --mtp K] [--mtp-weights FILE] [--exact-plain]
+             [--keep-alive S] [--spec N | --mtp K] [--mtp-weights FILE] [--exact-plain]
 ```
 
 It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
@@ -55,9 +55,11 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   port use the model. One client cannot block the others for long, though:
   - Bodies over 64 MB get 413. All bodies being read, waiting or worked on share 256 MB; beyond that, and with more
     than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused.
-  - `--http-timeout` (60 s) ends a connection that stalls: sending its headers or the next part of its body (408; the
-    whole body gets ten times as long), idle between requests, or not reading the reply. Waiting for the model is not
-    stalling.
+  - `--http-timeout` (60 s) ends a connection that stalls: sending the next part of its body (408; the whole body
+    gets ten times as long), or not reading the reply. Waiting for the model is not stalling.
+  - `--keep-alive` (300 s) ends a connection that has sent no new request for that long, or has not finished sending
+    a request's headers in that long. Clients that keep connections in a pool longer than this should expect the
+    server to close them.
   - A client that disconnects, streaming or not, gives its place in the queue back, or stops its request at the next
     token, or during prefill at the next 8,192 tokens (what is in stays usable for a retry).
 - **Streaming** (`stream: true`). OpenAI's chunk format: a role chunk, `reasoning_content` deltas while the model

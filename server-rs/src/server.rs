@@ -39,7 +39,7 @@ usage: eryth server --model DIR [--engine CMD] [--engine-args ARGS] [--engine-lo
                     [--kv {8,16}] [--host HOST] [--port PORT] [--model-id ID] [--snapshots K]
                     [--snapshot-gb GB] [--spec N] [--mtp K] [--mtp-weights FILE] [--exact-plain]
                     [--stats-log FILE] [--cache-generated] [--max-queue N] [--max-connections N]
-                    [--http-timeout S]
+                    [--http-timeout S] [--keep-alive S]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
 POST /v1/chat/completions, GET /v1/models, GET /health (503 until the engine has loaded).
@@ -70,7 +70,9 @@ options:
   --max-queue N       requests waiting beyond this get HTTP 503 (default 64)
   --max-connections N connections beyond this get HTTP 503 (default 256)
   --http-timeout S    close a connection that stalls this long while its request is read (or between requests), or
-                      while it should read our reply (default 60; waiting for the model does not count)";
+                      while it should read our reply (default 60; waiting for the model does not count)
+  --keep-alive S      close a connection that has sent no new request for this long, or has not finished sending
+                      a request's headers in this long (default 300)";
 
 /// request body bytes (a 1M-token prompt is ~4-8 MB of JSON)
 const MAX_BODY: usize = 64 << 20;
@@ -108,6 +110,8 @@ pub struct Args {
     pub max_queue: usize,
     pub max_connections: usize,
     pub http_timeout: f64,
+    /// --keep-alive: idle time between requests (and time for a request's headers) before a connection is closed
+    pub keep_alive: f64,
     /// /test/* endpoints for server/tests (the Python tests read the server's internals through them)
     pub test_hooks: bool,
     /// JSON-lines access to the chat formatting for server/tests, no HTTP, no engine
@@ -141,6 +145,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         max_queue: 64,
         max_connections: 256,
         http_timeout: 60.0,
+        keep_alive: 300.0,
         test_hooks: false,
         harness: false,
     };
@@ -217,6 +222,11 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 let v = val()?;
                 a.http_timeout =
                     v.parse().ok().filter(|s| (0.1..=86400.0).contains(s)).ok_or_else(|| bad("--http-timeout", &v))?;
+            }
+            "--keep-alive" => {
+                let v = val()?;
+                a.keep_alive =
+                    v.parse().ok().filter(|s| (0.1..=86400.0).contains(s)).ok_or_else(|| bad("--keep-alive", &v))?;
             }
             "--test-hooks" => a.test_hooks = true,
             "--harness" => a.harness = true,
@@ -378,6 +388,53 @@ pub struct Worker {
     engine_streams: Option<bool>,
 }
 
+/// The engine as next_job_with sees it.
+trait EngineUp {
+    fn up(&self) -> bool;
+    fn restart(&mut self) -> Result<(), String>;
+}
+
+impl EngineUp for Worker {
+    fn up(&self) -> bool {
+        self.ready
+    }
+    fn restart(&mut self) -> Result<(), String> {
+        self.restart_engine().map_err(|e| e.to_string())
+    }
+}
+
+/// Worker::next_job. A restart that is due comes before the next job, so a queue that never empties cannot put it
+/// off; between tries the jobs that arrive are taken (and answered 503).
+fn next_job_with<T>(
+    e: &mut impl EngineUp,
+    jobs: &mpsc::Receiver<T>,
+    retry: &mut Option<(Instant, Duration)>,
+    pauses: (Duration, Duration),
+) -> Option<T> {
+    loop {
+        if e.up() {
+            *retry = None;
+            return jobs.recv().ok();
+        }
+        let (due, pause) = *retry.get_or_insert_with(|| (Instant::now() + pauses.0, pauses.0));
+        if Instant::now() >= due {
+            let r = e.restart();
+            if r.is_err() || !e.up() {
+                let pause = (pause * 2).min(pauses.1);
+                let why = r.err().unwrap_or_else(|| "not ready".into());
+                log(&format!("engine failed to start: {why}; next try in {} s", pause.as_secs()));
+                *retry = Some((Instant::now() + pause, pause));
+            }
+            continue;
+        }
+        match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            Ok(job) => return Some(job),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 impl Worker {
     fn publish(&self) {
         let mut s = self.shared.status.lock().unwrap();
@@ -434,23 +491,7 @@ impl Worker {
     /// The next job. While the engine is down (it died and did not come back), keep trying to start it, with growing
     /// pauses; requests that arrive meanwhile are answered 503.
     fn next_job(&mut self, jobs: &mpsc::Receiver<Job>, retry: &mut Option<(Instant, Duration)>) -> Option<Job> {
-        loop {
-            if self.ready {
-                *retry = None;
-                return jobs.recv().ok();
-            }
-            let (due, pause) = *retry.get_or_insert_with(|| (Instant::now() + RESTART_PAUSE.0, RESTART_PAUSE.0));
-            match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(job) => return Some(job),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            if let Err(e) = self.restart_engine() {
-                let pause = (pause * 2).min(RESTART_PAUSE.1);
-                log(&format!("engine failed to start: {e}; next try in {} s", pause.as_secs()));
-                *retry = Some((Instant::now() + pause, pause));
-            }
-        }
+        next_job_with(self, jobs, retry, RESTART_PAUSE)
     }
 
     fn run(mut self, jobs: mpsc::Receiver<Job>) {
@@ -1270,6 +1311,7 @@ struct Http {
     mtp: i64,
     max_queue: usize,
     timeout: Duration,
+    keep_alive: Duration,
     /// BODY_BUDGET in steps of BODY_STEP
     budget: Arc<Semaphore>,
 }
@@ -1621,6 +1663,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
             mtp: a.mtp,
             max_queue: a.max_queue,
             timeout: Duration::from_secs_f64(a.http_timeout),
+            keep_alive: Duration::from_secs_f64(a.keep_alive),
             budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
         });
         let slots = Arc::new(Semaphore::new(a.max_connections));
@@ -1643,7 +1686,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
                     let http = http.clone();
                     tokio::spawn(async move {
                         let _slot = slot;
-                        let limit = http.timeout;
+                        let (limit, idle) = (http.timeout, http.keep_alive);
                         let stream = StallGuard { io: stream, limit, timer: None };
                         let svc = hyper::service::service_fn(move |req| {
                             let http = http.clone();
@@ -1651,7 +1694,8 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
                             .timer(hyper_util::rt::TokioTimer::new())
-                            .header_read_timeout(limit)
+                            // hyper's header timer also runs while a kept-alive connection waits for its next request
+                            .header_read_timeout(idle)
                             .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
                             .await;
                     });
@@ -1663,4 +1707,63 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     });
     kill_engine_group(&shared);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        up: bool,
+        tries: usize,
+        works: bool,
+    }
+    impl EngineUp for Fake {
+        fn up(&self) -> bool {
+            self.up
+        }
+        fn restart(&mut self) -> Result<(), String> {
+            self.tries += 1;
+            self.up = self.works;
+            if self.works { Ok(()) } else { Err("no".into()) }
+        }
+    }
+    const PAUSES: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+
+    #[test]
+    fn a_due_restart_comes_before_queued_jobs() {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..100 {
+            tx.send(i).unwrap();
+        }
+        let mut e = Fake { up: false, tries: 0, works: true };
+        let mut retry = Some((Instant::now() - Duration::from_millis(1), PAUSES.0));
+        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(0));
+        assert_eq!((e.tries, e.up, retry), (1, true, None));
+    }
+
+    #[test]
+    fn jobs_are_taken_until_the_restart_is_due() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(7).unwrap();
+        let mut e = Fake { up: false, tries: 0, works: true };
+        let mut retry = None;
+        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(7));
+        assert_eq!(e.tries, 0);
+    }
+
+    #[test]
+    fn a_failed_restart_waits_twice_as_long() {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..3 {
+            tx.send(i).unwrap();
+        }
+        let mut e = Fake { up: false, tries: 0, works: false };
+        let mut retry = Some((Instant::now() - Duration::from_millis(1), Duration::from_secs(40)));
+        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(0));
+        assert_eq!(e.tries, 1);
+        let (due, pause) = retry.unwrap();
+        assert_eq!(pause, PAUSES.1);
+        assert!(due > Instant::now() + Duration::from_secs(50));
+    }
 }
