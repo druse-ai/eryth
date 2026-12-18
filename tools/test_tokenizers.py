@@ -14,6 +14,7 @@ tokens, so no model files are needed. When server/setup.sh has fetched the real 
 server/.scratch/model, ids on it are compared too.
 """
 import collections
+import faulthandler
 import json
 import os
 import re
@@ -27,6 +28,9 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # version -> its hashed requirements file. 0.23.3 = server/requirements.txt; 1.0.0 = the first release without encode.
+# Bounds, so a hang fails with output instead of running into the CI job's limit: one tool run, one uv step, and one
+# test (setUpClass counts as one), after which faulthandler prints every thread's stack and exits.
+RUN_TIMEOUT, UV_TIMEOUT, TEST_TIMEOUT = 120, 300, 600
 VERSIONS = {"0.23.3": "server/requirements.txt", "1.0.0": "tools/ci/tokenizers-1.txt"}
 QWEN = os.path.join(ROOT, "server", ".scratch", "model", "tokenizer.json")
 QWEN_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
@@ -185,6 +189,8 @@ def driver_snippets():
 class Tokenizers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        faulthandler.dump_traceback_later(TEST_TIMEOUT, exit=True)
+        cls.addClassCleanup(faulthandler.cancel_dump_traceback_later)
         cls.uv = shutil.which("uv")
         if not cls.uv:
             raise AssertionError("tools/test_tokenizers.py needs uv on PATH")   # fail, never skip
@@ -196,7 +202,7 @@ class Tokenizers(unittest.TestCase):
             for cmd in ([cls.uv, "venv", "-q", "--python", "3.12", venv],
                         [cls.uv, "pip", "install", "-q", "--python", os.path.join(venv, "bin", "python"),
                          "--require-hashes", "-r", os.path.join(ROOT, req)]):
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=UV_TIMEOUT)
                 if r.returncode:
                     raise AssertionError(f"tokenizers {v}: {' '.join(cmd)}\n{r.stdout}{r.stderr}")
             cls.python[v] = os.path.join(venv, "bin", "python")
@@ -209,14 +215,19 @@ class Tokenizers(unittest.TestCase):
         with open(cls.src, "w") as f:
             f.write(SRC * 40)
 
+    def setUp(self):
+        faulthandler.dump_traceback_later(TEST_TIMEOUT, exit=True)   # replaces setUpClass's timer
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+
     def py(self, version, *args, log=None):
         """Runs a tool under one tokenizers version; on failure shows its output and, if given, the log it wrote."""
         try:
-            r = subprocess.run([self.python[version], *args], cwd=ROOT, capture_output=True, text=True, timeout=300)
+            r = subprocess.run([self.python[version], *args], cwd=ROOT, capture_output=True, text=True,
+                               timeout=RUN_TIMEOUT)
             code, out, err = r.returncode, r.stdout, r.stderr
         except subprocess.TimeoutExpired as e:
             text = lambda x: x.decode(errors="replace") if isinstance(x, bytes) else x or ""   # bytes despite text=True
-            code, out, err = "timeout after 300 s", text(e.stdout), text(e.stderr)
+            code, out, err = f"timeout after {RUN_TIMEOUT} s", text(e.stdout), text(e.stderr)
         if code != 0:
             shown = f"\n--- {log}:\n{read(log) if os.path.exists(log) else '(not written)'}" if log else ""
             self.fail(f"tokenizers {version}: exit {code}: {' '.join(args)[:200]}\n{out}{err}{shown}")
