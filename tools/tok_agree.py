@@ -28,6 +28,8 @@ def main():
     if a.tokenizer:
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(a.tokenizer)
+        if not hasattr(tok, "encode"):  # tokenizers 1.x encodes with compile()
+            tok = tok.compile()
     ref = read(a.ref, tok)
     labels = a.labels.split(",") if a.labels else [os.path.basename(c) for c in a.cand]
     for lab, c in zip(labels, a.cand):

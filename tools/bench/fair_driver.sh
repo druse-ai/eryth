@@ -166,7 +166,7 @@ for step in ${*:-$STEPS_DEFAULT}; do
     streams)
       for d in 2048 16384; do recmodes 256 $d $((d + 512)) nospec; done
       for f in "$OUT"/streams/*-g256_*.txt; do
-        "$PY" -c 'import sys; from tokenizers import Tokenizer; t=Tokenizer.from_file(sys.argv[1]); s=open(sys.argv[2]).read(); ids=t.encode(s, add_special_tokens=False).ids; ok=t.decode(ids, skip_special_tokens=False)==s; open(sys.argv[3],"w").write("\n".join(map(str,ids))+"\n"); print(sys.argv[2].split("/")[-1], len(ids), "roundtrip ok" if ok else "ROUNDTRIP MISMATCH")' \
+        "$PY" -c 'import sys; from tokenizers import Tokenizer; t=Tokenizer.from_file(sys.argv[1]); t=t if hasattr(t, "encode") else t.compile(); s=open(sys.argv[2]).read(); ids=t.encode(s, add_special_tokens=False).ids; ok=t.decode(ids, skip_special_tokens=False)==s; open(sys.argv[3],"w").write("\n".join(map(str,ids))+"\n"); print(sys.argv[2].split("/")[-1], len(ids), "roundtrip ok" if ok else "ROUNDTRIP MISMATCH")' \
           "$M/tokenizer.json" "$f" "${f%.txt}.ids" | tee -a "$OUT/driver.log"
       done ;;
     exact)
@@ -180,7 +180,7 @@ for step in ${*:-$STEPS_DEFAULT}; do
       row eryth-g256-65536 ./build/eryth --model "$M" --ids "$P/ids_65536.txt" --gen 256 ${NSG:+--nsg $NSG} --ctx 66048 --kv 16 \
         --warmup 1024 --out "$OUT/streams/eryth-g256_65536.ids" --quiet --results - --tag "$TAG-eryth-g256"
       for f in "$OUT"/streams/*-exact*-g256_*.txt; do
-        "$PY" -c 'import sys; from tokenizers import Tokenizer; t=Tokenizer.from_file(sys.argv[1]); s=open(sys.argv[2]).read(); ids=t.encode(s, add_special_tokens=False).ids; ok=t.decode(ids, skip_special_tokens=False)==s; open(sys.argv[3],"w").write("\n".join(map(str,ids))+"\n"); print(sys.argv[2].split("/")[-1], len(ids), "roundtrip ok" if ok else "ROUNDTRIP MISMATCH")' \
+        "$PY" -c 'import sys; from tokenizers import Tokenizer; t=Tokenizer.from_file(sys.argv[1]); t=t if hasattr(t, "encode") else t.compile(); s=open(sys.argv[2]).read(); ids=t.encode(s, add_special_tokens=False).ids; ok=t.decode(ids, skip_special_tokens=False)==s; open(sys.argv[3],"w").write("\n".join(map(str,ids))+"\n"); print(sys.argv[2].split("/")[-1], len(ids), "roundtrip ok" if ok else "ROUNDTRIP MISMATCH")' \
           "$M/tokenizer.json" "$f" "${f%.txt}.ids" | tee -a "$OUT/driver.log"
       done ;;
     cli) for d in 2048 16384 65536; do climodes $d; done ;;

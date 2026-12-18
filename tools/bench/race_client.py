@@ -73,6 +73,13 @@ def rss_sampler(pid, out, stop):
         stop.wait(0.5)
 
 
+def load_tokenizer(path):
+    """tokenizer.json through `tokenizers`: 0.x encodes with the Tokenizer itself, 1.x with Tokenizer.compile()."""
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(path)
+    return tok if hasattr(tok, "encode") else tok.compile()
+
+
 def matched_prefix(tok, ref_ids, text):
     n = 0
     for k in range(1, len(ref_ids) + 1):
@@ -164,8 +171,7 @@ def main():
     n_gen = (usage or {}).get("completion_tokens")
     tokens_from = "usage"
     if not n_gen and a.tokenizer:
-        from tokenizers import Tokenizer
-        n_gen = len(Tokenizer.from_file(a.tokenizer).encode(text, add_special_tokens=False).ids)
+        n_gen = len(load_tokenizer(a.tokenizer).encode(text, add_special_tokens=False).ids)
         tokens_from = "re-encoded text"
     n_prompt = len(ids)
     if a.chat_user and (usage or {}).get("prompt_tokens"):
@@ -210,8 +216,7 @@ def main():
     if a.out:
         open(a.out, "w").write(text)
     if a.tokenizer:
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(a.tokenizer)
+        tok = load_tokenizer(a.tokenizer)
         for key, path in (("tokens_matched_vs_mlxvlm", a.ref), ("tokens_matched_vs_eryth", a.ref2)):
             if path and os.path.exists(path):
                 ref = [int(x) for x in open(path).read().split()]
