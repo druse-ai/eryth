@@ -1,5 +1,5 @@
 // Qwen4-35B-A3B decode/verify kernels (MLX affine quant, group 64, 4- or 8-bit).
-// Compiled at runtime by engine.mm with -D MODEL_BITS=<4|8> -D NSG=<simdgroups per matvec TG>.
+// Compiled at runtime by the engine with -D MODEL_BITS=<4|8> -D NSG=<simdgroups per matvec TG>.
 // Every kernel takes NT (tokens in the pass, 1..8) as a template parameter; per-token arithmetic
 // does not depend on NT, so a verify pass reproduces sequential decode.
 // Rounding: the reference (mlx-vlm) keeps activations in bf16 between ops; rb() marks those points.
@@ -8,7 +8,7 @@ using namespace metal;
 #ifndef ERYTH_TILE
 #define ERYTH_TILE 0  // TILE mode (DX & 0x1000000 / 0x2000000) and the certified head: off in normal builds (-DERYTH_TILE=1)
 #endif
-#if NAX  // Metal 4 tensor ops (neural accelerators, M5 and later); compiled into a separate library by engine.mm
+#if NAX  // Metal 4 tensor ops (neural accelerators, M5 and later); compiled into a separate library by the engine
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
@@ -26,7 +26,7 @@ using namespace mpp::tensor_ops;
 #ifndef PUNIQ
 #define PUNIQ 0
 #endif
-// fast mode, lossy (engine.mm ecap, --fast-ecap): in a pass of NT > 1 rows, an expert that only one row t >= 1
+// fast mode, lossy (engine: ecap, --fast-ecap): in a pass of NT > 1 rows, an expert that only one row t >= 1
 // picked, with renormalised weight below ECAP / 1000, is dropped from that row (its other weights renormalised), so
 // its weights are not read for that pass. Row 0 (the token after the last accepted one) is never changed.
 #ifndef ECAP
@@ -113,7 +113,7 @@ template <int BITS> inline float qdot16(thread const uint* w, thread const float
   }
   return a;
 }
-// MVH (engine.mm mvh, --fast-mvh): for NT > 1 the integer-to-float conversion of the masked weight words is done
+// MVH (engine: mvh, --fast-mvh): for NT > 1 the integer-to-float conversion of the masked weight words is done
 // once per weight chunk instead of once per token row; qdot16f then runs the same fma chain on the same values, so
 // every output is bit-identical to qdot16's
 #ifndef MVH
@@ -497,7 +497,7 @@ struct XHC {
 #ifndef HSPLIT
 #define HSPLIT 4   // simdgroups per stream in hc_pre (each takes 1/HSPLIT of the stream's 2048 columns)
 #endif
-// Row split (grid y > 1, engine.mm rsplit): threadgroup row y takes token rows y*NT.., so an NT-row pass runs as
+// Row split (grid y > 1, engine: rsplit): threadgroup row y takes token rows y*NT.., so an NT-row pass runs as
 // nt/NT parallel groups of the NT-row kernel; every row's arithmetic is the same, only addresses move.
 #if ERYTH_TILE
 // TILE mode loader: x = rb(h * rinv[t] * mult) for 16 consecutive columns of one stream (as XHC, any NT)
@@ -1235,7 +1235,7 @@ template <int NT> inline void route_tg(device const float* logits, threadgroup R
   }
 #endif
 #if PUNIQ
-  // PUNIQ (engine.mm puniq): the same sorted unique list built in parallel (expert flags, then a prefix sum over
+  // PUNIQ (engine: puniq): the same sorted unique list built in parallel (expert flags, then a prefix sum over
   // the 256 ids) instead of one thread's insertion sort of NT * 8 ids
   if (NT > 1) {  // thread tid owns expert ids b0..b1-1 and looks each up among the NT * 8 picks
     const uint nth = nsg * 32, ch = (NE + nth - 1) / nth;
@@ -2268,7 +2268,7 @@ kernel void argmax_final(ARGMAX_ARGS) {
 }
 
 #if FHEAD
-// fast mode, approximate head (engine.mm fhead, --fast-head): lm_headq (lm_head on an FHB-bit copy of the head made
+// fast mode, approximate head (engine: fhead, --fast-head): lm_headq (lm_head on an FHB-bit copy of the head made
 // at load) scores every vocab row; head_rescore then takes, per token row, the ids whose approximate logit is within
 // delta of the approximate maximum (at most FHCAP; delta halves until they fit), computes their exact logits with
 // the same mv arithmetic as lm_head (so the same values), and picks the first maximum among them. The result equals
@@ -2350,7 +2350,7 @@ kernel void head_rescore(device const bfloat* X [[buffer(0)]], device const uint
   }
 }
 #if ERYTH_TILE  // certified head (--fast-head 2): exact but every vocab row is a candidate in practice
-// Certified head (engine.mm fhead 2, exact): the same pre-head, but the candidate set is derived from a bound
+// Certified head (engine: fhead 2, exact): the same pre-head, but the candidate set is derived from a bound
 // instead of a delta. For vocab row i, the exact logit before rounding, e_i = x . W_i, and the pre-head's a_i = x . Wq_i
 // differ by x . (W_i - Wq_i) plus both dot products' float rounding; cerr[i] (fhead_build, float64, rounded up)
 // = ||W_i - Wq_i||_2 + 3e-4 * (||W_i||_abs + ||Wq_i||_abs), where ||.||_abs is the 2-norm of the per-element sums
@@ -2450,7 +2450,7 @@ kernel void head_cert(device const bfloat* X [[buffer(0)]], device const uint* W
 #endif  // ERYTH_TILE (certified head)
 #endif
 
-// fast mode (engine.mm encode_verify_p, QW_FASTHEAD=1): argmax of each fp32 logits row written by the batched head
+// fast mode (engine: encode_verify_p, QW_FASTHEAD=1): argmax of each fp32 logits row written by the batched head
 // (qmm_f), first maximum as argmax_final; one threadgroup of 1024 per row
 kernel void argmax_rows(device const float* lg [[buffer(0)]], device int* out [[buffer(1)]], constant uint& vocab [[buffer(2)]],
                         uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -2964,7 +2964,7 @@ kernel void ksum_p(device const float* P [[buffer(0)]], device bfloat* Y [[buffe
   else Y[o] = bfloat(v);
 }
 
-// fast verify (engine.mm encode_verify_p): SwiGLU of the shared expert from fp32 gate and up rows written by two
+// fast verify (engine: encode_verify_p): SwiGLU of the shared expert from fp32 gate and up rows written by two
 // split-K matmuls (G row m: gate in columns 0..N-1, up in N..2N-1), as qmm EM 2's epilogue
 kernel void swiglu_p(device const float* G [[buffer(0)]], device bfloat* Y [[buffer(1)]], constant QP& Q [[buffer(2)]],
                      uint gid [[thread_position_in_grid]]) {
