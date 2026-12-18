@@ -1,7 +1,5 @@
 # Server
 
-## Server (OpenAI API)
-
 `eryth server` is an OpenAI-compatible chat server in front of `eryth serve`. It is written in Rust (`server-rs/`:
 hyper on a single-threaded tokio runtime, minijinja for the chat template, Hugging Face's `tokenizers` crate) and
 `build.sh` links it into the `eryth` binary, so the engine and the server ship as one native file with no Python.
@@ -13,9 +11,6 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
              [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S] [--keep-alive S]
              [--log-requests | --no-log-requests]
 ```
-
-It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same answers on the real engine
-(below) and passing the same tests.
 
 - **Endpoints.**
   - `POST /v1/chat/completions`, streaming or not.
@@ -60,9 +55,8 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
     than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused.
   - `--http-timeout` (60 s) ends a connection that stalls: sending the next part of its body (408; the whole body
     gets ten times as long), or not reading the reply. Waiting for the model is not stalling.
-  - `--keep-alive` (300 s) ends a connection that has sent no new request for that long, or has not finished sending
-    a request's headers in that long. Clients that keep connections in a pool longer than this should expect the
-    server to close them.
+  - `--keep-alive` (300 s) ends a connection that has sent no new request, or not finished a request's headers, in
+    that long. Clients that pool connections longer should expect the server to close them.
   - A client that disconnects, streaming or not, gives its place in the queue back, or stops its request at the next
     token, or during prefill at the next 8,192 tokens (what is in stays usable for a retry).
 - **Streaming** (`stream: true`). OpenAI's chunk format: a role chunk, `reasoning_content` deltas while the model
@@ -70,15 +64,15 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   sent as content), a chunk with `finish_reason`, with `stream_options.include_usage` a chunk with `usage`, then
   `timings` on the last chunk (plus `engine_streamed`, `ttft_ms`, `stream_per_second`, `stream_deltas`,
   `cancelled`) and `[DONE]`.
-  - The engine speaks protocol v1 (eryth 0.2.0): `generate` with `stream` sends each decoded token as its pass
-    completes, and `cancel` stops it. The server reads the engine's `info` (`"stream": true` or `"protocol": 1`)
-    and otherwise finds out from the first streamed reply.
+  - The engine speaks protocol v1: `generate` with `stream` sends each decoded token as its pass completes, and
+    `cancel` stops it. The server learns this from the engine's `info` (`"stream": true` or `"protocol": 1`)
+    or else from the first streamed reply.
   - Text is detokenized incrementally without splitting UTF-8 characters, and held back while it could still
     become a stop string or a tag. The deltas add up to the non-streaming answer. A stop string stops the engine
     early, and a client that stops reading stops generation at the next token with the engine's `cancel`.
-  - With a v0 engine (eryth 0.1, through `--engine`), `stream: true` still gets a valid event stream, but all deltas
-    arrive together after generation ends; `engine_streamed` is false and `ttft_ms` and `stream_per_second` are null
-    (they would only time the server's own parsing), and a stop string or a disconnect cannot stop it early.
+  - With a v0 engine (through `--engine`), `stream: true` still gets a valid event stream, but all deltas arrive
+    together after generation ends (`engine_streamed` false, `ttft_ms` and `stream_per_second` null), and a stop
+    string or a disconnect cannot stop it early.
   - The 200 and the event-stream headers go out with the first generated token (or with the final reply), so an
     error before the first token is a plain JSON error with its status; a later one is an `error` event.
   - One known difference from the non-streaming parse: a malformed tool call after earlier ones were already sent
@@ -126,15 +120,13 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   ```
   [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit (balanced) 4-bit · ctx 240640 · kv 16 · mtp2
   [20:51:07] #12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop · 0.8 s
-  [20:51:09] #13 prompt 16530 (cache 16384) prefill 2911 t/s · decode 40 @ 207.5 t/s · mtp2 acc 0.70 · client gone · 0.3 s
   [20:51:10] #14 client gone while queued
   [20:51:12] refused 400: temperature must be at least 0, got -1.0
   ```
 
-  On when stderr is a terminal, off otherwise (tests, logs redirected to a file); `--log-requests` /
-  `--no-log-requests` decide, else `ERYTH_LOG=1` / `ERYTH_LOG=0`. When off, the engine's start is logged as before
-  (`engine ready: {info}`), and so are engine crashes and failed requests. The engine the server runs gets
-  `ERYTH_LOG=0`: its own per-generate lines would repeat the server's.
+  On when stderr is a terminal, off otherwise; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1` /
+  `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
+  logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
   the protocol: 97 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
   state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
@@ -143,27 +135,5 @@ It replaced the Python server of eryth 0.1 (removed in 0.2.0), giving the same a
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
   `tests/ref.json` holds the transformers renderings and token ids the template tests compare against.
 
-### Rust vs the 0.1 Python server on the real engine
-
-On a MacBook Pro M4 Pro (14-core CPU, 20-core GPU, 48 GB), the same engine and weights (4-bit, `--ctx auto` =
-285,696 tokens) behind each server in turn, driven by `server/chat_check.py --stream`: the same greedy answers
-(reasoning, content, tool calls) for all six requests, the same cache hits, and the streamed turn equal to the plain
-one. Server overhead per request, Rust vs Python (ms; rows and machine state in
-`server/results/m4pro-2026-12-16/`). These runs predate exact caching: turns 2 and 3 reused the
-live state with the generated reply, as `--cache-generated` does now. Streaming numbers come from the `engine-v1`
-run, whose v1 engine was built outside this branch.
-
-| request | prompt | cache | render + tokenize | wall minus engine time |
-|---|---|---|---|---|
-| tool-call turn 1 | 1,210 | none | 1.7 vs 3.2 | 6.3 vs 8.9 |
-| turn 2 (tool result) | 1,275 | live, 1,253 | 1.6 vs 2.8 | 3.6 vs 5.2 |
-| turn 3 (user) | 1,350 | live, 1,328 | 0.8 vs 1.0 | 2.7 vs 3.5 |
-| thinking off | 39 | none | 0.0 vs 0.2 | 3.3 vs 3.8 |
-| its retry | 39 | snapshot, 39 | 0.0 vs 0.1 | 0.8 vs 1.1 |
-| turn 1 streamed | 1,210 | snapshot, 1,210 | 0.7 vs 0.9 | 2.4 vs 3.6 |
-
-On long prompts (mock engine, this Mac) render + tokenize of a 139K-token agent history takes 90 ms in Rust and
-161 ms in Python.
-
-The binary: `eryth` with the server is 4.9 MB stripped (the engine alone 0.4 MB); `cargo build` with opt-level "s"
-(3.5 MB standalone server vs 4.1 MB at opt-level 3, ~8% slower render + tokenize). The wheel is 1.9 MB.
+The `eryth` binary with the server is 4.9 MB stripped (`ERYTH_STRIP=1 ./build.sh`; about 7 MB unstripped); the
+server is built with opt-level "s". The wheel is 1.9 MB.
