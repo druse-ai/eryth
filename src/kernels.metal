@@ -36,33 +36,98 @@ using namespace mpp::tensor_ops;
 #define FHEAD 0
 #endif
 
-#define HID 2048
-#define NHC 4
-#define HCD 8192
-#define LR 256
-#define PROJW 260
-#define NE 256
-#define TOPK 8
-#define FFN 512
-#define DK 128
-#define NVH 32
-#define KEYD 2048
-#define VALD 4096
-#define CONVD 8192
-#define NQH 16
-#define NKV 2
-#define HD 256
-#define QPD 8192
-#define IH 4
-#define IHD 128
-#define CR 4
-#define BTOPK 512
-#define BUDGET 2048
+// The model's shapes. engine.mm passes every one of them from the model's config.json (struct Shape, under the same
+// names); the defaults are Qwen4-35B-A3B's, for the offline compile (build.sh) and the model-free self-tests.
+#ifndef HID
+#define HID 2048      // hidden_size
+#endif
+#ifndef NHC
+#define NHC 4         // hyper-connection streams (hc_count)
+#endif
+#ifndef LR
+#define LR 256        // hc_lowrank
+#endif
+#ifndef NE
+#define NE 256        // experts
+#endif
+#ifndef TOPK
+#define TOPK 8        // experts per token
+#endif
+#ifndef FFN
+#define FFN 512       // expert (and shared expert) intermediate size
+#endif
+#ifndef DK
+#define DK 128        // gated delta net: key head dim
+#endif
+#ifndef DV
+#define DV 128        // value head dim
+#endif
+#ifndef NKH
+#define NKH 16        // key heads
+#endif
+#ifndef NVH
+#define NVH 32        // value heads
+#endif
+#ifndef CONVK
+#define CONVK 4       // causal conv kernel
+#endif
+#ifndef NQH
+#define NQH 16        // attention: query heads
+#endif
+#ifndef NKV
+#define NKV 2         // KV heads
+#endif
+#ifndef HD
+#define HD 256        // head dim
+#endif
+#ifndef IH
+#define IH 4          // indexer heads
+#endif
+#ifndef IHD
+#define IHD 128       // indexer head dim
+#endif
+#ifndef CR
+#define CR 4          // keys per indexer block
+#endif
+#ifndef BUDGET
+#define BUDGET 2048   // keys attended (indexer budget)
+#endif
+#ifndef HCD
+#define HCD (NHC * HID)
+#endif
+#ifndef PROJW
+#define PROJW (LR + NHC)
+#endif
+#ifndef KEYD
+#define KEYD (NKH * DK)
+#endif
+#ifndef VALD
+#define VALD (NVH * DV)
+#endif
+#ifndef CONVD
+#define CONVD (2 * KEYD + VALD)
+#endif
+#ifndef QPD
+#define QPD (2 * NQH * HD)
+#endif
+#ifndef BTOPK
+#define BTOPK (BUDGET / CR)
+#endif
+// Values the kernels' thread layouts and per-lane arrays were written for. engine.mm (shape_unsupported) refuses a
+// config.json that breaks one with a clear message before it compiles this file; these catch a direct compile.
+static_assert(HID == 2048 && NHC == 4, "ple_mix, ple_a_p, ple_b_p, mtp_in (8 columns per thread of 1024), sq[4] arrays");
+static_assert(LR == 256, "hc_post: 16 lanes of 16 columns");
+static_assert(NE == 256 && TOPK == 8, "route_tg, route1, route_p: 8 router logits per lane; struct Route");
+static_assert(FFN == 512, "moe_down: one 16-column chunk per lane");
+static_assert(DK == 128 && DV == 128 && NVH % NKH == 0, "delta_step, gnorm: 8 lanes x 16 keys, 4 values per lane");
+static_assert(CONVK == 4, "delta_in, dconv_p: four conv taps");
+static_assert(HD == 256 && NQH == 8 * NKV && NQH * HD == VALD, "attn_prep, attn_decode, attn_combine, out_inject");
+static_assert(IH == 4 && IHD == 128 && CR == 4 && BUDGET == 2048, "attn_prep, idx_score, idx_topk");
 #ifndef KS
 #define KS 64
 #endif
 #define NSPLIT ((BUDGET + CR + KS - 1) / KS)
-#define EPS 1e-6f
+#define EPS 1e-6f      // rms_norm_eps
 // simdgroups per moe_gate_up threadgroup: each threadgroup routes for itself, so fewer, larger groups
 #ifndef GUSG
 #define GUSG 4
@@ -70,11 +135,13 @@ using namespace mpp::tensor_ops;
 #ifndef GUR
 #define GUR 2    // rows (of gate and of up) per simdgroup in moe_gate_up (QW_GUR; a row's arithmetic does not depend on it)
 #endif
-#define SSQS 512
+#ifndef SSQS
+#define SSQS 512  // stride of the per-threadgroup sum-of-squares partials of H, per (token, stream)
+#endif
 #ifndef MDSG
 #define MDSG 8   // simdgroups per moe_down threadgroup (split the experts)
 #endif
-#define OSG 4    // simdgroups per out_inject threadgroup (split K)  // stride of the per-threadgroup sum-of-squares partials of H, per (token, stream)
+#define OSG 4    // simdgroups per out_inject threadgroup (split K)
 
 struct StepP {
   int pos0;     // position of token 0 of this pass
@@ -478,7 +545,7 @@ template <int BITS, int NT> kernel void embed(EMBED_ARGS) {
   if (sg == 0 && lane == 0) {
     float a = 0.f;
     for (int i = 0; i < 8; ++i) a += part[i];
-    for (int s = 0; s < NHC; ++s) ssq[(t * 4 + s) * SSQS + d / 256] = a;
+    for (int s = 0; s < NHC; ++s) ssq[(t * NHC + s) * SSQS + d / 256] = a;
   }
 }
 
@@ -530,13 +597,13 @@ inline void hc_pre_tile(device const bfloat* H, device const float* mult, device
     float a = 0.f;
     if (npart && npart <= SSQS) {
       float pv[SSQS / 32];
-      for (uint j = 0; j < SSQS / 32; ++j) pv[j] = lane + 32 * j < npart ? ssq[(t * 4 + s) * SSQS + lane + 32 * j] : 0.f;
+      for (uint j = 0; j < SSQS / 32; ++j) pv[j] = lane + 32 * j < npart ? ssq[(t * NHC + s) * SSQS + lane + 32 * j] : 0.f;
       for (uint j = 0; j < SSQS / 32; ++j) if (lane + 32 * j < npart) a += pv[j];
-    } else if (npart) for (uint k = lane; k < npart; k += 32) a += ssq[(t * 4 + s) * SSQS + k];
+    } else if (npart) for (uint k = lane; k < npart; k += 32) a += ssq[(t * NHC + s) * SSQS + k];
     else for (uint k = lane; k < HID; k += 32) { float v = float(H[t * HCD + s * HID + k]); a += v * v; }
     xl.r[t] = rsqrt(simd_sum(a) / float(HID) + EPS);
   }
-  if (tg == 0 && part == 0 && lane == 0) for (int t = 0; t < NT; ++t) rinv_out[t * 4 + s] = xl.r[t];
+  if (tg == 0 && part == 0 && lane == 0) for (int t = 0; t < NT; ++t) rinv_out[t * NHC + s] = xl.r[t];
   const uint nvalid = min(8u, nrows - row0);
   constexpr uint KP = HID / HSPLIT;
   const uint wpr = HCD * BITS / 32, G = HCD / 64;
@@ -566,7 +633,7 @@ template <int BITS, int NT> kernel void hc_pre(HCPRE_ARGS) {
   const uint tg = tg2.x;
   if (tg2.y) {
     const uint t0 = tg2.y * NT;
-    H += t0 * HCD; ssq += t0 * 4 * SSQS; rinv_out += t0 * 4; proj += t0 * PROJW; hcx += t0 * PROJW;
+    H += t0 * HCD; ssq += t0 * NHC * SSQS; rinv_out += t0 * NHC; proj += t0 * PROJW; hcx += t0 * PROJW;
   }
 #if ERYTH_TILE && (DX & 0x1000000)
   {
@@ -604,15 +671,15 @@ template <int BITS, int NT> kernel void hc_pre(HCPRE_ARGS) {
     if (npart && npart <= SSQS) {
       // same terms in the same order as the loop below, but all 16 loads in flight at once
       float pv[SSQS / 32];
-      for (uint j = 0; j < SSQS / 32; ++j) pv[j] = lane + 32 * j < npart ? ssq[(t * 4 + s) * SSQS + lane + 32 * j] : 0.f;
+      for (uint j = 0; j < SSQS / 32; ++j) pv[j] = lane + 32 * j < npart ? ssq[(t * NHC + s) * SSQS + lane + 32 * j] : 0.f;
       for (uint j = 0; j < SSQS / 32; ++j) if (lane + 32 * j < npart) a += pv[j];
     } else
 #endif
-    if (npart) for (uint k = lane; k < npart; k += 32) a += ssq[(t * 4 + s) * SSQS + k];
+    if (npart) for (uint k = lane; k < npart; k += 32) a += ssq[(t * NHC + s) * SSQS + k];
     else for (uint k = lane; k < HID; k += 32) { float v = float(H[t * HCD + s * HID + k]); a += v * v; }
     rr_[t] = rsqrt(simd_sum(a) / float(HID) + EPS);
   }
-  if (tg == 0 && part == 0 && lane == 0) for (int t = 0; t < NT; ++t) rinv_out[t * 4 + s] = rr_[t];
+  if (tg == 0 && part == 0 && lane == 0) for (int t = 0; t < NT; ++t) rinv_out[t * NHC + s] = rr_[t];
   if (!active) return;
   float acc[4][NT];
   zero(acc);
@@ -695,7 +762,7 @@ template <int BITS, int NT> kernel void hc_post(HCPOST_ARGS) {  // row split as 
   const uint tg = tg2.x;
   if (tg2.y) {
     const uint t0 = tg2.y * NT;
-    proj += t0 * PROJW; H += t0 * HCD; rinv += t0 * 4; mixed += t0 * HID;
+    proj += t0 * PROJW; H += t0 * HCD; rinv += t0 * NHC; mixed += t0 * HID;
   }
 #if ERYTH_TILE && (DX & 0x1000000) && (DX & 0x100000)
   {
@@ -717,9 +784,9 @@ template <int BITS, int NT> kernel void hc_post(HCPOST_ARGS) {  // row split as 
   const uint hf = lane >> 4, l16 = lane & 15;
   const uint d = (tg * NSGP + sg) * 2 + hf;
   const uint wpr = LR * BITS / 32, G = LR / 64;
-  float acc[4][NT];
-  uint wq[4][BITS / 2];
-  float ws[4], wb[4];
+  float acc[NHC][NT];
+  uint wq[NHC][BITS / 2];
+  float ws[NHC], wb[NHC];
   for (int s = 0; s < NHC; ++s) {
     uint row = s * HID + d;
     ldw<BITS>(UW + row * wpr + l16 * (BITS / 2), wq[s]);
@@ -750,10 +817,10 @@ template <int BITS, int NT> kernel void hc_post(HCPOST_ARGS) {  // row split as 
       float sum = 0.f;
       for (int s = 0; s < NHC; ++s) {
         float u = rb(acc[s][t]);
-        float n = rb(float(H[t * HCD + s * HID + d]) * rinv[t * 4 + s] * mult[s * HID + d]);
+        float n = rb(float(H[t * HCD + s * HID + d]) * rinv[t * NHC + s] * mult[s * HID + d]);
         sum += rb(rb(sigm(u)) * n);
       }
-      mixed[t * HID + d] = bfloat(sum * 0.25f);
+      mixed[t * HID + d] = bfloat(sum * (1.0f / NHC));
     }
   }
 }
@@ -875,10 +942,10 @@ template <int BITS, int NT> kernel void delta_in(DIN_ARGS) {
   }
   const uint c = row + r;
   if (kind == 0) {
-    float seq[3 + NT];
-    for (int i = 0; i < 3; ++i) seq[i] = float(cstate[i * CONVD + c]);
-    for (int t = 0; t < NT; ++t) { seq[3 + t] = v[t]; xpend[t * CONVD + c] = bfloat(v[t]); }
-    float w0 = convw[c * 4 + 0], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
+    float seq[CONVK - 1 + NT];
+    for (int i = 0; i < CONVK - 1; ++i) seq[i] = float(cstate[i * CONVD + c]);
+    for (int t = 0; t < NT; ++t) { seq[CONVK - 1 + t] = v[t]; xpend[t * CONVD + c] = bfloat(v[t]); }
+    float w0 = convw[c * CONVK + 0], w1 = convw[c * CONVK + 1], w2 = convw[c * CONVK + 2], w3 = convw[c * CONVK + 3];
     for (int t = 0; t < NT; ++t) {
       float o = seq[t] * w0 + seq[t + 1] * w1 + seq[t + 2] * w2 + seq[t + 3] * w3;
       conv_out[t * CONVD + c] = bfloat(silu_b(rb(o)));
@@ -886,7 +953,7 @@ template <int BITS, int NT> kernel void delta_in(DIN_ARGS) {
   } else if (kind == 1) {
     for (int t = 0; t < NT; ++t) zout[t * VALD + c] = bfloat(v[t]);
   } else {
-    for (int t = 0; t < NT; ++t) baout[t * 64 + (kind == 2 ? 0 : 32) + c] = bfloat(v[t]);
+    for (int t = 0; t < NT; ++t) baout[t * (2 * NVH) + (kind == 2 ? 0 : NVH) + c] = bfloat(v[t]);
   }
 }
 
@@ -904,9 +971,9 @@ template <int NT> inline void delta_step_b(device const bfloat* conv_out, device
                                           device const float* dtb, device float* state, device bfloat* y, constant StepP& P,
                                           uint tg, uint tid) {
   const uint h = tg / 4, r = tid / 8, sub = tid % 8;
-  const uint dv = (tg % 4) * 32 + r, hk = h / 2;
-  const ulong SL = (ulong)NVH * 128 * 128;
-  device float* st_in = state + (ulong)P.cur * SL + ((ulong)h * 128 + dv) * 128 + sub * 16;
+  const uint dv = (tg % 4) * 32 + r, hk = h / (NVH / NKH);
+  const ulong SL = (ulong)NVH * DV * DK;
+  device float* st_in = state + (ulong)P.cur * SL + ((ulong)h * DV + dv) * DK + sub * 16;
   float s[16];
   for (int j = 0; j < 16; ++j) s[j] = st_in[j];
   const float qscale = rb(0.08838834764831845f);
@@ -922,8 +989,8 @@ template <int NT> inline void delta_step_b(device const bfloat* conv_out, device
     sq = rb(red8(sq)); sk = rb(red8(sk));
     float iq = rb(rsqrt(rb(sq + 1e-6f))), ik = rb(rsqrt(rb(sk + 1e-6f)));
     for (int j = 0; j < 16; ++j) { q[j] = rb(rb(q[j] * iq) * qscale); k[j] = rb(k[j] * ik); }
-    float v = float(conv_out[t * CONVD + 2 * KEYD + h * 128 + dv]);
-    float bv = float(ba[t * 64 + h]), av = float(ba[t * 64 + 32 + h]);
+    float v = float(conv_out[t * CONVD + 2 * KEYD + h * DV + dv]);
+    float bv = float(ba[t * (2 * NVH) + h]), av = float(ba[t * (2 * NVH) + NVH + h]);
     float xa = rb(av + dtb[h]);
     float sp = rb(max(xa, 0.f) + log(1.0f + exp(-fabs(xa))));
     float g = exp(-Aexp[h] * sp);
@@ -934,10 +1001,10 @@ template <int NT> inline void delta_step_b(device const bfloat* conv_out, device
     float delta = (v - kv) * beta, o = 0.f;
     for (int j = 0; j < 16; ++j) { s[j] += k[j] * delta; o += s[j] * q[j]; }
     o = red8(o);
-    if (sub == 0) y[t * VALD + h * 128 + dv] = bfloat(o);
+    if (sub == 0) y[t * VALD + h * DV + dv] = bfloat(o);
     if (P.smode == 0 || t == ntt - 1) {
       int slot = P.smode == 0 ? (P.cur + 1 + t) % P.nslot : (P.cur + 1) % P.nslot;
-      device float* st_out = state + (ulong)slot * SL + ((ulong)h * 128 + dv) * 128 + sub * 16;
+      device float* st_out = state + (ulong)slot * SL + ((ulong)h * DV + dv) * DK + sub * 16;
       for (int j = 0; j < 16; ++j) st_out[j] = s[j];
     }
   }
@@ -960,10 +1027,10 @@ template <int NT> kernel void delta_stepg(DSTEP_ARGS, device const bfloat* Z [[b
   const uint sg = tid / 32, lane = tid % 32;
   const int ntt = NT > 0 ? NT : P.nt;
   for (int t = sg; t < ntt; t += 8) {
-    const uint base = (uint)t * VALD + h * 128 + lane * 4;
+    const uint base = (uint)t * VALD + h * DV + lane * 4;
     float v[4], a = 0.f;
     for (int j = 0; j < 4; ++j) { v[j] = float(y[base + j]); a += v[j] * v[j]; }
-    float r = rsqrt(simd_sum(a) / 128.f + EPS);
+    float r = rsqrt(simd_sum(a) / float(DV) + EPS);
     for (int j = 0; j < 4; ++j)
       X[base + j] = bfloat(rb(rb(v[j] * r * NW[lane * 4 + j]) * sigm(float(Z[base + j]))));
   }
@@ -978,10 +1045,10 @@ template <int NT> kernel void delta_stepg(DSTEP_ARGS, device const bfloat* Z [[b
 template <int NT> kernel void gnorm(GNORM_ARGS) {
   const uint i = tg * 8 + sg;
   if (i >= (uint)NT * NVH) return;
-  const uint base = (i / NVH) * VALD + (i % NVH) * 128 + lane * 4;
+  const uint base = (i / NVH) * VALD + (i % NVH) * DV + lane * 4;
   float v[4], a = 0.f;
   for (int j = 0; j < 4; ++j) { v[j] = float(Y[base + j]); a += v[j] * v[j]; }
-  float r = rsqrt(simd_sum(a) / 128.f + EPS);
+  float r = rsqrt(simd_sum(a) / float(DV) + EPS);
   for (int j = 0; j < 4; ++j)
     X[base + j] = bfloat(rb(rb(v[j] * r * NW[lane * 4 + j]) * sigm(float(Z[base + j]))));
 }
@@ -1048,7 +1115,7 @@ template <int BITS, int NT, int XM> kernel void out_inject(OUT_ARGS) {  // row s
   const uint tg = tg2.x;
   if (tg2.y) {
     const uint t0 = tg2.y * NT;
-    X += t0 * VALD; Z += t0 * VALD; H += t0 * HCD; proj += t0 * PROJW; ssq += t0 * 4 * SSQS;
+    X += t0 * VALD; Z += t0 * VALD; H += t0 * HCD; proj += t0 * PROJW; ssq += t0 * NHC * SSQS;
   }
   const uint K = VALD, wpr = K * BITS / 32, G = K / 64, KP = K / OSG;
 #if ERYTH_TILE && (DX & 0x1000000)
@@ -1196,7 +1263,7 @@ template <int NT> inline void route_tg(device const float* logits, threadgroup R
     sum = simd_sum(sum);
     for (int i = 0; i < 8; ++i) l[i] = rb(l[i] / sum);
     uint taken = 0;
-    float psel[8];
+    float psel[TOPK];
     for (int j = 0; j < TOPK; ++j) {
       // ties go to the higher expert id: mlx argpartition is a stable ascending sort, top-k = last k
       float bv = -1.f; int bi = -1;
@@ -1689,7 +1756,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
   if (task < (uint)NT * NQH) {
     uint t = task / NQH, h = task % NQH;
     float x[8];
-    for (int j = 0; j < 8; ++j) x[j] = float(qraw[t * QPD + h * 512 + lane + 32 * j]);
+    for (int j = 0; j < 8; ++j) x[j] = float(qraw[t * QPD + h * (2 * HD) + lane + 32 * j]);
     norm_rope<8>(x, qn, P.pos0 + t, invf, lane);
     for (int j = 0; j < 8; ++j) Q[(t * NQH + h) * HD + lane + 32 * j] = bfloat(x[j]);
     return;
@@ -1699,17 +1766,17 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
     uint t = task / NKV, h = task % NKV;
     int pos = P.pos0 + t;
     float x[8];
-    for (int j = 0; j < 8; ++j) x[j] = float(kraw[t * 512 + h * HD + lane + 32 * j]);
+    for (int j = 0; j < 8; ++j) x[j] = float(kraw[t * (NKV * HD) + h * HD + lane + 32 * j]);
     norm_rope<8>(x, kn, pos, invf, lane);
 #if KV8
     float v[8];
-    _Pragma("unroll") for (int j = 0; j < 8; ++j) v[j] = float(vraw[t * 512 + h * HD + lane + 32 * j]);
+    _Pragma("unroll") for (int j = 0; j < 8; ++j) v[j] = float(vraw[t * (NKV * HD) + h * HD + lane + 32 * j]);
     q8_store<8>(Kc + ((ulong)h * mc + pos) * KROW, x, lane, q8tmp);
     q8_store<8>(Vc + ((ulong)h * mc + pos) * KROW, v, lane, q8tmp);
 #else
     for (int j = 0; j < 8; ++j) {
       Kc[((ulong)h * mc + pos) * HD + lane + 32 * j] = bfloat(x[j]);
-      Vc[((ulong)h * mc + pos) * HD + lane + 32 * j] = vraw[t * 512 + h * HD + lane + 32 * j];
+      Vc[((ulong)h * mc + pos) * HD + lane + 32 * j] = vraw[t * (NKV * HD) + h * HD + lane + 32 * j];
     }
 #endif
     return;
@@ -1718,7 +1785,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
   if (task < (uint)NT * IH) {
     uint t = task / IH, h = task % IH;
     float x[4];
-    for (int j = 0; j < 4; ++j) x[j] = float(iraw[t * 640 + h * IHD + lane + 32 * j]);
+    for (int j = 0; j < 4; ++j) x[j] = float(iraw[t * ((IH + 1) * IHD) + h * IHD + lane + 32 * j]);
     norm_rope<4>(x, iqn, P.pos0 + t, invf, lane);
     for (int j = 0; j < 4; ++j) IQ[(t * IH + h) * IHD + lane + 32 * j] = bfloat(x[j]);
     return;
@@ -1727,7 +1794,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
   // indexer keys: append raw keys, summarize every completed block of 4
   for (int t = 0; t < NT; ++t) {
     int pos = P.pos0 + t;
-    for (int j = 0; j < 4; ++j) IK[(ulong)pos * IHD + lane + 32 * j] = iraw[t * 640 + IH * IHD + lane + 32 * j];
+    for (int j = 0; j < 4; ++j) IK[(ulong)pos * IHD + lane + 32 * j] = iraw[t * ((IH + 1) * IHD) + IH * IHD + lane + 32 * j];
     threadgroup_barrier(mem_flags::mem_device);
     if ((pos + 1) % CR == 0) {
       int b = pos / CR;
@@ -2043,8 +2110,8 @@ template <int NT> kernel void attn_combine(COMB_ARGS) {
     L += ML[(b + s) * 2 + 1] * f;
     o += O[(b + s) * HD + tid] * f;
   }
-  float g = float(qraw[t * QPD + h * 512 + HD + tid]);
-  X[t * 4096 + h * HD + tid] = bfloat(rb(o / L) * rb(sigm(g)));
+  float g = float(qraw[t * QPD + h * (2 * HD) + HD + tid]);
+  X[t * (NQH * HD) + h * HD + tid] = bfloat(rb(o / L) * rb(sigm(g)));
 }
 
 // ---------------------------------------------------------------- PLE n-gram embedding lookup (layer 1)
@@ -2156,7 +2223,7 @@ template <int NT> kernel void ple_mix(PLEM_ARGS) {
       a2 += nh * nh;
     }
     a2 = stream_sum(a2, buf, sg, lane);
-    if (c0 % HID == 0) ssq[(t * 4 + s) * SSQS] = a2;
+    if (c0 % HID == 0) ssq[(t * NHC + s) * SSQS] = a2;
   }
 }
 
@@ -2169,12 +2236,12 @@ kernel void commit(COMMIT_ARGS) {
   const int m = P.commit_m;
   if (m <= 0) return;
   if (l < nlin) {
-    device bfloat* st = dconv + (ulong)l * 3 * CONVD;
+    device bfloat* st = dconv + (ulong)l * (CONVK - 1) * CONVD;
     device const bfloat* pd = dpend + (ulong)l * P.ntmax * CONVD;
-    float seq[3 + 8];
-    for (int i = 0; i < 3; ++i) seq[i] = float(st[i * CONVD + c]);
-    for (int i = 0; i < m; ++i) seq[3 + i] = float(pd[i * CONVD + c]);
-    for (int i = 0; i < 3; ++i) st[i * CONVD + c] = bfloat(seq[m + i]);
+    float seq[CONVK - 1 + 8];
+    for (int i = 0; i < CONVK - 1; ++i) seq[i] = float(st[i * CONVD + c]);
+    for (int i = 0; i < m; ++i) seq[CONVK - 1 + i] = float(pd[i * CONVD + c]);
+    for (int i = 0; i < CONVK - 1; ++i) st[i * CONVD + c] = bfloat(seq[m + i]);
   } else if (l == nlin) {
     for (uint cc = c; cc < HCD; cc += CONVD) {
       float seq[9 + 8];
@@ -2940,10 +3007,10 @@ template <int BITS, int NT> kernel void delta_in_nx(DIN_ARGS) {
   float v[NT];
   for (int t = 0; t < NT; ++t) v[t] = rb(Cs[t * 64 + tid]);
   if (kind == 0) {
-    float seq[3 + NT];
-    for (int i = 0; i < 3; ++i) seq[i] = float(cstate[i * CONVD + c]);
-    for (int t = 0; t < NT; ++t) { seq[3 + t] = v[t]; xpend[t * CONVD + c] = bfloat(v[t]); }
-    float w0 = convw[c * 4 + 0], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
+    float seq[CONVK - 1 + NT];
+    for (int i = 0; i < CONVK - 1; ++i) seq[i] = float(cstate[i * CONVD + c]);
+    for (int t = 0; t < NT; ++t) { seq[CONVK - 1 + t] = v[t]; xpend[t * CONVD + c] = bfloat(v[t]); }
+    float w0 = convw[c * CONVK + 0], w1 = convw[c * CONVK + 1], w2 = convw[c * CONVK + 2], w3 = convw[c * CONVK + 3];
     for (int t = 0; t < NT; ++t) {
       float o = seq[t] * w0 + seq[t + 1] * w1 + seq[t + 2] * w2 + seq[t + 3] * w3;
       conv_out[t * CONVD + c] = bfloat(silu_b(rb(o)));
@@ -2951,7 +3018,7 @@ template <int BITS, int NT> kernel void delta_in_nx(DIN_ARGS) {
   } else if (kind == 1) {
     for (int t = 0; t < NT; ++t) zout[t * VALD + c] = bfloat(v[t]);
   } else {
-    for (int t = 0; t < NT; ++t) baout[t * 64 + (kind == 2 ? 0 : 32) + c] = bfloat(v[t]);
+    for (int t = 0; t < NT; ++t) baout[t * (2 * NVH) + (kind == 2 ? 0 : NVH) + c] = bfloat(v[t]);
   }
 }
 #endif  // ERYTH_TILE
@@ -2986,10 +3053,10 @@ kernel void hc_rinv_p(device const bfloat* H [[buffer(0)]], device const float* 
                       uint lane [[thread_index_in_simdgroup]]) {
   const uint t = tg, s = sg;
   float a = 0.f;
-  if (npart) for (uint k = lane; k < npart; k += 32) a += ssq[(t * 4 + s) * SSQS + k];
+  if (npart) for (uint k = lane; k < npart; k += 32) a += ssq[(t * NHC + s) * SSQS + k];
   else for (uint k = lane; k < HID; k += 32) { float v = float(H[t * HCD + s * HID + k]); a += v * v; }
   float r = rsqrt(simd_sum(a) / float(HID) + EPS);
-  if (lane == 0) rinv[t * 4 + s] = r;
+  if (lane == 0) rinv[t * NHC + s] = r;
 }
 
 // mixed[t][d] = mean_s sigmoid(up[t][s*2048+d]) * normed H (hc_post's tail)
@@ -3000,10 +3067,10 @@ kernel void hc_comb_p(device const bfloat* up [[buffer(0)]], device const bfloat
   float sum = 0.f;
   for (int s = 0; s < NHC; ++s) {
     float u = float(up[t * HCD + s * HID + d]);
-    float n = rb(float(H[t * HCD + s * HID + d]) * rinv[t * 4 + s] * mult[s * HID + d]);
+    float n = rb(float(H[t * HCD + s * HID + d]) * rinv[t * NHC + s] * mult[s * HID + d]);
     sum += rb(rb(sigm(u)) * n);
   }
-  mixed[t * HID + d] = bfloat(sum * 0.25f);
+  mixed[t * HID + d] = bfloat(sum * (1.0f / NHC));
 }
 
 // H += branch (output projection), with the same sum-of-squares partials as out_inject (4 rows per partial)
@@ -3031,8 +3098,8 @@ kernel void route_p(device const float* logits [[buffer(0)]], device int* re [[b
   sum = simd_sum(sum);
   for (int i = 0; i < 8; ++i) l[i] = rb(l[i] / sum);
   uint taken = 0;
-  float psel[8];
-  int ids[8];
+  float psel[TOPK];
+  int ids[TOPK];
   for (int j = 0; j < TOPK; ++j) {
     float bv = -1.f; int bi = -1;
     for (int i = 0; i < 8; ++i)
@@ -3047,7 +3114,7 @@ kernel void route_p(device const float* logits [[buffer(0)]], device int* re [[b
   for (int j = 0; j < TOPK; ++j) ps += psel[j];
   ps = rb(ps);
   if (lane == 0) {
-    for (int j = 0; j < TOPK; ++j) { re[t * 8 + j] = ids[j]; rsc[t * 8 + j] = rb(psel[j] / ps); }
+    for (int j = 0; j < TOPK; ++j) { re[t * TOPK + j] = ids[j]; rsc[t * TOPK + j] = rb(psel[j] / ps); }
     rsh[t] = rb(sigm(logits[t * (NE + 1) + NE]));
   }
 }
@@ -3094,7 +3161,7 @@ kernel void moe_comb_p(device const bfloat* yd [[buffer(0)]], device const float
   for (int r = 0; r < 4; ++r) {
     const uint d = q * 4 + r;
     float y = 0.f;
-    for (int j = TOPK - 1; j >= 0; --j) y += rb(float(yd[(ulong)(t * (TOPK + 1) + j) * HID + d]) * rsc[t * 8 + j]);
+    for (int j = TOPK - 1; j >= 0; --j) y += rb(float(yd[(ulong)(t * (TOPK + 1) + j) * HID + d]) * rsc[t * TOPK + j]);
     float c8 = rb(rsh[t] * float(yd[(ulong)(t * (TOPK + 1) + TOPK) * HID + d]));
     inject(H, proj, t, d, rb(rb(y) + c8), sqa[r]);
   }
@@ -3109,9 +3176,9 @@ kernel void dconv_p(device const bfloat* qkv [[buffer(0)]], device const bfloat*
   float seq[4];
   for (int i = 0; i < 4; ++i) {
     int j = (int)t + i;
-    seq[i] = j < 3 ? float(cstate[j * CONVD + c]) : float(qkv[(ulong)(j - 3) * CONVD + c]);
+    seq[i] = j < CONVK - 1 ? float(cstate[j * CONVD + c]) : float(qkv[(ulong)(j - (CONVK - 1)) * CONVD + c]);
   }
-  float w0 = convw[c * 4 + 0], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
+  float w0 = convw[c * CONVK + 0], w1 = convw[c * CONVK + 1], w2 = convw[c * CONVK + 2], w3 = convw[c * CONVK + 3];
   float o = seq[0] * w0 + seq[1] * w1 + seq[2] * w2 + seq[3] * w3;
   conv_out[(ulong)t * CONVD + c] = bfloat(silu_b(rb(o)));
 }
@@ -3158,7 +3225,7 @@ kernel void ple_a_p(device const bfloat* kraw [[buffer(0)]], device const bfloat
   }
   float rc = rsqrt(stream_sum(an, buf, sg, lane) / float(HID) + EPS);
   for (int i = 0; i < 8; ++i) pend[(ulong)t * HCD + c0 + i] = bfloat(rb(gv[i] * rc * mc[c0 + i]));
-  if (c0 % HID == 0) sgo[t * 4 + s] = sgate;
+  if (c0 % HID == 0) sgo[t * NHC + s] = sgate;
 }
 // PLE dilated short conv over [state(9); pend rows] + residual add, sum-of-squares per stream (as ple_mix)
 kernel void ple_b_p(device const bfloat* vraw [[buffer(0)]], device bfloat* H [[buffer(1)]], device const float* cw [[buffer(2)]],
@@ -3168,7 +3235,7 @@ kernel void ple_b_p(device const bfloat* vraw [[buffer(0)]], device bfloat* H [[
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float buf[32];
   const uint c0 = tid * 8, s = c0 / HID;
-  const float sgate = sgo[t * 4 + s];
+  const float sgate = sgo[t * NHC + s];
   float a2 = 0.f;
   for (int i = 0; i < 8; ++i) {
     uint c = c0 + i;
@@ -3186,14 +3253,14 @@ kernel void ple_b_p(device const bfloat* vraw [[buffer(0)]], device bfloat* H [[
     a2 += nh * nh;
   }
   a2 = stream_sum(a2, buf, sg, lane);
-  if (c0 % HID == 0) ssq[(t * 4 + s) * SSQS] = a2;
+  if (c0 % HID == 0) ssq[(t * NHC + s) * SSQS] = a2;
 }
 
 // indexer keys of the chunk: raw keys, then the block summaries completed in it
 kernel void idx_keys_p(device const bfloat* iraw [[buffer(0)]], device bfloat* IK [[buffer(1)]], constant StepP& P [[buffer(2)]],
                        uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   const int pos = P.pos0 + (int)t;
-  for (int j = 0; j < 4; ++j) IK[(ulong)pos * IHD + lane + 32 * j] = iraw[t * 640 + IH * IHD + lane + 32 * j];
+  for (int j = 0; j < 4; ++j) IK[(ulong)pos * IHD + lane + 32 * j] = iraw[t * ((IH + 1) * IHD) + IH * IHD + lane + 32 * j];
 }
 kernel void idx_bk_p(device const bfloat* IK [[buffer(0)]], device bkt* BK [[buffer(1)]], device const float* ikn [[buffer(2)]],
                      device const float* invf [[buffer(3)]], constant StepP& P [[buffer(4)]],
