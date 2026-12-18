@@ -1,35 +1,24 @@
 #!/usr/bin/env python3
-"""Draw the README speed charts: decode and prefill tok/s by prompt length, one panel each (two scales, so two
-charts, never a dual axis), one SVG per machine. Static SVG for GitHub, dark only. Numbers come from results.jsonl
-(docs/benchmarks.md lists the rows behind each value). Only numbers measured on public, pinned prompts go here
-(docs/benchmarks.md section 1); add a machine to CHARTS when its rows on the canonical prompt set exist.
+"""Draw the speed charts: decode and prefill tok/s by prompt length, one panel each (two scales, so two charts,
+never a dual axis), one SVG per machine. Static SVG for GitHub, dark only. The charts are specified by
+tools/canon_publish.py from the published rows (docs/bench/canon-2026-12-17.jsonl); only numbers measured on the
+public, pinned prompts go here (docs/benchmarks.md section 1).
 
-  tools/perf_svg.py              # writes every chart in CHARTS
-  tools/perf_svg.py docs/perf-m4max.svg
+  tools/perf_svg.py              # same as tools/canon_publish.py: redraws every chart (and the generated docs)
 """
 import sys
 
-# categorical slots 1, 2, 3 (dark/light steps in STYLE): eryth blue, mlx-vlm orange, llama.cpp aqua
-CHARTS = {
-    "docs/perf-m4max.svg": {
-        "title": "Qwen4-35B-A3B · MacBook Pro, M4 Max (16-core CPU, 40-core GPU), 48 GB, 4-bit weights",
-        "series": [("eryth", "s0"), ("mlx-vlm", "s1"), ("llama.cpp", "s2")],
-        "prompts": ["2K", "16K", "64K", "128K"],
-        "note": "greedy, 128 tokens; llama.cpp: UD-Q4_K_M GGUF, llama-bench; legacy prompts, rerun pending",
-        "data": {
-            "Decode": {"eryth": [125.8, 124.0, 113.6, 109.1], "mlx-vlm": [75.6, 64.9, 45.4, 31.7], "llama.cpp": [70.1, 56.7, 52.3, 47.2]},
-            "Prefill": {"eryth": [1438, 1218, 954, 899], "mlx-vlm": [1288, 1195, 905, 835], "llama.cpp": [1308, 925, 799, 768]},
-        },
-    },
-}
+# Categorical slots, fixed per engine in every chart (dark steps of the palette's slots 1-6). Bars are drawn in the
+# order a chart lists its series; the README order (s0, s5, s4, s3, s2) passes the adjacent-pair colour-vision checks.
+#   s0 eryth (default)  s1 mlx-vlm  s2 llama.cpp  s3 filliptm  s4 mometal  s5 eryth --exact-plain
 # Dark only. An SVG shown as <img> sees the OS color scheme, not the page's (GitHub in dark theme on a light-mode
 # Mac rendered the light variant: white chart on a dark page), so there is no light variant.
 STYLE = """<style>
 .surf{fill:#191919}.ink{fill:#efefef}.ink2{fill:#9c9c9c}.grid{stroke:#2e2e2e}.s0{fill:#338ced}.s1{fill:#e76624}
-.s2{fill:#00a888}
+.s2{fill:#00a888}.s3{fill:#d28e05}.s4{fill:#e24d8b}.s5{fill:#0aac23}
 </style>"""
 INK, INK2, GRID, SURF = "ink", "ink2", "grid", "surf"
-W, H, PW, PH, PX0, PY0 = 900, 360, 360, 220, 70, 90
+W, H, PW, PH, PX0, PY0 = 900, 384, 360, 220, 70, 90
 
 
 def nice_max(v):
@@ -85,8 +74,8 @@ def draw(path, c):
     for s, color in c["series"]:                               # legend, top left
         parts.append(f'<rect x="{lx}" y="38" width="12" height="12" rx="2" class="{color}"/>')
         parts.append(f'<text x="{lx + 18}" y="48" font-size="12" class="{INK}">{s}</text>')
-        lx += 18 + 8 * len(s) + 24
-    parts.append(f'<text x="{W - 20}" y="48" font-size="11" text-anchor="end" class="{INK2}">'
+        lx += 18 + 6.6 * len(s) + 24
+    parts.append(f'<text x="{PX0 - 50}" y="{H - 12}" font-size="11" class="{INK2}">'
                  f'{c.get("note", "n/m = not measured; greedy, 128 tokens")}</text>')
     parts += panel(c, "Decode", PX0)
     parts += panel(c, "Prefill", PX0 + PW + 90)
@@ -94,10 +83,10 @@ def draw(path, c):
     open(path, "w").write("\n".join(parts) + "\n")
 
 
-def main(paths):
-    for p in paths or CHARTS:
-        draw(p, CHARTS[p])
+def main():
+    import canon_publish
+    canon_publish.render()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

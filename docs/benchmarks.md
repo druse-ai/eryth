@@ -1,24 +1,22 @@
 # Benchmarks
 
-Speed of Qwen4-35B-A3B, eryth against mlx-vlm and llama.cpp on the same machine. This page gives the method, the
-prompts, the machine, the exact software and weights, the commands with every flag that was set, and the results.
-Every number in the result tables is a row in [`results.jsonl`](../results.jsonl); the results section lists the
-timestamps of those rows. Where something was not recorded, the page says so.
+Speed of Qwen4-35B-A3B, eryth against mometal, filliptm, mlx-vlm and llama.cpp on the same machine. This page gives
+the method, the prompts, the machines, the exact software and weights, the commands, and the results. Every number in
+the result tables of section 5 is a row in [`bench/canon-2026-12-17.jsonl`](bench/canon-2026-12-17.jsonl), with its
+run id, configuration, clocks and number of attempts. Where something was not recorded, the page says so.
 
-Status, 2026-12-16:
+Status, 2026-12-17:
 
-- From now on every benchmark uses one canonical prompt set, `eryth-prompts-v1` (section 1): public text from pinned
-  URLs, tokenized with the model's own tokenizer at a pinned revision, at seven lengths from 2K to 1M tokens, the
-  same token ids for every engine on every machine. `tools/bench.sh` refuses prompt files outside the set unless
-  told otherwise and records the prompt's SHA-256 in every row.
-- The only numbers published here are the M4 Max rows of 2026-12-16. Their prompts are public and pinned (the
-  legacy set in section 1, rebuilt from public files with matching hashes) but are not the canonical set, so every
-  M4 Max value is marked "legacy prompts, rerun pending".
-- Numbers measured on an M4 Pro and an M5 Max were published here earlier. Their prompts were made from text that
-  is not public (earlier development versions of this repository's source files, internal notes), several id files
-  were overwritten later, and some were made at a commit that was not recorded, so nobody can rebuild them. Those
-  numbers and their rows have been taken out of this page, the README, the charts and `results.jsonl` (they remain in
-  the git history). The M4 Pro and M5 Max numbers will be published after the rerun on the canonical set.
+- Every benchmark uses one canonical prompt set, `eryth-prompts-v1` (section 1): public text from pinned URLs,
+  tokenized with the model's own tokenizer at a pinned revision, at seven lengths from 2K to 1M tokens, the same token
+  ids for every engine on every machine.
+- Section 5 has the canonical rerun of 2026-12-17: eryth 0.2.2 and four other engines on an M5 Max, an M4 Max and an
+  M4 Pro, each engine in exact configurations and, separately, in its fast (lossy) ones. Sections 2-4 below describe
+  the earlier M4 Max run of 2026-12-16 on legacy prompts, whose numbers are superseded; the settings of the rerun
+  are in section 5 and in its rows.
+- Numbers measured on an M4 Pro and an M5 Max were published here before 2026-12-16 on prompts that are not public
+  (earlier development versions of this repository's source files, internal notes); nobody can rebuild them, so they
+  were taken out (they remain in the git history). The M4 Pro and M5 Max numbers in section 5 replace them.
 
 1. [Method](#1-method)
 2. [Machine](#2-machine)
@@ -265,6 +263,9 @@ command lines stays in `.scratch/state/`. The published rows predate that and we
 
 ## 2. Machine
 
+Sections 2-4 describe the M4 Max run of 2026-12-16 (legacy prompts, superseded). The machines and settings of the
+canonical rerun are given in section 5, each machine in full above its results.
+
 | | M4 Max |
 |---|---|
 | computer (model identifier) | MacBook Pro (Mac16,6) |
@@ -434,55 +435,354 @@ the cache.
 
 ## 5. Results
 
-All values are tok/s. Row timestamps are 2026-12-16, UTC-5. Every eryth, mlx-vlm and llama-server value is a single
-run.
+The canonical rerun, 2026-12-17. Every row ran under one GPU lock per machine with the machine sampled throughout
+(section 1, "Machine state and contention"). From 13:25 the rows ran under `tools/rowguard.py` (contention judged by
+process id; from 15:15 a nominal thermal state at the start, with 60 s rest between rows on the M4 Max; from about
+19:05 CPU and disk quiet before the start and foreign disk I/O flagged); earlier rows were judged afterwards by the
+same process-id rule from their machine-state samples. A contended attempt was retried. Settings of the other
+engines:
 
-### M4 Max, 4-bit weights (legacy prompts, rerun pending)
+- **mometal** (d757431) and **filliptm** (`qwen4-metal4`, 76923b3), through their own HTTP servers. Exact:
+  `--kv-bits 16 --invariant --ane-models off --no-dflash --no-pld` (mometal; its own "same math" tier) and
+  `--kv-bits 16 --ane-models off --no-dflash --mtp off --no-pld` (filliptm). Fast: each project's recommended launch
+  (8-bit KV and DFlash 2 with the RadixArk drafter; mometal's default FastLmHead and ANE paths), and exact flags plus
+  DFlash. Their `bench` CLIs ran the same prompt text (their tokenizers give exactly the canonical ids at every
+  length).
+- **llama.cpp** (add4be3 on the MacBook Pros, c4b6890 on the Mac Studio): `llama-server -fa on -ngl 99 -b 2048 -ub 512
+  -ctk f16 -ctv f16 -np 1 -c <length>`, `-t` = performance cores, fed the canonical ids, timed on the client;
+  drafted modes with unsloth's MTP and DFlash 2 GGUFs (`--spec-type draft-mtp --spec-draft-n-max 2`,
+  `--spec-type draft-dflash2 --spec-draft-n-max 7`). llama-bench on its synthetic tokens at the same token counts.
+- **mlx-vlm** 0.8.5 (ec9a754): `generate_step` as in section 4, and its MTP drafter (made by mlx-vlm's
+  own `convert --mtp` splitter from Qwen/Qwen4-35B-A3B; draft block 2 and 3, the faster one per cell). mlx-vlm
+  0.8.5 refuses the causal DFlash 2 drafter, so it has no DFlash rows.
+- **Losslessness** is measured: the greedy streams of every drafted configuration (256 tokens at 2K-64K; eryth also
+  128 tokens at every length it ran) were compared with the same engine's plain greedy streams on the same machine.
+  A drafted configuration counts as lossless only if every stream is identical; a drafted configuration of mometal or filliptm whose plain
+  streams were not yet compared on a machine is left out of that machine's tables.
+
+<!-- canon:results -->
+All values are tok/s, 2026-12-17 (UTC-5), Qwen4-35B-A3B, greedy, 128 tokens, canonical prompts `eryth-prompts-v1`. eryth is 0.2.2 (0e552c9). Every value is one row of [`bench/canon-2026-12-17.jsonl`](bench/canon-2026-12-17.jsonl) (run id, config, clocks, attempts); `tools/canon_publish.py` makes the tables and charts from it.
+
+How to read the tables:
+
+- **Classes.** Exact: 16-bit KV (bf16 for mlx-vlm, f16 for llama.cpp), full lm_head, no approximate path, no drafting. Measured lossless: an exact target plus a drafter, where every recorded stream of the configuration (every length it ran, 128 tokens, and 256 tokens where run) is token-identical to the same engine's plain greedy stream. Lossy: everything else, including drafted modes whose stream differs from their own greedy stream anywhere. Classes follow measurement, not the vendor's claim.
+- **Columns.** eryth: the 0.2.2 default (drafts with the drafter it picks: MTP chain 2 at 4 bits, DFlash at 8 bits) and `--exact-plain`. Every other engine: per length the fastest of its exact and measured-lossless configurations (clean attempts first; the configuration of each cell is in the rows list). mometal d757431 and filliptm 76923b3 run through their HTTP servers with their exact flags; llama.cpp is llama-server on the canonical ids; mlx-vlm 0.8.5 is `generate_step` (and its MTP drafter where that measured lossless).
+- **Clocks.** eryth: engine wall clock (prefill ends with the first token; decode is (N-1)/t after it). mometal, filliptm and llama-server: client wall clock over the HTTP stream (prefill = prompt / time to the first streamed token, so it includes HTTP; decode between the first and last streamed token). mlx-vlm: Python wall clock around the generator. llama-bench (‡): its own internal rate on synthetic tokens, separate runs. filliptm's bench CLI prints GPU time for prefill, so those values are marked "GPU time" and are not wall clock.
+- **Marks.** † = no attempt of the cell passed the contention check (foreign process by pid, foreign GPU or disk work, or a start above nominal thermal pressure); the value is from the last attempt. Empty = not measured (the competitors ran 2K-64K; their 128K and longer rows exist only where listed).
+- **Weights.** eryth, mometal, filliptm and mlx-vlm read the same MLX 4-bit files. llama.cpp reads GGUF: Q4_0 (32.17 GB, 4.56 bits/weight, the closest in size) and unsloth UD-Q4_K_M (35.18 GB, 4.99).
+
+### M4 Max, 4-bit weights
+
+MacBook Pro (Mac16,6), Apple M4 Max (16-core CPU: 12 performance, 4 efficiency; 40-core GPU), 48 GB, 546 GB/s rated, macOS 26.6.2, iogpu.wired_limit_mb 40960.
 
 ![Decode and prefill tok/s on the M4 Max](perf-m4max.svg)
 
-| prompt | decode, eryth | decode, mlx-vlm | decode, llama-bench | decode, llama-server | prefill, eryth | prefill, mlx-vlm | prefill, llama-bench | prefill, llama-server |
+Exact or measured-lossless configurations, decode tok/s:
+
+| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
 |---|---|---|---|---|---|---|---|---|
-| 2K | 125.8 | 75.6 | 70.1 | 69.3 | 1,438 | 1,288 | 1,308 | 1,219 |
-| 16K | 124.0 | 64.9 | 56.7 | 61.7 | 1,218 | 1,195 | 925 | 958 |
-| 64K | 113.6 | 45.4 | 52.3 | 50.8 | 954 | 905 | 799 | 784 |
-| 128K | 109.1 | 31.7 | 47.2 | 45.8 | 899 | 835 | 768 | 738 |
+| 2K | 199.4 | 166.6 | 159.0 | 163.5 | 82.5 | 81.9 | 70.0 | 83.1 |
+| 16K | 179.4 | 156.5 | 156.5 | 160.9 | 78.1 | 64.9 | 65.4 | 77.6 |
+| 64K | 188.8 | 149.6 | 150.4 | 151.1 | 68.6 | 46.4 | 59.5 | 62.8 |
+| 128K | 175.6 | 140.8 |  |  |  | 33.4 | 45.3 |  |
+| 256K | 138.9 | 117.5 |  |  |  | 17.5 | 37.4 |  |
 
-Prompt tokens: eryth, mlx-vlm and llama-server 2,044 / 16,380 / 65,535 / 131,071 (the same legacy id files, section
-1); llama-bench 2,048 / 16,384 / 65,536 / 131,072 (synthetic). Both llama.cpp columns use the UD-Q4_K_M GGUF. The
-chart shows llama-bench.
+Prefill tok/s, same cells (prefill and decode of a cell come from the same attempt):
 
-- No value comes from a contended row. Four runs were contended and redone: llama-bench 2K (`XprotectService` 73%),
-  eryth 64K (`launchd` 23%), llama-bench 64K (`launchd` 32%) and mlx-vlm 128K (`searchpartyd` 31%). The contended
-  runs stay in `results.jsonl`.
-- The llama-bench 16K decode value has a standard deviation of 5.6 tok/s over its 2 runs (`decode_tps_sd`).
-- The weights are not the same size. MLX 4-bit quantizes every matrix to 4 bits, while the UD-Q4_K_M GGUF keeps the
-  dense layers and the output head at 8 bits. Counted from the tensor sizes in the file headers
-  (`tools/active_bytes.py`), llama.cpp reads about 3.2 GB of weights per token against 1.9 GB for eryth and mlx-vlm.
-  That is an estimate of logical weight bytes, not measured memory traffic, and how much of the decode gap to
-  llama.cpp it accounts for was not measured.
-- Decode stays nearly flat with depth in eryth because attention above 2,048 keys is sparse: the model's own indexer
-  picks 512 blocks of 4 tokens to attend to.
+| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+|---|---|---|---|---|---|---|---|---|
+| 2K | 1,387 | 1,433 | 1,522 | 1,905 | 1,216 | 1,249 | 1,164 | 1,258 |
+| 16K | 1,249 | 1,312 | 1,539 | 1,890 | 1,139 | 1,058 | 1,086 | 1,049 |
+| 64K | 1,110 | 1,125 | 1,408 | 1,635 | 979.1 | 972.6 | 929.0 | 983.6 |
+| 128K | 1,063 | 1,100 |  |  |  | 967.7 | 888.2 |  |
+| 256K | 880.3 | 926.8 |  |  |  | 724.5 | 802.3 |  |
+
+At 4 bits eryth's default decodes 15-26% faster than `--exact-plain` here (5 lengths), with identical output; its prefill differs by -5.0% to -1.3%.
+
+Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_head or ANE paths, or drafting whose output differs from the engine's own greedy decoding). Per engine and length the fastest lossy configuration measured, decode tok/s with the configuration in brackets:
+
+| prompt | mometal decode | mometal prefill | filliptm decode | filliptm prefill | llama.cpp decode | llama.cpp prefill |
+|---|---|---|---|---|---|---|
+| 2K | 256.5 [1] | 1,578 | 253.3 [3] | 1,913 | 93.5 [5] | 1,131 |
+| 16K | 221.5 [2] | 2,273 | 218.9 [3] | 1,875 | 77.7 [5] | 1,003 |
+| 64K | 196.0 [2] | 2,077 | 232.6 [4] | 1,500 | 70.0 [5] | 882.1 |
+
+1. mometal server, KV16, DFlash (`--kv-bits 16 --invariant --ane-models off --no-pld --dflash dflash2`): output differs from its own greedy at token 88 of 256 at 64K
+2. mometal server, KV8 (default), DFlash + PLD (`--ane-unaligned --dflash dflash2`): output differs from its own greedy at token 56 of 254 at 16K
+3. filliptm server, KV16, DFlash (`--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2`): output differs from its own greedy at token 89 of 256 at 64K
+4. filliptm server, KV8, DFlash + PLD (`--no-keep-warm --ane-models off --kv-bits 8 --dflash dflash2 env MOMETAL_DISABLE_METAL4=1`): lossy defaults on: 8-bit KV
+5. llama.cpp server, KV f16, MTP: output differs from its own greedy at token 177 of 256 at 16K
 
 <details><summary>Rows behind each value</summary>
 
-| prompt | eryth | mlx-vlm | llama-bench | llama-server |
-|---|---|---|---|---|
-| 2K | 18:24:09 | 18:23:56 | 18:26:23 | 18:26:51 |
-| 16K | 18:28:05 | 18:27:42 | 18:29:29 | 18:29:53 |
-| 64K | 18:34:09 | 18:31:31 | 18:42:37 | 18:44:12 |
-| 128K | 18:52:37 | 18:50:03 | 19:01:19 | 19:04:23 |
-
-`python3 tools/bench_table.py results.jsonl --machine "M4 Max" --since 2026-12-16T18:19` prints this table from
-those rows.
+| column | prompt | run id | config | prefill clock / decode clock | attempts |
+|---|---|---|---|---|---|
+| eryth | 2K | `20261217-214204-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| eryth | 16K | `20261217-214458-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| eryth | 64K | `20261217-204913-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 128K | `20261217-205445-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 256K | `20261217-210411-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 2K | `20261217-214045-eryth022-plain-2048` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| eryth --exact-plain | 16K | `20261217-214323-eryth022-plain-16384` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| eryth --exact-plain | 64K | `20261217-204656-eryth022-plain-65536` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 128K | `20261217-205129-eryth022-plain-131072` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 256K | `20261217-205810-eryth022-plain-262144` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| filliptm | 2K | `20261217-115229-filliptm-plain-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld env MOMETAL_DISABLE_METAL4=1` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm | 16K | `20261217-161730-filliptm-exact-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 3 |
+| filliptm | 64K | `20261217-174722-filliptm-plain-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld env MOMETAL_DISABLE_METAL4=1` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| filliptm (lossy) | 2K | `20261217-161011-filliptm-exact-df-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm (lossy) | 16K | `20261217-161849-filliptm-exact-df-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm (lossy) | 64K | `20261217-120028-filliptm-df-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 8, dflash+pld, `--no-keep-warm --ane-models off --kv-bits 8 --dflash dflash2 env MOMETAL_DISABLE_METAL4=1` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| llama-bench Q4_0 ‡ | 2K | `20261217-153405-llamabench-q40-2048` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 12, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 2 |
+| llama-bench Q4_0 ‡ | 16K | `20261217-153658-llamabench-q40-16384` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 12, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 1 |
+| llama-bench Q4_0 ‡ | 64K | `20261217-213249-llamabench-q40-65536` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 12, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 4 |
+| llama.cpp (lossy) | 2K | `20261217-200122-llamarc-mtp-2048` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp (lossy) | 16K | `20261217-200532-llamarc-mtp-16384` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp (lossy) | 64K | `20261217-201103-llamarc-mtp-65536` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 2K | `20261217-202443-llamarc-q40-2048` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 16K | `20261217-202615-llamarc-q40-16384` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 64K | `20261217-202749-llamarc-q40-65536` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 2K | `20261217-200003-llamarc-plain-2048` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 16K | `20261217-200359-llamarc-plain-16384` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 64K | `20261217-200838-llamarc-plain-65536` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 128K | `20261217-203019-llamarc-plain-131072` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 256K | `20261217-203427-llamarc-plain-262144` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| mlx-vlm | 2K | `20261217-213927-mlxvlm-mtp-2048` | mlx-vlm Python (mlxspec.py), W4, KV bf16, mtp, `block default (2)` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 4 |
+| mlx-vlm | 16K | `20261217-090231-mlxvlm-16384` | mlx-vlm Python (ref.py), W4, KV bf16, plain, `prefill_step 2048` | Python perf_counter wall (tools/ref.py: input array built before t0, ends at the first yielded token) / Python perf_counter wall over the yielded tokens, (N-1)/(t_last - t_first) | 1 |
+| mlx-vlm | 64K | `20261217-151246-mlxvlm-nodraft-65536` | mlx-vlm Python (mlxspec.py), W4, KV bf16, plain, `no draft` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 3 |
+| mlx-vlm | 128K | `20261217-181701-mlxvlm-131072` | mlx-vlm Python (ref.py), W4, KV bf16, plain, `prefill_step 2048` | Python perf_counter wall (tools/ref.py: input array built before t0, ends at the first yielded token) / Python perf_counter wall over the yielded tokens, (N-1)/(t_last - t_first) | 2 |
+| mlx-vlm | 256K | `20261217-100259-mlxvlm-262144` | mlx-vlm Python (ref.py), W4, KV bf16, plain, `prefill_step 2048` | Python perf_counter wall (tools/ref.py: input array built before t0, ends at the first yielded token) / Python perf_counter wall over the yielded tokens, (N-1)/(t_last - t_first) | 1 |
+| mometal | 2K | `20261217-115102-mometal-exact-2048` | mometal HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --kv-bits 16 --invariant --ane-models off --fast-lmhead off --no-dflash --no-pld` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal | 16K | `20261217-115300-mometal-exact-16384` | mometal HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --kv-bits 16 --invariant --ane-models off --fast-lmhead off --no-dflash --no-pld` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal | 64K | `20261217-162008-mometal-exact-65536` | mometal HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --invariant --ane-models off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal (lossy) | 2K | `20261217-160732-mometal-exact-df-2048` | mometal HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --invariant --ane-models off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal (lossy) | 16K | `20261217-133636-mometal-rec-df-16384` | mometal HTTP server (race_client), W4, KV engine default, dflash+pld, `--ane-unaligned --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| mometal (lossy) | 64K | `20261217-134200-mometal-rec-df-65536` | mometal HTTP server (race_client), W4, KV engine default, dflash+pld, `--ane-unaligned --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
 
 </details>
 
-### Rerun on the canonical set
+### M5 Max, 4-bit weights
 
-Pending: every engine above on the M4 Max, M4 Pro and M5 Max at every length of `eryth-prompts-v1` that fits in the
-machine's memory, with the method of this page. Results will be added here with their rows; nothing measured on other
-prompts will be published.
+Mac Studio (Mac17,14), Apple M5 Max (18-core CPU: 6 super, 12 performance; 40-core GPU), 128 GB, 614 GB/s rated, macOS 27.2, iogpu.wired_limit_mb 122880.
+
+![Decode and prefill tok/s on the M5 Max](perf-m5max.svg)
+
+Exact or measured-lossless configurations, decode tok/s:
+
+| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+|---|---|---|---|---|---|---|---|---|
+| 2K | 228.6 | 187.4 | 181.6 | 179.8 | 103.0 | 89.3 | 88.5 | 106.1 |
+| 16K | 208.2 | 179.6 | 169.7 | 172.0 | 100.0 | 75.9 | 85.2 | 102.6 |
+| 64K | 195.5 | 175.4 | 173.6 | 176.3 | 92.7 | 56.5 | 79.6 | 93.6 |
+| 128K | 192.9 | 169.0 |  |  |  |  |  |  |
+| 256K | 194.9 | 149.2 |  |  |  |  |  |  |
+
+Prefill tok/s, same cells (prefill and decode of a cell come from the same attempt):
+
+| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+|---|---|---|---|---|---|---|---|---|
+| 2K | 3,096 | 3,199 | 1,814 | 2,872 | 2,182 | 2,785 | 2,140 | 2,417 |
+| 16K | 2,802 | 2,928 | 1,364 | 2,871 | 2,143 | 2,663 | 2,019 | 2,153 |
+| 64K | 2,683 | 2,808 | 1,816 | 2,833 | 2,031 | 2,469 | 1,910 | 2,023 |
+| 128K | 2,541 | 2,665 |  |  |  |  |  |  |
+| 256K | 2,234 | 2,351 |  |  |  |  |  |  |
+
+At 4 bits eryth's default decodes 12-31% faster than `--exact-plain` here (5 lengths), with identical output; its prefill differs by -5.0% to -3.2%.
+
+8-bit weights (eryth only; no other engine was run at 8 bits), decode tok/s:
+
+| prompt | eryth default | eryth --exact-plain |
+|---|---|---|
+| 2K | 158.0 | 123.1 |
+| 16K | 138.8 | 119.3 |
+| 64K | 136.9 | 117.9 |
+| 128K | 138.3 | 114.3 |
+| 256K | 123.9 | 104.8 |
+| 512K | 113.8 | 94.1 |
+| 1M | 92.1 | 77.9 |
+
+Prefill tok/s:
+
+| prompt | eryth default | eryth --exact-plain |
+|---|---|---|
+| 2K | 2,809 | 3,062 |
+| 16K | 2,788 | 2,818 |
+| 64K | 2,700 | 2,709 |
+| 128K | 2,572 | 2,576 |
+| 256K | 2,283 | 2,283 |
+| 512K | 1,852 | 1,854 |
+| 1M | 1,188 | 1,187 |
+
+At 8 bits the default decodes 16-28% faster than `--exact-plain` (7 lengths); prefill differs by -8.2% to +0.1%.
+
+Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_head or ANE paths, or drafting whose output differs from the engine's own greedy decoding). Per engine and length the fastest lossy configuration measured, decode tok/s with the configuration in brackets:
+
+| prompt | mometal decode | mometal prefill | filliptm decode | filliptm prefill | llama.cpp decode | llama.cpp prefill | mlx-vlm decode | mlx-vlm prefill |
+|---|---|---|---|---|---|---|---|---|
+| 2K | 293.8 [1] | 1,764 | 266.7 [4] | 2,919 | 117.3 [7] | 1,969 | 86.5 [8] | 2,939 |
+| 16K | 269.2 [2] | 1,807 | 277.3 [5] | 2,798 | 105.2 [7] | 1,830 | 73.0 [8] | 2,680 |
+| 64K | 255.9 [3] | 2,094 | 251.1 [6] | 2,822 | 99.9 [7] | 1,736 | 56.9 [8] | 2,480 |
+
+1. mometal server, KV16, DFlash (`--kv-bits 16 --invariant --ane-models off --no-pld --dflash dflash2`): output differs from its own greedy at token 88 of 256 at 64K
+2. mometal server, KV8 (default), DFlash + PLD (`--no-keep-warm --dflash dflash2`): output differs from its own greedy at token 74 of 256 at 16K
+3. mometal CLI, KV8 (default), DFlash (`--ane-unaligned --dflash dflash2`): lossy defaults on: 8-bit KV, approximate lm_head (FastLmHead)
+4. filliptm server, KV8, DFlash + PLD (`--no-keep-warm --ane-models off --kv-bits 8 --dflash dflash2`): lossy defaults on: 8-bit KV
+5. filliptm server, KV8, DFlash + PLD (`--kv-bits 8 --dflash dflash2`): output differs from its own greedy at token 8 of 256 at 2K
+6. filliptm server, KV16, DFlash (`--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2`): output differs from its own greedy at token 50 of 256 at 64K
+7. llama.cpp server, KV f16, MTP: output differs from its own greedy at token 58 of 128 at 64K
+8. mlx-vlm Python, KV bf16, MTP: output differs from its own greedy at token 33 of 128 at 2K
+
+<details><summary>Rows behind each value</summary>
+
+| column | prompt | run id | config | prefill clock / decode clock | attempts |
+|---|---|---|---|---|---|
+| eryth | 2K | `20261217-190748-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 16K | `20261217-190842-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 64K | `20261217-190952-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 128K | `20261217-191141-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 256K | `20261217-191517-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp2 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 2K | `20261217-190721-eryth022-plain-2048` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 16K | `20261217-190814-eryth022-plain-16384` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 64K | `20261217-190910-eryth022-plain-65536` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 128K | `20261217-191033-eryth022-plain-131072` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 256K | `20261217-191302-eryth022-plain-262144` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain W8 | 2K | `20261217-192051-eryth022-w8-plain-2048` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain W8 | 16K | `20261217-192147-eryth022-w8-plain-16384` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain W8 | 64K | `20261217-192243-eryth022-w8-plain-65536` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain W8 | 128K | `20261217-192433-eryth022-w8-plain-131072` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain W8 | 256K | `20261217-192705-eryth022-w8-plain-262144` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain W8 | 512K | `20261217-193140-eryth022-w8-plain-524288` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain W8 | 1M | `20261217-194156-eryth022-w8-plain-1048576` | eryth CLI, W8, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth default W8 | 2K | `20261217-192119-eryth022-w8-default-2048` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth default W8 | 16K | `20261217-192215-eryth022-w8-default-16384` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth default W8 | 64K | `20261217-192337-eryth022-w8-default-65536` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth default W8 | 128K | `20261217-192555-eryth022-w8-default-131072` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth default W8 | 256K | `20261217-192922-eryth022-w8-default-262144` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth default W8 | 512K | `20261217-193645-eryth022-w8-default-524288` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth default W8 | 1M | `20261217-195711-eryth022-w8-default-1048576` | eryth CLI, W8, KV 16, rule:dflash | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| filliptm | 2K | `20261217-160836-filliptm-exact-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 3 |
+| filliptm | 16K | `20261217-102139-filliptm-plain-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm | 64K | `20261217-170743-filliptm-plain-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --ane-models off --kv-bits 16 --no-dflash --mtp off --no-pld` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| filliptm (lossy) | 2K | `20261217-174425-filliptm-df-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 8, dflash+pld, `--no-keep-warm --ane-models off --kv-bits 8 --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 6 |
+| filliptm (lossy) | 16K | `20261217-141137-filliptm-rec-df-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 8, dflash+pld, `--kv-bits 8 --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm (lossy) | 64K | `20261217-163136-filliptm-exact-df-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| llama-bench Q4_0 ‡ | 2K | `20261217-155329-llamabench-q40-2048` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 6, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 2 |
+| llama-bench Q4_0 ‡ | 16K | `20261217-155404-llamabench-q40-16384` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 6, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 1 |
+| llama-bench Q4_0 ‡ | 64K | `20261217-170452-llamabench-q40-65536` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 6, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 4 |
+| llama.cpp (lossy) | 2K | `20261217-180922-llamarc-mtp-2048` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp (lossy) | 16K | `20261217-181017-llamarc-mtp-16384` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp (lossy) | 64K | `20261217-181139-llamarc-mtp-65536` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 2K | `20261217-181613-llamarc-q40-2048` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 16K | `20261217-181631-llamarc-q40-16384` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 64K | `20261217-181648-llamarc-q40-65536` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 2K | `20261217-180903-llamarc-plain-2048` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 2 |
+| llama.cpp UD-Q4_K_M | 16K | `20261217-180959-llamarc-plain-16384` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 64K | `20261217-181053-llamarc-plain-65536` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| mlx-vlm | 2K | `20261217-151638-mlxvlm-nodraft-2048` | mlx-vlm Python (mlxspec.py), W4, KV bf16, plain, `no draft` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 1 |
+| mlx-vlm | 16K | `20261217-151803-mlxvlm-nodraft-16384` | mlx-vlm Python (mlxspec.py), W4, KV bf16, plain, `no draft` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 1 |
+| mlx-vlm | 64K | `20261217-152239-mlxvlm-nodraft-65536` | mlx-vlm Python (mlxspec.py), W4, KV bf16, plain, `no draft` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 3 |
+| mlx-vlm (lossy) | 2K | `20261217-164357-mlxvlm-mtp-b3-2048` | mlx-vlm Python (mlxspec.py), W4, KV bf16, mtp, `block 3` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 1 |
+| mlx-vlm (lossy) | 16K | `20261217-164437-mlxvlm-mtp-b3-16384` | mlx-vlm Python (mlxspec.py), W4, KV bf16, mtp, `block 3` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 1 |
+| mlx-vlm (lossy) | 64K | `20261217-164538-mlxvlm-mtp-b3-65536` | mlx-vlm Python (mlxspec.py), W4, KV bf16, mtp, `block 3` | Python perf_counter wall (array built before t0; ends at the first yielded token) / Python perf_counter wall over the yielded tokens ((N-1)/(t_last-t_first)) | 1 |
+| mometal | 2K | `20261217-160428-mometal-exact-2048` | mometal HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --invariant --ane-models off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal | 16K | `20261217-102013-mometal-exact-16384` | mometal HTTP server (race_client), W4, KV 16, plain, `--no-keep-warm --kv-bits 16 --invariant --ane-models off --fast-lmhead off --no-dflash --no-pld` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal | 64K | `20261217-170645-mometal-exact-65536` | mometal HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --invariant --ane-models off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 4 |
+| mometal (lossy) | 2K | `20261217-160609-mometal-exact-df-2048` | mometal HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --invariant --ane-models off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| mometal (lossy) | 16K | `20261217-102125-mometal-df-16384` | mometal HTTP server (race_client), W4, KV engine default, dflash+pld, `--no-keep-warm --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| mometal (lossy) | 64K | `20261217-165739-mometal-cli-df-65536` | mometal bench CLI (canonical text), W4, KV engine default, dflash, `--ane-unaligned --dflash dflash2` | engine wall (steady_clock around the GPU-synced prefill, includes the first token) / engine wall (steady_clock over the decode loop; N tokens after the first, no EOS stop) | 4 |
+
+</details>
+
+### M4 Pro, 4-bit weights
+
+MacBook Pro (Mac16,7), Apple M4 Pro (14-core CPU: 10 performance, 4 efficiency; 20-core GPU), 48 GB, 273 GB/s rated, macOS 26.7.3, iogpu.wired_limit_mb 40960.
+
+![Decode and prefill tok/s on the M4 Pro](perf-m4pro.svg)
+
+Exact or measured-lossless configurations, decode tok/s:
+
+| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+|---|---|---|---|---|---|---|---|---|
+| 2K | 119.4 | 98.8 | 94.3 | 94.4 | 56.4 | 61.0 | 44.3 | 57.7 |
+| 16K | 111.2 | 95.1 | 94.3 | 96.5 | 54.5 | 47.5 | 42.6 | 55.1 |
+| 64K | 118.4 | 92.9 | 92.8 | 93.4 | 48.0 | 31.3 | 38.2 | 48.4 |
+| 128K | 114.0 | 90.3 |  |  |  |  |  |  |
+| 256K | 101.7 | 80.9 |  |  |  |  |  |  |
+
+Prefill tok/s, same cells (prefill and decode of a cell come from the same attempt):
+
+| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp Q4_0 | mlx-vlm | llama.cpp UD-Q4_K_M | llama-bench Q4_0 ‡ |
+|---|---|---|---|---|---|---|---|---|
+| 2K | 718.1 | 742.1 | 804.7 | 925.3 | 669.6 | 612.7 | 661.5 | 690.9 |
+| 16K | 671.4 | 697.2 | 823.5 | 973.3 | 644.6 | 594.4 | 621.6 | 651.6 |
+| 64K | 652.6 | 678.7 | 836.5 | 938.5 | 616.6 | 606.4 | 594.9 | 619.4 |
+| 128K | 631.1 | 657.8 |  |  |  |  |  |  |
+| 256K | 579.3 | 606.4 |  |  |  |  |  |  |
+
+At 4 bits eryth's default decodes 17-28% faster than `--exact-plain` here (5 lengths), with identical output; its prefill differs by -4.5% to -3.2%.
+
+Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_head or ANE paths, or drafting whose output differs from the engine's own greedy decoding). Per engine and length the fastest lossy configuration measured, decode tok/s with the configuration in brackets:
+
+| prompt | mometal decode | mometal prefill | filliptm decode | filliptm prefill | llama.cpp decode | llama.cpp prefill |
+|---|---|---|---|---|---|---|
+| 2K | 149.7 [1] | 800.5 | 153.5 [4] | (1,131 GPU time) | 58.3 [6] | 611.9 |
+| 16K | 136.4 [2] | 814.1 | 134.8 [5] | 972.8 | 51.0 [6] | 568.6 |
+| 64K | 134.3 [3] | 955.4 | 144.9 [5] | 939.3 | 46.5 [6] | 542.0 |
+
+1. mometal server, KV16, DFlash (`--kv-bits 16 --invariant --ane-models off --no-pld --dflash dflash2`): output differs from its own greedy at token 36 of 256 at 16K
+2. mometal server, KV8 (default), DFlash + PLD (`--ane-unaligned --dflash dflash2`): output differs from its own greedy at token 75 of 256 at 16K
+3. mometal CLI, KV8 (default), DFlash (`--ane-unaligned --dflash dflash2`): lossy defaults on: 8-bit KV, approximate lm_head (FastLmHead)
+4. filliptm CLI, KV8, DFlash (`--kv-bits 8 --dflash dflash2`): lossy defaults on: 8-bit KV, ANE FP16-copy projections
+5. filliptm server, KV16, DFlash (`--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2`): output differs from its own greedy at token 21 of 256 at 64K
+6. llama.cpp server, KV f16, MTP: output differs from its own greedy at token 177 of 256 at 16K
+
+<details><summary>Rows behind each value</summary>
+
+| column | prompt | run id | config | prefill clock / decode clock | attempts |
+|---|---|---|---|---|---|
+| eryth | 2K | `20261217-203132-eryth022-default-2048` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 16K | `20261217-203436-eryth022-default-16384` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 64K | `20261217-203919-eryth022-default-65536` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 128K | `20261217-204652-eryth022-default-131072` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth | 256K | `20261217-210940-eryth022-default-262144` | eryth CLI, W4, KV 16, rule:mtp1 | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 2K | `20261217-203012-eryth022-plain-2048` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 16K | `20261217-203251-eryth022-plain-16384` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 64K | `20261217-203622-eryth022-plain-65536` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 128K | `20261217-204218-eryth022-plain-131072` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 1 |
+| eryth --exact-plain | 256K | `20261217-210058-eryth022-plain-262144` | eryth CLI, W4, KV 16, plain | engine host wall (mach time around the GPU-synced prefill, ends with the first token) / engine host wall over the decode loop, (N-1)/t after the first token | 2 |
+| filliptm | 2K | `20261217-165607-filliptm-exact-2048` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm | 16K | `20261217-170040-filliptm-exact-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| filliptm | 64K | `20261217-170845-filliptm-exact-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --ane-models off --mtp off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm (lossy) | 2K | `20261217-181604-filliptm-cli-df-2048` | filliptm bench CLI (canonical text), W4, KV 8, dflash, `--kv-bits 8 --dflash dflash2` | GPU time only (command-buffer GPU ms summed by the engine; no wall clock printed) / engine wall (steady_clock over the decode loop; N tokens after the first, no EOS stop) | 5 |
+| filliptm (lossy) | 16K | `20261217-170131-filliptm-exact-df-16384` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| filliptm (lossy) | 64K | `20261217-171039-filliptm-exact-df-65536` | filliptm-qwen4-metal4 HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --ane-models off --mtp off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| llama-bench Q4_0 ‡ | 2K | `20261217-162346-llamabench-q40-2048` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 10, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 1 |
+| llama-bench Q4_0 ‡ | 16K | `20261217-162539-llamabench-q40-16384` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 10, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 1 |
+| llama-bench Q4_0 ‡ | 64K | `20261217-190513-llamabench-q40-65536` | llama-bench (synthetic), Q4_0, KV f16, plain, `{"backends": "MTL,BLAS", "fa": 1, "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "threads": 10, "type_k": "f16", "type_v": "f16"}` | llama-bench internal (separate -p run, synthetic tokens, avg_ts) / llama-bench internal (separate -n run at depth, avg_ts) | 4 |
+| llama.cpp (lossy) | 2K | `20261217-195618-llamarc-mtp-2048` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp (lossy) | 16K | `20261217-200042-llamarc-mtp-16384` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp (lossy) | 64K | `20261217-200723-llamarc-mtp-65536` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, draft-mtp, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0} -md mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 2K | `20261217-202323-llamarc-q40-2048` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 16K | `20261217-202457-llamarc-q40-16384` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp Q4_0 | 64K | `20261217-202644-llamarc-q40-65536` | llama-server HTTP (race_client, client clock), Q4_0, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 2K | `20261217-195459-llamarc-plain-2048` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 16K | `20261217-195855-llamarc-plain-16384` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| llama.cpp UD-Q4_K_M | 64K | `20261217-200414-llamarc-plain-65536` | llama-server HTTP (race_client, client clock), UD-Q4_K_M, KV f16, plain, `{"cache_prompt": false, "fa": "on", "ignore_eos": true, "kv": "f16", "n_batch": 2048, "n_ubatch": 512, "ngl": 99, "slots": 1, "temperature": 0}` | client wall (race_client.py: request send to the first streamed token; prompt / TTFT); llama-server's own rate kept as server_prefill_tps / client wall between the first and last streamed token, (usage - 1) / t; llama-server's own rate kept as server_decode_tps | 1 |
+| mlx-vlm | 2K | `20261217-121322-mlxvlm-2048` | mlx-vlm Python (ref.py), W4, KV bf16, plain, `prefill_step 2048` | Python perf_counter wall (tools/ref.py: input array built before t0, ends at the first yielded token) / Python perf_counter wall over the yielded tokens, (N-1)/(t_last - t_first) | 7 |
+| mlx-vlm | 16K | `20261217-134008-mlxvlm-16384` | mlx-vlm Python (ref.py), W4, KV bf16, plain, `prefill_step 2048` | Python perf_counter wall (tools/ref.py: input array built before t0, ends at the first yielded token) / Python perf_counter wall over the yielded tokens, (N-1)/(t_last - t_first) | 7 |
+| mlx-vlm | 64K | `20261217-121633-mlxvlm-65536` | mlx-vlm Python (ref.py), W4, KV bf16, plain, `prefill_step 2048` | Python perf_counter wall (tools/ref.py: input array built before t0, ends at the first yielded token) / Python perf_counter wall over the yielded tokens, (N-1)/(t_last - t_first) | 1 |
+| mometal | 2K | `20261217-165444-mometal-exact-2048` | mometal HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --invariant --ane-models off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal | 16K | `20261217-165731-mometal-exact-16384` | mometal HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --invariant --ane-models off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal | 64K | `20261217-170456-mometal-exact-65536` | mometal HTTP server (race_client), W4, KV 16, plain, `--kv-bits 16 --invariant --ane-models off --no-pld --no-dflash` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 2 |
+| mometal (lossy) | 2K | `20261217-165527-mometal-exact-df-2048` | mometal HTTP server (race_client), W4, KV 16, dflash, `--kv-bits 16 --invariant --ane-models off --no-pld --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 1 |
+| mometal (lossy) | 16K | `20261217-175440-mometal-rec-df-16384` | mometal HTTP server (race_client), W4, KV engine default, dflash+pld, `--ane-unaligned --dflash dflash2` | client wall (time.time from request send to the first non-empty SSE text; prompt / TTFT) / client wall between the first and last SSE text, (usage - 1) / t; server-logged rate kept as server_decode_tps | 4 |
+| mometal (lossy) | 64K | `20261217-182453-mometal-cli-df-65536` | mometal bench CLI (canonical text), W4, KV engine default, dflash, `--ane-unaligned --dflash dflash2` | engine wall (steady_clock around the GPU-synced prefill, includes the first token) / engine wall (steady_clock over the decode loop; N tokens after the first, no EOS stop) | 4 |
+
+</details>
+<!-- /canon:results -->
+
+The M4 Max rows of 2026-12-16 on the legacy prompts (section 1) are superseded by the rows above; they stay in
+`results.jsonl` and in the git history of this page.
 
 ## 6. Correctness
 
