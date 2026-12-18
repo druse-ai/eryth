@@ -44,6 +44,28 @@ exact in the batched path's sense: chunking does not change its result. It is no
 the canonical 2K prompt (M5 Max) the two outputs part ways at the 10th generated token. Teacher-forced through
 mlx-vlm, both agree on 61 of 64 tokens (max logprob gap 0.5 with tensor ops, 0.375 without).
 
+## Prefill without tensor ops
+
+The kernels of [prefill without tensor ops](prefill-no-tensor-ops.md) are bit-identical to the ones they replace,
+except `attn_mma_p` (`QW_ATTMMA`, on by default). With `QW_ATTMMA=0`, greedy tokens and top-5 logit dumps of 128
+steps are byte-identical to the build without them at 2K, 16K and 64K (M4 Max, canonical prompts, `--kv 16
+--exact-plain`).
+
+`attn_mma_p` is exact only in the chunk-invariant sense: it reorders the attention sums (every q.k and p.v product
+is the fp32 product; P is split into three bf16 terms that add up to it exactly), so a prompt gives the same result
+however it is chunked (`tools/cache_exact_test.py`: max |dlogprob| 0.0), but its logits are not bit-identical to
+`attn_decode`'s. On random data the two differ in 0.01-0.07% of the bf16 outputs, by one ulp, and are equally far
+from a float64 reference (`tools/attn_check.mm`). It passes the E2 gate `eryth tune` uses for summation-order
+knobs (teacher-forced on mlx-vlm 0.8.5's greedy tokens, 32 steps: agreement may drop by at most 1 and the mean KL
+grow by at most 0.004):
+
+| prompt | attention | agree / 32 | mean KL | max KL |
+|---|---|---|---|---|
+| 2K | `attn_decode` (`QW_ATTMMA=0`) | 31 | 0.0083 | 0.062 |
+| 2K | `attn_mma_p` | 31 | 0.0068 | 0.070 |
+| 16K | `attn_decode` (`QW_ATTMMA=0`) | 28 | 0.0128 | 0.166 |
+| 16K | `attn_mma_p` | 30 | 0.0093 | 0.104 |
+
 ## Prompt caching
 
 A cached state is exact only if it was computed with the same arithmetic as a fresh prefill. Every piece prefilled on

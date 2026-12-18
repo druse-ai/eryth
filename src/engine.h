@@ -373,6 +373,7 @@ struct Engine {
   // logits row 0 and its argmax in amax[0]
   // next_tok: the token after the chunk (the next chunk's first), or -1 at the end of the prompt (MTP entries only)
   void encode_prefill_chunk(id<MTLCommandBuffer> cb, int C, int pos0, bool want_head, int next_tok = -1);
+#include "prefill_sg.inc"
   // ------------------------------------------------------------ fast mode (--fast; lossy, off by default)
   // Fast verify (QW_FASTVP=1): a DFlash verify pass of C = 1 + drafts rows (C <= NTMAX) through the batched prefill
   // kernels, whose matmuls read each weight once for all rows. An exact pass through the decode kernels costs 3.75x

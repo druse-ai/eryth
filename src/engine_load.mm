@@ -8,7 +8,7 @@ void Engine::dump_h(id<MTLBuffer> src, size_t off, int idx) {
   id<MTLBlitCommandEncoder> bl = [pcb blitCommandEncoder];
   [bl copyFromBuffer:src sourceOffset:off toBuffer:dump2 destinationOffset:(size_t)idx * S.HCD * 2 size:S.HCD * 2];
   [bl endEncoding];
-  enc = [pcb computeCommandEncoder];
+  enc = prefill_enc(pcb, false);
   [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
 }
 
@@ -19,7 +19,7 @@ void Engine::snap(int which) {
   [bl copyFromBuffer:H sourceOffset:0 toBuffer:probebuf
         destinationOffset:((size_t)which * probe_cap + sp.pos0) * S.HCD * 2 size:(size_t)nt * S.HCD * 2];
   [bl endEncoding];
-  enc = [pcb computeCommandEncoder];
+  enc = prefill_enc(pcb, false);
   [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
 }
 

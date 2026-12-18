@@ -661,6 +661,7 @@ int main(int argc, char** argv) {
                jstr(ev("QW_BM32")).c_str(), jstr(ev("QW_NOSPLITK")).c_str(), jstr(ev("QW_BMG64")).c_str(),
                jstr(ev("QW_SPIN")).c_str(), jstr(ev("QW_MAXTG")).c_str());
       srow = srow.substr(0, srow.size() - 1) + kb;
+      srow.insert(srow.size() - 2, ", \"sg_prefill\": " + jstr(e.sg_knobs()));  // prefill_sg.inc
     }
     if (mtpk > 0 || e.df_k > 0) {  // MTP / DFlash: acceptance by draft position, GPU time per round (draft, verify by size)
       const Engine::GenStats& g = e.gs;
