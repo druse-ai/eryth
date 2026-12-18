@@ -244,7 +244,6 @@ struct Store {
   std::vector<bool> copied;
   std::vector<id<MTLBuffer>> bufs;
   std::map<std::string, Tensor> t;
-  mutable int underaligned = 0;  // quantized views whose weight offset is below the vector-load alignment
   void open(const std::string& dir, id<MTLDevice> dev) {
     DIR* d = opendir(dir.c_str());
     if (!d) die("cannot open %s", dir.c_str());
@@ -389,9 +388,8 @@ struct Store {
     m.bits = (int)(w.shape.back() * 32 / m.K);
     if (m.bits != 4 && m.bits != 8) die("%s: %d-bit weights (4 or 8 supported)", base.c_str(), m.bits);
     if (m.w % 4 || m.s % 2 || m.b % 2) die("misaligned tensor %s", base.c_str());
-    // the kernels load 16 4-bit values as uint2 and 16 8-bit values as uint4, which Metal specifies for 8/16-byte
-    // aligned addresses; mlx-community files place many tensors at 4 mod 8/16 (counted, reported at init)
-    if (m.w % (m.bits == 8 ? 16 : 8)) ++underaligned;
+    // 4 bytes is all the kernels need: they load 16 4-bit or 8-bit values as packed_uint2/packed_uint4 (ldw, ldq in
+    // kernels.metal), because mlx-community files place many tensors at 4 mod 8/16
     return m;
   }
   // q() of a matrix whose size the kernels fix
@@ -665,9 +663,6 @@ struct Engine {
     fprintf(stderr, "[eryth] device %s, %s layout, %d-bit, nsg %d, %zu files\n", name.c_str(), vlm ? "mlx-vlm" : "mlx-lm",
             bits, nsg, st.maps.size());
     build_model();
-    if (st.underaligned)
-      fprintf(stderr, "[eryth] note: %d quantized weight views are 4-byte aligned only (vector loads want %d)\n", st.underaligned,
-              bits == 8 ? 16 : 8);
     compile();
     if (maxctx <= 0) {
       // auto: the native 1M context, capped by what fits in the GPU working set next to the weights
