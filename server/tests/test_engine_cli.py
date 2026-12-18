@@ -129,9 +129,76 @@ class TestSafetensors(unittest.TestCase):
         self.bad(quantized(w=(1, 1), s=(1, n)), "bad row width")
 
 
+# config.json of Qwen4-35B-A3B (mlx-community 4- and 8-bit), the fields the engine checks at load
+TEXT_CONFIG = {"num_hidden_layers": 40, "hidden_size": 2048, "vocab_size": 248320, "num_experts": 256,
+               "num_experts_per_tok": 8, "moe_intermediate_size": 512, "num_attention_heads": 16, "head_dim": 256,
+               "eos_token_id": 248044}
+CONFIG = {"model_type": "qwen4_moe", "eos_token_id": [248046, 248044], "text_config": TEXT_CONFIG}
+
+
+def model_dir(d, config=CONFIG):
+    if config is not None:
+        (Path(d) / "config.json").write_text(config if isinstance(config, str) else json.dumps(config))
+    return d
+
+
+class TestModelConfig(unittest.TestCase):
+    """config.json is checked against the shapes the engine is built for, before any weight is read."""
+
+    def load(self, config, files=None):
+        with tempfile.TemporaryDirectory() as d:
+            model_dir(d, config)
+            for name, data in (files or {}).items():
+                (Path(d) / name).write_bytes(data)
+            return run("serve", "--model", d, env={"QW_TUNE": "off"})
+
+    def refused(self, config, message):
+        r = self.load(config)
+        self.assertEqual(r.returncode, 1, r)
+        self.assertIn("config.json", r.stderr)
+        self.assertIn(message, r.stderr)
+
+    def test_other_models_are_refused(self):
+        for k, v in (("num_hidden_layers", 48), ("hidden_size", 4096), ("vocab_size", 151936), ("num_experts", 128),
+                     ("num_experts_per_tok", 10), ("moe_intermediate_size", 768), ("num_attention_heads", 32),
+                     ("head_dim", 128), ("num_hidden_layers", "40"), ("num_hidden_layers", 40.5)):
+            self.refused({**CONFIG, "text_config": {**TEXT_CONFIG, k: v}}, k)
+        missing = dict(TEXT_CONFIG)
+        del missing["num_experts"]
+        self.refused({**CONFIG, "text_config": missing}, "no num_experts")
+
+    def test_other_eos_ids_are_refused(self):
+        self.refused({**CONFIG, "eos_token_id": [151645, 248044]}, "eos_token_id 151645")
+        self.refused({**CONFIG, "text_config": {**TEXT_CONFIG, "eos_token_id": 2}}, "eos_token_id 2")
+        no_eos = {k: v for k, v in TEXT_CONFIG.items() if k != "eos_token_id"}
+        self.refused({"text_config": no_eos}, "no eos_token_id")
+
+    def test_missing_or_broken_file(self):
+        self.refused(None, "config.json: No such file")
+        self.refused("{", "not a JSON object")
+        self.refused("[]", "not a JSON object")
+
+    def test_matching_config_goes_on_to_the_weights(self):
+        flat = {**TEXT_CONFIG, "eos_token_id": [248046, 248044]}  # the mlx-lm layout: no text_config
+        for config in (CONFIG, flat):
+            r = self.load(config)
+            self.assertEqual(r.returncode, 1, r)
+            self.assertNotIn("config.json", r.stderr)
+            self.assertTrue("no safetensors" in r.stderr or "no Metal device" in r.stderr, r.stderr)
+
+    def test_a_layer_past_the_last_is_refused(self):
+        r = self.load(CONFIG, {"model.safetensors": safetensors({"model.layers.40.mlp.gate.weight": ("U8", [4], 0, 4)},
+                                                                bytes(4))})
+        self.assertEqual(r.returncode, 1, r)
+        if "no Metal device" in r.stderr:
+            self.skipTest("no Metal device")
+        self.assertIn("tensor model.layers.40.mlp.gate.weight, but this engine is built for 40 layers", r.stderr)
+
+
 class TestModelFiles(unittest.TestCase):
     def test_wrong_shape_is_refused_before_use(self):
         with tempfile.TemporaryDirectory() as d:
+            model_dir(d)
             data = quantized().replace(b'"x.', b'"model.embed_tokens.')
             h = len(data) - 8 - 4 * 8 * 4 - 2 * 4 * 2
             (Path(d) / "model.safetensors").write_bytes(struct.pack("<Q", h) + data[8:])
@@ -144,6 +211,7 @@ class TestModelFiles(unittest.TestCase):
     def test_fifo_and_directory(self):
         for make in (os.mkfifo, os.mkdir):
             with tempfile.TemporaryDirectory() as d:
+                model_dir(d)
                 make(os.path.join(d, "model.safetensors"))
                 r = run("serve", "--model", d, env={"QW_TUNE": "off"}, timeout=20)
                 self.assertEqual(r.returncode, 1, r)

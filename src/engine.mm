@@ -48,6 +48,8 @@ static const int NQH = 16, HD = 256, QPD = 8192, IHD = 128, CR = 4, BTOPK = 512;
 static const int NLAYER = 40, VOCAB = 248320, PLE_LAYER = 1;
 static const int ROUTE_STRIDE = 1024;  // bytes per layer of the route buffer (struct Route is 808); MTP block last
 static const int NTMAX = 8, NSLOT = NTMAX + 1;  // a smode-0 pass of NTMAX tokens writes NTMAX slots after cur
+// end-of-sequence ids the CLI stops at; the text model's own (text_config.eos_token_id) also pads the PLE n-gram hash
+static const int STOP_IDS[2] = {248046, 248044}, TEXT_EOS = 248044;
 
 struct StepP { int pos0, nt, cur, smode, nslot, chain, maxctx, write_logits, commit_m, ntmax; };
 struct MM4P { uint32_t rows[4]; uint32_t K; };
@@ -184,6 +186,51 @@ struct JP {
   // a whole document: one value and nothing but whitespace after it
   JV doc() { JV v = val(); ws(); if (p != e) fail(); return v; }
 };
+
+// ------------------------------------------------------------------ the model's config.json
+// The engine is built for one model's shapes (the constants above). config.json is checked against them at load, so
+// another model, or another size of this one, stops with a clear message instead of loading as noise. "" if it matches.
+static std::string model_config_error(const std::string& dir) {
+  const std::string p = dir + "/config.json";
+  FILE* f = fopen(p.c_str(), "rb");
+  if (!f) return p + ": " + strerror(errno) + " (--model must be a model snapshot directory)";
+  std::string s;
+  char b[65536];
+  for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0 && s.size() < (16u << 20);) s.append(b, n);
+  fclose(f);
+  JP jp{s.data(), s.data() + s.size()};
+  JV c = jp.doc();
+  if (jp.bad || c.t != JV::OBJ) return p + ": not a JSON object";
+  const JV* tc = c.get("text_config");  // mlx-vlm layout; mlx-lm has the text model's fields at the top
+  const JV& m = tc && tc->t == JV::OBJ ? *tc : c;
+  struct Want { const char* k; int v; };
+  for (const Want& w : {Want{"num_hidden_layers", NLAYER}, Want{"hidden_size", HID}, Want{"vocab_size", VOCAB},
+                        Want{"num_experts", NE}, Want{"num_experts_per_tok", TOPK}, Want{"moe_intermediate_size", FFN},
+                        Want{"num_attention_heads", NQH}, Want{"head_dim", HD}}) {
+    const JV* v = m.get(w.k);
+    long long x;
+    if (!v) return p + ": no " + w.k + "; this engine runs Qwen4-35B-A3B only";
+    if (!v->is_int(INT32_MIN, INT32_MAX, &x) || x != w.v)
+      return p + ": " + w.k + " is " + (v->t == JV::NUM ? v->s : std::string("not an integer")) + ", but this engine is built for " +
+             std::to_string(w.v) + " (Qwen4-35B-A3B only)";
+  }
+  int listed = 0;
+  for (const JV* v : {c.get("eos_token_id"), tc ? tc->get("eos_token_id") : nullptr}) {
+    if (!v || v->t == JV::NUL) continue;
+    std::vector<const JV*> ids;
+    if (v->t == JV::ARR) for (auto& y : v->a) ids.push_back(&y);
+    else ids.push_back(v);
+    for (const JV* y : ids) {
+      long long x;
+      if (!y->is_int(0, VOCAB - 1, &x) || (x != STOP_IDS[0] && x != STOP_IDS[1]))
+        return p + ": eos_token_id " + (y->t == JV::NUM ? y->s : std::string("not an integer")) + " is not one of this engine's (" +
+               std::to_string(STOP_IDS[0]) + ", " + std::to_string(STOP_IDS[1]) + ")";
+      ++listed;
+    }
+  }
+  if (!listed) return p + ": no eos_token_id";
+  return "";
+}
 
 // ------------------------------------------------------------------ safetensors store
 struct Tensor { int file; size_t off; size_t nbytes; std::string dtype; std::vector<int64_t> shape; };
@@ -579,6 +626,7 @@ struct Engine {
     if (nsg_override < 0 || nsg_override > 8 || (nsg_override & (nsg_override - 1))) die("--nsg must be 1, 2, 4 or 8");
     NSPLIT = (2048 + CR + kspl - 1) / kspl;
     bkrow = bk8 ? IHD + IHD / 16 : IHD * 2;
+    if (const std::string err = model_config_error(dir); !err.empty()) die("%s", err.c_str());
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
     queue = [dev newCommandQueue];
@@ -603,6 +651,12 @@ struct Engine {
     if (nax && !getenv("QW_CMAX")) CMAX = 4096;  // tensor-op matmuls: 4096-token chunks prefill 3-4% faster (M5 Max)
     double t0 = now_s();
     st.open(dir, dev);
+    // tensors of a layer past the last one: a deeper model of the same width, which would load and run 40 layers
+    const std::string extra = (st.has("language_model.model.embed_tokens.weight") ? "language_model.model.layers." : "model.layers.") +
+                              std::to_string(NLAYER) + ".";
+    auto ex = st.t.lower_bound(extra);
+    if (ex != st.t.end() && ex->first.compare(0, extra.size(), extra) == 0)
+      die("%s: tensor %s, but this engine is built for %d layers", dir.c_str(), ex->first.c_str(), NLAYER);
     if (!mtp_path.empty()) st.add_file(mtp_path, dev);
     vlm = st.has("language_model.model.embed_tokens.weight");
     pre = vlm ? "language_model.model." : "model.";
@@ -938,7 +992,7 @@ struct Engine {
       prime += 1; while (!is_prime(prime)) prime += 1;
       pleP.sizes[h] = prime; pleP.offs[h] = total; total += prime;
     }
-    pleP.eos = 248044;
+    pleP.eos = TEXT_EOS;
     std::string tb = pp + "ple_embedding.ngram_embedding.";
     std::vector<PleTab> tabs;
     int bits_ple = 0;
@@ -4368,7 +4422,7 @@ int main(int argc, char** argv) {
     std::vector<int> prompt = read_ids(ids_path);
     if ((long)prompt.size() + gen + 8 > e.maxctx) die("prompt %zu + gen %d exceeds the context %d", prompt.size(), gen, e.maxctx);
     if (spec > 3) die("--spec max 3 (verify passes of up to 4 tokens)");
-    const std::vector<int> eos = {248046, 248044};
+    const std::vector<int> eos(STOP_IDS, STOP_IDS + 2);
     auto is_eos = [&](int t) { return std::find(eos.begin(), eos.end(), t) != eos.end(); };
     FILE* fl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "w");
     if (!dump_logits.empty() && !fl) die("--dump-logits %s: %s", dump_logits.c_str(), strerror(errno));

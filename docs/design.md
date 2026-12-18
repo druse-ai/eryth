@@ -76,6 +76,10 @@
   - `QW_MAXTG=1` (experiment, off): decode pipelines built on first use with `maxTotalThreadsPerThreadgroup` set to
     their dispatch size. Slightly faster on an M4 Max, exact, but only when built lazily (the same pipelines built at
     init gain nothing, for reasons not understood), and the first request would pay the builds.
+- **Model check at load.** The shapes are compile-time constants, so `config.json` must match them before any
+  weight is read: layers, hidden size, vocabulary, experts and experts per token, expert width, attention heads, head
+  size, and end-of-sequence ids. A tensor of a layer past the last stops the load too. Every tensor's shape, type and
+  bit width is checked as it is first used.
 - **GPU errors.** Every command buffer's completion status is checked; a failed one stops the engine (exit 1)
   before any state built from it is published, so a server never serves from a half-written state.
 - **Decode changes after the Correctness table below (2026-12-16 evening).** Attention splits the keys into
