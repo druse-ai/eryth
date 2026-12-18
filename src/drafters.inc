@@ -423,7 +423,8 @@ static void write_safetensors(const std::string& path, const std::map<std::strin
     off += kv.second.data.size();
   }
   h += "}";
-  while (h.size() % 8) h += ' ';
+  // tensor data starts 16-aligned, so Store::add_file maps the file instead of copying it (8 + header length)
+  while ((8 + h.size()) % 16) h += ' ';
   std::string tmp = path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");
   if (!f) die("cannot write %s", tmp.c_str());
@@ -870,6 +871,24 @@ static int selftest_drafters(int argc, char** argv) {
   file("4 bytes", "abcd", false);
   file("empty", "", false);
   file("header not JSON", le(8) + "notjson!" + "abcd", false);
+  // write_safetensors: the tensor data starts 16-aligned (the loader's no-copy condition) at every header length, and
+  // the tensor digest (what the pinned hashes cover) does not depend on the padding
+  std::string sum0;
+  for (int k = 0; k < 16; ++k) {
+    const std::string p = dir + "/w.safetensors";
+    write_safetensors(p, {{"a", STensor{"U8", {4}, "abcd"}}}, {{"pad", std::string(k, 'x')}});
+    uint64_t wl = 0;
+    FILE* f = fopen(p.c_str(), "rb");
+    const bool rd = f && fread(&wl, 8, 1, f) == 1;
+    if (f) fclose(f);
+    JV h;
+    ck("written header length " + std::to_string(wl) + ": data 16-aligned and readable",
+       rd && (8 + wl) % 16 == 0 && st_read(p, &h));
+    const std::string sum = tensors_sha256(p);
+    if (k == 0) sum0 = sum;
+    ck("written tensor digest independent of the padding", sum == sum0);
+    unlink(p.c_str());
+  }
   {
     const std::string p = dir + "/fifo.safetensors";
     mkfifo(p.c_str(), 0600);
