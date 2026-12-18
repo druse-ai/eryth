@@ -12,6 +12,12 @@ L=${LOCK:+lockf -k $LOCK}
 pass=0; fail=0
 ok() { if eval "$2"; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
 run() { $L "$@" --model $M --quiet --results - --warmup 0 > $T/last.out 2> $T/last.err; }
+f() {  # fields of the last row: f preset settings.ctx ... (no quotes or brackets, so it also works inside ok's eval)
+  tail -1 $T/last.out | python3 -c '
+import functools, json, sys
+r = json.loads(sys.stdin.read())
+print(*[json.dumps(functools.reduce(lambda o, k: o[k], a.split("."), r)).strip("\"") for a in sys.argv[1:]])' "$@"
+}
 ok "selftest-bk8" "$L $FIX selftest-bk8 > $T/bk8.txt; r=\$?; cat $T/bk8.txt; [ \$r = 0 ]"
 ok "selftest-spec" "$L $FIX selftest-spec > /dev/null"
 ok "selftest-dist" "$L $FIX selftest-dist > /dev/null"
@@ -46,6 +52,16 @@ fi
 ok "fix spec dump == greedy dump (index by token, bit-identical rows)" "cmp -s $T/ds_fix.txt $T/d_fix.txt"
 run $FIX --ids $I --gen 16 --spec 3 --ctx 4096 --draft-test $T/g_fix.txt:wrong --out $T/sw_fix.txt
 ok "fix spec with wrong drafts = greedy" "cmp -s $T/sw_fix.txt $T/g_fix.txt"
+# --tf of the engine's own greedy tokens picks them all: after 8 prompt tokens (below QW_PMIN: the prefill leaves its
+# conv rows pending) and after 16 (batched prefill)
+for n in 8 16; do
+  tr -cs '0-9' '\n' < $I | grep . | head -$n > $T/p$n.txt
+  run $FIX --ids $T/p$n.txt --gen 16 --ctx 4096 --out $T/gp$n.txt
+  for w in 8 1; do
+    run $FIX --ids $T/p$n.txt --ctx 4096 --tf $T/gp$n.txt --tf-out $T/tf.fvk --tf-width $w
+    ok "--tf after $n prompt tokens, width $w: top-1 = greedy $(f top1_eq_tf)/16" "[ \"\$(f rows top1_eq_tf)\" = '16 16' ]"
+  done
+done
 # input validation
 ok "gen 0 rejected" "! run $FIX --ids $I --gen 0 && grep -q 'gen must be' $T/last.err"
 printf '1 2 x 3\n' > $T/bad1.txt; ok "malformed ids rejected" "! run $FIX --ids $T/bad1.txt --gen 2 && grep -q malformed $T/last.err"
@@ -85,12 +101,6 @@ grep -h "note:" $T/last.err | head -1
 fi
 # presets: exact, balanced and fastest = plain greedy, max-context = plain greedy with kv 8; flags win; rows say what ran
 unset QW_PRESET
-f() {  # fields of the last row: f preset settings.ctx ... (no quotes or brackets, so it also works inside ok's eval)
-  tail -1 $T/last.out | python3 -c '
-import functools, json, sys
-r = json.loads(sys.stdin.read())
-print(*[json.dumps(functools.reduce(lambda o, k: o[k], a.split("."), r)).strip("\"") for a in sys.argv[1:]])' "$@"
-}
 for p in exact balanced fastest; do
   run $FIX --ids $I --gen 16 --preset $p --out $T/p_$p.txt
   ok "--preset $p = plain greedy (draft $(f settings.draft settings.draft_max), ctx $(f ctx))" "cmp -s $T/p_$p.txt $T/g_fix.txt && [ \"\$(f preset settings.exact settings.kv_bits settings.ctx)\" = \"$p true 16 \$(f ctx)\" ]"
