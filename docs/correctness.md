@@ -73,7 +73,7 @@ diverges early when the first token is a near-tie, but stays on topic.
 | MTP drafts equal plain greedy | `tools/mtp_check.sh MODEL MTP_WEIGHTS GEN IDS...` |
 | DFlash equals plain greedy | `build/eryth ... --dflash DIR --ref-tokens FILE` (row field `tokens_matched_vs_ref`) |
 | default drafting, `--exact-plain`, the drafter lookup | `tools/default_check.sh MODEL IDS MTP_FILE [DFLASH_DIR]` |
-| serve mode: restore, split prefill, copy-on-write, sampling, stops, streaming, MTP | `tools/serve_test.py --model M --ids F --mtp-weights FILE` |
+| serve mode: restore, split prefill, copy-on-write, sampling, stops, streaming, MTP, field types | `tools/serve_test.py --model M --ids F --mtp-weights FILE` |
 | prompt cache | `tools/cache_exact_test.py --model M --ids F` |
 | CLI limits, logit dumps, presets, `selftest-bk8`, `-spec`, `-dist`, `-nan`, `-presets` | `tools/cli_check.sh MODEL IDS` |
 | server on the real engine | `tools/stream_check.py`, `server/smoke.py`, `server/chat_check.py --stream` |
