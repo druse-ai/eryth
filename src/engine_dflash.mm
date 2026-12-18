@@ -132,7 +132,7 @@ void Engine::build_df() {
     df_selp = df_quant(ds, "candidate_selector.hidden_projection.weight", 256, S.HID);
     auto table = [&](const char* name) {
       const Tensor& x = ds.get(name);
-      if (x.dtype != "BF16" || x.shape.size() != 2 || x.shape[0] != (size_t)S.VOCAB || x.shape[1] != 256)
+      if (x.dtype != "BF16" || x.shape.size() != 2 || x.shape[0] != S.VOCAB || x.shape[1] != 256)
         die("dflash: %s shape", name);
       id<MTLBuffer> b = [dev newBufferWithBytes:ds.ptr(x) length:(size_t)S.VOCAB * 256 * 2 options:MTLResourceStorageModeShared];
       if (!b) die("dflash: alloc failed for %s", name);
