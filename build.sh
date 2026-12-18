@@ -26,7 +26,7 @@ else
   cargo build --release --locked --manifest-path server-rs/Cargo.toml --lib
   server=(server-rs/target/release/liberyth_server.a)
 fi
-clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wno-unused-function -Ibuild src/engine.mm "${server[@]}" \
+clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wno-unused-function -Ibuild src/*.mm "${server[@]}" \
   -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -framework Metal -framework Foundation -framework IOKit -Wl,-dead_strip \
   -o build/eryth
 if [ "${ERYTH_STRIP:-0}" = 1 ]; then strip build/eryth; fi

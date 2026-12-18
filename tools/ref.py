@@ -125,7 +125,7 @@ def cmd_gen(a):
             for i, tp in enumerate(tops):
                 f.write(f"{i} " + " ".join(f"{k}:{v:.5f}" for k, v in tp) + "\n")
     n = len(out) - 1
-    # decode tok/s after warm-up, defined as in src/engine.mm: over the decoded tokens' times (tt[0] is the first
+    # decode tok/s after warm-up, defined as in src/main.mm: over the decoded tokens' times (tt[0] is the first
     # token, which comes from prefill), skip the first W intervals after the first decoded token. That leaves out the
     # first W + 1 = 9 decode intervals, the same as the engine. Before this, ref.py measured from tt[W] and left out 8.
     W = 8

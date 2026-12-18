@@ -1,4 +1,4 @@
-// Drafter weights: where eryth finds them without flags, and `eryth drafters`, which makes them (included by engine.mm).
+// Drafter weights: where eryth finds them without flags, and `eryth drafters`, which makes them.
 //
 // Fast exact decoding (the default) drafts with the model's MTP head or the DFlash 2 drafter and keeps exactly the
 // tokens plain greedy decoding would produce. Neither ships with the mlx-community conversions, and we do not
@@ -15,6 +15,7 @@
 // and <cache>/dflash2/ (the layout of the presets' pull-drafters).
 
 #include <CommonCrypto/CommonDigest.h>
+#include "cli.h"
 
 static const char* kMtpRepo = "Qwen/Qwen4-35B-A3B";
 static const char* kMtpRev = "c93e56b88723044caa5fb44d752795e41f7a0cc8";
@@ -33,13 +34,13 @@ static const DfFile kDfFiles[] = {
 static bool file_exists(const std::string& p) { struct stat sb; return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode); }
 static bool has_suffix(const std::string& s, const char* e) { size_t n = strlen(e); return s.size() >= n && !s.compare(s.size() - n, n, e); }
 
-static std::string drafter_cache() {
+std::string drafter_cache() {
   if (const char* d = getenv("ERYTH_CACHE")) return d;
   const char* h = getenv("HOME");
   return std::string(h ? h : ".") + "/.cache/eryth";
 }
 
-static std::string read_file(const std::string& p, size_t cap = 1 << 26) {
+std::string read_file(const std::string& p, size_t cap) {
   std::string s;
   if (FILE* f = fopen(p.c_str(), "rb")) {
     char b[65536]; size_t n;
@@ -48,7 +49,7 @@ static std::string read_file(const std::string& p, size_t cap = 1 << 26) {
   }
   return s;
 }
-static bool json_obj(const std::string& s, JV& v) {
+bool json_obj(const std::string& s, JV& v) {
   if (s.empty()) return false;
   JP jp{s.data(), s.data() + s.size()};
   v = jp.doc();
@@ -125,7 +126,7 @@ static std::string st_hlen(const std::string& prefix, long long total, uint64_t&
 }
 // a safetensors file on disk (a regular file; FIFOs and devices are not opened for reading): its header as JSON,
 // its checked entries and its header length, or false when anything in it is wrong
-static bool st_read(const std::string& p, JV* h, std::map<std::string, StEntry>* ent = nullptr, uint64_t* hlen = nullptr) {
+bool st_read(const std::string& p, JV* h, std::map<std::string, StEntry>* ent, uint64_t* hlen) {
   const int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return false;
   struct stat sb;
@@ -141,7 +142,7 @@ static bool st_read(const std::string& p, JV* h, std::map<std::string, StEntry>*
   return !h || json_obj(b, *h);
 }
 static bool st_head(const std::string& p, JV& h) { return st_read(p, &h); }
-static int model_bits(const std::string& model, bool must = true) {
+int model_bits(const std::string& model, bool must) {
   JV c;
   if (!json_obj(read_file(model + "/config.json"), c)) { if (must) die("%s/config.json: not found or not JSON (is --model a snapshot dir?)", model.c_str()); return 0; }
   const JV* q = c.get("quantization");
@@ -172,8 +173,7 @@ static bool is_dflash_dir(const std::string& d) {
   return json_obj(read_file(d + "/config.json"), c) && c.get("dflash_config") && st_head(d + "/model.safetensors", h);
 }
 
-struct DrafterPaths { std::string mtp, dflash; };
-static DrafterPaths find_drafters(const std::string& model) {
+DrafterPaths find_drafters(const std::string& model) {
   DrafterPaths d;
   const int bits = model_bits(model, false);
   std::vector<std::string> dirs;
@@ -190,7 +190,7 @@ static DrafterPaths find_drafters(const std::string& model) {
 }
 
 // one line, once per process, when fast exact decoding has nothing to draft with
-static void drafter_hint() {
+void drafter_hint() {
   static bool said = false;
   if (said) return;
   said = true;
@@ -693,7 +693,7 @@ static void get_dflash(const std::string& dir) {
   }
 }
 
-static int drafters_main(int argc, char** argv) {
+int drafters_main(int argc, char** argv) {
   std::string model, out, rev = kMtpRev, only;
   bool with_df = false, force = false, list = false;
   const char* usage = "usage: eryth drafters --model DIR [--with-dflash] [--out DIR] [--force] | --model DIR --list";
@@ -749,7 +749,7 @@ static int drafters_main(int argc, char** argv) {
 // `eryth selftest-drafters fetch URL A B CAP [CDN_HOST]`: one http_fetch from a local test server (server/tests/
 // test_drafters.py), with the URL's host as the pinned host (it gets $HF_TOKEN; no other token is read) and
 // CDN_HOST as the only other host allowed; plain http allowed. Prints "ok <bytes> <sha256>" or dies.
-static int selftest_drafters(int argc, char** argv) {
+int selftest_drafters(int argc, char** argv) {
   if (argc >= 7 && std::string(argv[2]) == "fetch") {
     NSURL* u = [NSURL URLWithString:@(argv[3])];
     if (!u || !u.host) die("bad URL %s", argv[3]);
