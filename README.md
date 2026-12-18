@@ -25,23 +25,23 @@ per model, one command buffer per token.
 ## Performance
 
 <!-- canon:perf -->
-![Decode and prefill tok/s on the M5 Max, eryth vs mometal, filliptm and llama.cpp](docs/perf-m5max.svg)
+![Decode and prefill tok/s on the M4 Max, eryth vs mometal, filliptm and llama.cpp](docs/perf-m4max.svg)
 
-Decode tok/s, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, canonical prompts `eryth-prompts-v1` (the same token ids for every engine). Mac Studio (Mac17,14), Apple M5 Max (18-core CPU: 6 super, 12 performance; 40-core GPU), 128 GB, 614 GB/s rated, macOS 27.2, iogpu.wired_limit_mb 122880, 2026-12-17:
+Decode tok/s, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, canonical prompts `eryth-prompts-v1` (the same token ids for every engine). MacBook Pro (Mac16,6), Apple M4 Max (16-core CPU: 12 performance, 4 efficiency; 40-core GPU), 48 GB, 546 GB/s rated, macOS 26.6.2, iogpu.wired_limit_mb 40960, 2026-12-17:
 
 | prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp | mlx-vlm |
 |---|---|---|---|---|---|---|
-| 2K | 228.6 | 187.4 | 181.6 | 179.8 | 103.0 | 89.3 |
-| 16K | 208.2 | 179.6 | 169.7 | 172.0 | 100.0 | 75.9 |
-| 64K | 195.5 | 175.4 | 173.6 | 176.3 | 92.7 | 56.5 |
-| 128K | 192.9 | 169.0 |  |  |  |  |
-| 256K | 194.9 | 149.2 |  |  |  |  |
+| 2K | 199.5 | 162.0 | 159.0 | 163.5 | 82.5 | 80.0 |
+| 16K | 175.1 | 156.6 | 156.5 | 160.9 | 78.1 | 64.9 |
+| 64K | 188.8 | 149.6 | 150.4 | 151.1 | 68.6 | 46.4 |
+| 128K | 175.6 | 140.8 |  |  |  | 33.4 |
+| 256K | 138.9 | 117.5 |  |  |  | 17.5 |
 
-Every engine here is in an exact configuration (16-bit KV, full lm_head, no approximate path) or a drafted one whose output was measured identical to its own greedy decoding; per engine and length the fastest such configuration measured. eryth's default drafts (MTP at 4 bits, DFlash at 8 bits) and its output equals `--exact-plain`; it decodes 12-31% faster than `--exact-plain` here. llama.cpp: llama-server on the Q4_0 GGUF (the GGUF closest in size to MLX 4-bit). Clocks: eryth is timed in the engine, mometal, filliptm and llama.cpp on the client over their HTTP stream, mlx-vlm in Python. † marks a cell with no uncontended attempt.
+Every engine here is in an exact configuration (16-bit KV, full lm_head, no approximate path) or a drafted one whose output was measured identical to its own greedy decoding; per engine and length the fastest such configuration measured. eryth's default drafts (MTP at 4 bits, DFlash at 8 bits) and its output equals `--exact-plain`; it decodes 12-26% faster than `--exact-plain` here. llama.cpp: llama-server on the Q4_0 GGUF (the GGUF closest in size to MLX 4-bit). Clocks: eryth is timed in the engine, mometal, filliptm and llama.cpp on the client over their HTTP stream, mlx-vlm in Python. † marks a cell with no uncontended attempt.
 
-Lossy modes of the other engines (8-bit KV, approximate lm_head, drafting whose output differs from their own greedy) decode faster, up to 293.8 tok/s here (mometal server, KV16, DFlash, 2K: output differs from its own greedy at token 88 of 256 at 64K). They are listed separately in the benchmarks and are not comparable with exact numbers.
+Lossy modes of the other engines (8-bit KV, approximate lm_head, drafting whose output differs from their own greedy) decode faster, up to 256.5 tok/s here (mometal server, KV16, DFlash, 2K: output differs from its own greedy at token 88 of 256 at 64K). They are listed separately in the benchmarks and are not comparable with exact numbers.
 
-Other machines (M4 Max, M4 Pro), every row, clock and the method: [docs/benchmarks.md](docs/benchmarks.md).
+Other machines (M5 Max, M4 Pro), every row, clock and the method: [docs/benchmarks.md](docs/benchmarks.md).
 <!-- /canon:perf -->
 
 ## Install
