@@ -196,6 +196,16 @@ drafting off; `--fast-exact`, the 0.2.1 flag, is accepted and changes nothing.
   its tensors equals that of `tools/mtp_extract.py`'s output. `--with-dflash` adds every file of
   `RadixArk/Qwen4-35B-A3B-Dflash2` at revision 162f0a55 in `~/.cache/eryth/dflash2/`, each checked by size and
   SHA-256. We do not redistribute either.
+  - What it downloads is checked before it is used. Only https, only from huggingface.co (which alone gets a token)
+    and the CDN hosts its resolve URLs redirect to (`*.hf.co`, `*.huggingface.co`); a redirect anywhere else is
+    refused. Replies are capped before their bodies are read: a range request at its length (256 MB at most), the
+    index at 64 MB, a DFlash file at its pinned size; a server that ignores `Range` or answers other bytes is refused.
+  - Each shard's safetensors header (at most 100 MB) is checked before anything is allocated from it: shard names in
+    the index are plain file names, dtypes are known, shapes are integers whose product (without overflow) matches
+    `data_offsets`, which lie inside the file. What the quantizer does with the tensors is checked too (rows of a
+    multiple of 64 values, the pairs it joins of the same width, 8 GB in all at most). Files on disk (the lookup,
+    `--sha`) get the same header checks. `eryth selftest-drafters` runs these checks on crafted input (no model, no
+    GPU, no network); `server/tests/test_drafters.py` also tests the downloads against a local server.
 - **Without drafter weights** eryth prints one line to stderr (`--quiet` silences it) and decodes plain:
   `eryth: no drafter weights found; eryth drafters --model DIR makes decoding ~20% faster with identical output`.
 - **The drafter rule** (no `--mtp K`, `--df K` or `--draft auto` given):

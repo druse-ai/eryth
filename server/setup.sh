@@ -19,4 +19,4 @@ done
   { echo "setup.sh: .scratch/model does not hold the expected files; delete it and run this again" >&2; exit 1; }
 [ "${1:-}" = "--no-test" ] && exit 0
 cd tests
-../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli test_harden
+../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli test_harden test_drafters

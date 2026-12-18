@@ -4083,6 +4083,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "chip") { printf("%s\n", chip_json(chip_info()).c_str()); return 0; }
   if (argc > 1 && std::string(argv[1]) == "tune") return tune_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "drafters") return drafters_main(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "selftest-drafters") return selftest_drafters(argc, argv);
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;
