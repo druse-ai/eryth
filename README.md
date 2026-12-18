@@ -28,7 +28,7 @@ per model, one command buffer per token.
 
 Decode tok/s, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, canonical prompts `eryth-prompts-v1` (the same token ids for every engine). MacBook Pro (Mac16,6), Apple M4 Max (16-core CPU: 12 performance, 4 efficiency; 40-core GPU), 48 GB, 546 GB/s rated, macOS 26.6.2, iogpu.wired_limit_mb 40960, 2026-12-17:
 
-| prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp | mlx-vlm |
+| prompt | eryth speculative exact | eryth --exact-plain | mometal | filliptm | llama.cpp | mlx-vlm |
 |---|---|---|---|---|---|---|
 | 2K | 199.4 | 166.6 | 159.0 | 163.5 | 82.5 | 81.9 |
 | 16K | 179.4 | 156.5 | 156.5 | 160.9 | 78.1 | 64.9 |
