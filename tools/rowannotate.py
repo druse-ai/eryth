@@ -7,8 +7,9 @@ Adds swap_mb_start/end, mem_pressure_level_start and d_<counter> vm_stat deltas 
 compressions, decompressions) measured around the whole bench.sh call. Given rowguard.py's info file, adds the
 rowguard record, thermal_start, thermal_max_during, contended_thermal and the contention verdict:
 contended = contended_pid_rule (a process outside the row's tree used more than 5 % of a core on average, or more
-than 3 CPU s in a row under 60 s, or did GPU work, or moved more disk bytes than rowguard allows) OR
-contended_thermal (thermal pressure above nominal at the start).
+than 3 CPU s in a row under 60 s, or did GPU work, or moved more disk bytes than rowguard allows, or one of
+rowguard's probes failed during the row: contended_probe) OR contended_thermal (thermal pressure not nominal at the
+start).
 bench.sh's own name-based flag (a process at >= 20 % ps %CPU in the state samples) is kept as contended_name_rule,
 a record only: ps %CPU is a short-window estimate and flagged rows for daemons that used well under 1 % of a core.
 Info files of rowguard versions before the CPU-seconds rule keep the old verdict (name rule OR pid rule).

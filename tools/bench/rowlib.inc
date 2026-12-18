@@ -41,7 +41,7 @@ row() {  # row LABEL CMD...   (EVIDENCE="file ..." : per-try copies of the row's
     [[ $out == "{"* ]] || { log "$label: FAILED rc $rc (see .scratch/state)"; return 0; }
     out=$(vmrow "$v0" "$(vmsnap)" "$gi") || { log "$label: row annotation failed"; return 0; }
     if python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("contended") else 1)' "$out"; then
-      log "$label contended: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); g=r.get("rowguard",{}); print("names", r["machine_state"].get("foreign_procs_cpu_ge20"), "pid-rule cpu", g.get("foreign_cpu"), "gpu", g.get("foreign_gpu_ms"))' "$out")"
+      log "$label contended: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); g=r.get("rowguard",{}); print("names", r["machine_state"].get("foreign_procs_cpu_ge20"), "pid-rule cpu", g.get("foreign_cpu"), "gpu", g.get("foreign_gpu_ms"), "probe failures", g.get("probe_failures"))' "$out")"
       continue
     fi
     log "$label ok: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); print("prefill", r.get("prefill_tps"), "decode", r.get("decode_tps"), "gen", r.get("gen"))' "$out")"

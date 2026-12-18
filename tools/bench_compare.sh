@@ -101,7 +101,8 @@ row() {  # row LABEL CMD...: pre-checks, then bench.sh under the lock and rowgua
     fi
     if python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("contended") else 1)' "$out"; then
       log "$label contended: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); g=r.get("rowguard") or {}
-print({k: g.get(k) for k in ("foreign_cpu", "foreign_gpu_ms", "foreign_gpu_clients_new_flagged", "thermal_start") if g.get(k)}
+print({k: g.get(k) for k in ("foreign_cpu", "foreign_gpu_ms", "foreign_gpu_clients_new_flagged", "thermal_start",
+                            "probe_failures") if g.get(k)}
       or [r["machine_state"].get("foreign_procs_cpu_ge20"), r.get("foreign_at_start")])' "$out")"
       continue
     fi
