@@ -112,6 +112,7 @@ void Engine::dispatch(const std::string& k, MTLSize grid, MTLSize tgsz, bool thr
   if (ind) [enc dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:ind_off threadsPerThreadgroup:tgsz];
   else if (threads) [enc dispatchThreads:grid threadsPerThreadgroup:tgsz];
   else [enc dispatchThreadgroups:grid threadsPerThreadgroup:tgsz];
+  after_dispatch();  // concurrent prefill encoder: the barrier (prefill_sg.inc)
   if (profile && !pstage) { [enc endEncoding]; pnames.push_back(pname_override.empty() ? k : pname_override); pname_override.clear(); }
 }
 

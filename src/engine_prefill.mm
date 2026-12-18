@@ -15,6 +15,7 @@ void Engine::ensure_pbuf() {
   pLog = mk(C * (S.NE + 1) * 4); pRe = mk(C * S.TOPK * 4); pRsc = mk(C * S.TOPK * 4); pRsh = mk(C * 4);
   pList = mk(C * S.TOPK * 4); pTiles = mk((C * S.TOPK / BMG + S.NE + 1) * 16); pArgs = mk(64);
   pHout = mk(C * (S.TOPK + 1) * S.FFN * bf); pYd = mk(C * (S.TOPK + 1) * S.HID * bf); pPart = mk(PART_BYTES);
+  pQKn = mk(C * 2 * S.KEYD * bf); pGB = mk(C * S.NVH * 8);  // prefill_sg.inc delta_p
   pb_ready = true;
 }
 
@@ -29,32 +30,31 @@ void Engine::qmm(const char* k, int bm, id<MTLBuffer> X, size_t xo, const QMat& 
   if (em01 && !getenv("QW_NOSPLITK")) {
     // depends on N and K only, so a row's arithmetic is the same whatever the chunk size (prefill A+B in one
     // call gives the same bits as A then B)
-    int ntile = (q.N + 63) / 64, ks = 1;
+    int ntile = ((ks_n ? ks_n : q.N) + 63) / 64, ks = 1;  // ks_n: hc_proj_p's split keeps the combined split
     const int kstep = nax ? nbk : 32;  // each K slice a whole number of K steps
     // fast verify (pverify, 1..8 rows): one row tile, so split K much further to fill the GPU (fvk_tg threadgroups,
     // K slices down to fvk_min); the partials then hold only C rows
     const int tg_goal = pverify ? fvk_tg : 16, kmin = pverify ? fvk_min : 256;
     const size_t prow = pverify ? (size_t)q.M : (size_t)CMAX;
     while (ntile * ks < tg_goal && q.K / (ks * 2) >= (uint32_t)kmin && (q.K / (ks * 2)) % kstep == 0 &&
-           (size_t)ks * 2 * prow * q.N * 4 <= PART_BYTES) ks *= 2;
+           (size_t)ks * 2 * prow * (ks_n ? ks_n : q.N) * 4 <= PART_BYTES) ks *= 2;
     if (ks > 1 && (size_t)ks * prow * q.N * 4 > PART_BYTES) die("split-K partials exceed %zu bytes", PART_BYTES);
     q2.ks = ks;
   }
-  bind(X, xo, 0); setq(w, 1);
+  bind(X, xo, 0); setq(w, 1); ks_n = 0;
   if (w2) setq(*w2, 4); else setq(w, 4);
   if (q2.ks > 1) bind(pPart, 0, 7); else bind(Y, yo, 7);
   bytes(&q2, sizeof(q2), 8); bind(pRinv, 0, 9); setsm(mult, 10); bind(pList, 0, 11); bind(pTiles, 0, 12);
   bind(pArgs, 0, 13);
   // grouped: worst-case tile count (every expert one partial tile plus full tiles); idle tiles exit at once
   int ty = args_off >= 0 ? nt * S.TOPK / bm + S.NE : (q.M + bm - 1) / bm;
-  MTLSize grid = MTLSizeMake((q.N + (em2 ? 31 : 63)) / (em2 ? 32 : 64), ty, q2.ks);
+  int cols = em2 ? 32 : 64, thr = 128;  // output columns and threads per threadgroup
+  std::string name = qmm_kernel(k, cols, thr);  // tensor-op, qmm2 (prefill_sg.inc) or qmm kernel
   // profile names: kernel + output width, so the per-family table separates the projections
-  std::string name = k;
-  if (nax) name += "_n";
   if (profile) pname_override = name + "." + std::to_string(q.N) + "x" + std::to_string(q.K) + "_";
-  dispatch(name, grid, MTLSizeMake(128, 1, 1), false);
+  dispatch(name, MTLSizeMake((q.N + cols - 1) / cols, ty, q2.ks), MTLSizeMake(thr, 1, 1), false);
   if (q2.ks > 1) {
-    uint32_t em = !strcmp(k, "qmm_hc") || !strcmp(k, "qmm_f") || !strcmp(k, "qmm_fd") ? 1 : 0;
+    uint32_t em = !strncmp(k, "qmm_hc", 6) || !strcmp(k, "qmm_f") || !strcmp(k, "qmm_fd") ? 1 : 0;
     bind(pPart, 0, 0); bind(Y, yo, 1); bytes(&q2, sizeof(q2), 2); bytes(&em, 4, 3);
     go_threads("ksum_p", q.M * q.N, 256);
   }
@@ -67,8 +67,7 @@ void Engine::hc_p(int C, uint32_t npart, const QMat& down, const QMat& inj, cons
   size_t rowb = (size_t)S.HCD * bits / 8;
   if (inj.rows && inj.buf == down.buf && inj.sbuf == down.sbuf && inj.bbuf == down.bbuf && inj.w == down.w + S.LR * rowb && inj.s == down.s + S.LR * (S.HCD / 64) * 2 &&
       inj.b == down.b + S.LR * (S.HCD / 64) * 2) {
-    QMat both = down; both.rows = S.LR + inj.rows;
-    qmm("qmm_hc", 64, pH, 0, both, nullptr, pProj, 0, qp(C, S.LR + inj.rows, S.HCD, S.HCD, S.PROJW), norm);
+    hc_proj_p(C, down, inj, norm);
   } else {
     qmm("qmm_hc", 64, pH, 0, down, nullptr, pProj, 0, qp(C, S.LR, S.HCD, S.HCD, S.PROJW), norm);
     if (inj.rows) qmm("qmm_hc", 64, pH, 0, inj, nullptr, pProj, S.LR * 4, qp(C, inj.rows, S.HCD, S.HCD, S.PROJW), norm);
@@ -109,7 +108,7 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     id<MTLBuffer> qkv_b = pverify ? dpend : pQkv;
     const size_t qkv_o = pverify ? (size_t)l.lin_idx * NTMAX * S.CONVD * bf : 0;
     qmm("qmm_x", 64, pMixed, 0, l.qkv, nullptr, qkv_b, qkv_o, qp(C, S.CONVD, S.HID, S.HID, S.CONVD));
-    qmm("qmm_x", 64, pMixed, 0, l.z, nullptr, pZ, 0, qp(C, S.VALD, S.HID, S.HID, S.VALD));
+    if (!z_late()) qmm("qmm_x", 64, pMixed, 0, l.z, nullptr, pZ, 0, qp(C, S.VALD, S.HID, S.HID, S.VALD));
     if (pverify) {  // fast verify: two split-K matmuls fill the GPU better than one 64-column pair tile
       qmm("qmm_x", 64, pMixed, 0, l.b, nullptr, pBa, 0, qp(C, S.NVH, S.HID, S.HID, 2 * S.NVH));
       qmm("qmm_x", 64, pMixed, 0, l.a, nullptr, pBa, S.NVH * bf, qp(C, S.NVH, S.HID, S.HID, 2 * S.NVH));
@@ -118,16 +117,14 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     }
     size_t co = (size_t)l.lin_idx * (S.CONVK - 1) * S.CONVD * bf;
     bind(qkv_b, qkv_o, 0); bind(dconv, co, 1); setsm(l.d_convw, 2); bind(pConv, 0, 3);
-    go_threads("dconv_p", C * S.CONVD, 256);
+    dconv_go(C);
     if (!pverify) {
       uint32_t c = C, w = S.CONVK - 1, width = S.CONVD;
       bind(dconv, co, 0); bind(pQkv, 0, 1); bytes(&c, 4, 2); bytes(&w, 4, 3); bytes(&width, 4, 4);
       go_threads("cstate_p", S.CONVD, 256);
     }
     size_t SL = state_bytes();
-    bind(pConv, 0, 0); bind(pBa, 0, 1); setsm(l.d_A, 2); setsm(l.d_dt, 3);
-    bind(dstate, (size_t)l.lin_idx * NSLOT * SL, 4); bind(pY, 0, 5); step_bytes(6);
-    go("delta_step_0", S.NVH * 4, 256);
+    delta_p(l, C, SL);
     bind(pY, 0, 0); bind(pZ, 0, 1); setsm(l.d_normw, 2); bind(pGx, 0, 3);
     go("gnorm_4096", (C * S.NVH + 7) / 8, 256);
     qmm("qmm_x", 64, pGx, 0, l.out, nullptr, pBr, 0, qp(C, S.HID, S.VALD, S.VALD, S.HID));
@@ -156,15 +153,15 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
       if (nb_last > S.BTOPK) {
         uint32_t tpt = (nb_last + 255) / 256;
         bind(pIQ, (size_t)s0 * S.IH * S.IHD * bf, 0); bind(BK[ai], 0, 1); bind(pScores, 0, 2); bytes(&s2, sizeof(s2), 3); bytes(&tpt, 4, 4);
-        go("idx_score_8", ns * tpt, 256);
+        idx_score_go(ns, tpt);
         bind(pScores, 0, 0); bind(pSel, 0, 1); bytes(&s2, sizeof(s2), 2);
         go("idx_topk_8", ns, 1024);
       }
       bind(pQ, (size_t)s0 * S.NQH * S.HD * bf, 0); bind(Kc[ai], 0, 1); bind(Vc[ai], 0, 2);
       bind(pSel, 0, 3); bind(pO, 0, 4); bind(pML, 0, 5); bytes(&s2, sizeof(s2), 6);
-      go("attn_decode_8", ns * S.NKV * NSPLIT, 256);
+      attn_go(ns);
       bind(pO, 0, 0); bind(pML, 0, 1); bind(pQkv, (size_t)s0 * S.QPD * bf, 2); bind(pAx, (size_t)s0 * S.NQH * S.HD * bf, 3);
-      go("attn_combine_8", ns * S.NQH, 256);
+      attn_combine_go(ns);
     }
     qmm("qmm_x", 64, pAx, 0, l.o, nullptr, pBr, 0, qp(C, S.HID, S.NQH * S.HD, S.NQH * S.HD, S.HID));
   }
@@ -196,18 +193,8 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     qmm("qmm_f", 64, pMixed, 0, l.su, nullptr, pFvGU, S.FFN * 4, qp(C, S.FFN, S.HID, S.HID, 2 * S.FFN));
     bind(pFvGU, 0, 0); bind(pHout, 0, 1); bytes(&q, sizeof(q), 2);
     go_threads("swiglu_p", C * S.FFN, 256);
-  } else {
-    qmm("qmm_gu", 64, pMixed, 0, l.sg_, &l.su, pHout, 0, q);
   }
-  QPh g = qp(0, S.FFN, S.HID, S.HID, S.FFN); g.xdiv = S.TOPK + 1;
-  g.ew = (uint64_t)S.FFN * (S.HID * bits / 32); g.es = (uint64_t)S.FFN * (S.HID / 64);
-  qmm(bm_e == 64 ? "qmm_gug64" : "qmm_gug", bm_e, pMixed, 0, l.eg, &l.eu, pHout, 0, g, 0, 0);
-  // down
-  QPh d = qp(C, S.HID, S.FFN, S.FFN, S.HID); d.xmul = d.ymul = S.TOPK + 1; d.xadd = d.yadd = S.TOPK;
-  qmm("qmm_x", 64, pHout, 0, l.sd, nullptr, pYd, 0, d);
-  QPh dg = qp(0, S.HID, S.FFN, S.FFN, S.HID);
-  dg.ew = (uint64_t)S.HID * (S.FFN * bits / 32); dg.es = (uint64_t)S.HID * (S.FFN / 64);
-  qmm(bm_e == 64 ? "qmm_dng64" : "qmm_dng", bm_e, pHout, 0, l.ed, nullptr, pYd, 0, dg, 0, 16);
+  moe_mm_p(l, C, q, bm_e);  // shared and routed experts' matmuls (prefill_sg.inc)
   bind(pYd, 0, 0); bind(pRsc, 0, 1); bind(pRsh, 0, 2); bind(pH, 0, 3); bind(pProj, 0, 4); bind(pSsq, 0, 5);
   go_threads("moe_comb_p", C * S.HID / 4, 256);
   npart = S.HID / 4;
@@ -220,7 +207,7 @@ void Engine::encode_prefill_chunk(id<MTLCommandBuffer> cb, int C, int pos0, bool
   sp = StepP{pos0, C, cur, 1, NSLOT, 0, maxctx, 0, pending_commit, NTMAX};
   pcb = cb;
   if (!profile) {
-    enc = [cb computeCommandEncoder];
+    enc = prefill_enc(cb, true);  // concurrent without tensor ops (prefill_sg.inc)
     [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
   }
   if (pending_commit > 0) {
@@ -241,7 +228,7 @@ void Engine::encode_prefill_chunk(id<MTLCommandBuffer> cb, int C, int pos0, bool
     [bl copyFromBuffer:pSsq sourceOffset:(size_t)(C - 1) * S.NHC * SSQS * 4 toBuffer:ssq destinationOffset:0 size:S.NHC * SSQS * 4];
     [bl endEncoding];
     if (!profile) {
-      enc = [cb computeCommandEncoder];
+      enc = prefill_enc(cb, false);
       [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
     }
     nt = 1;
@@ -258,6 +245,7 @@ void Engine::encode_prefill_chunk(id<MTLCommandBuffer> cb, int C, int pos0, bool
   }
   if (has_mtp) encode_prefill_mtp(C, pos0, next_tok);
   if (!profile) [enc endEncoding];
+  cenc = false;
   cur = (cur + 1) % NSLOT;
   enc_s += now_s() - t0;
 }

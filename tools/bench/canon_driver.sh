@@ -43,7 +43,7 @@ phases=${*:-$ALL}
 python3 tools/machine_state.py sample "$OUT_BASE/whole_run_state.jsonl" --interval 5 --until-pid $$ --label canon-whole &
 log "start [$phases] $HOSTKIND"
 log "load $(sysctl -n vm.loadavg); $(sysctl vm.swapusage); locks: ${LOCKS[*]}"
-log "eryth $(git rev-parse --short HEAD) src sha1 engine $(cat src/*.h src/*.mm | shasum | cut -c1-12) kernels $(shasum src/kernels.metal | cut -c1-12) binary $(shasum build/eryth | cut -c1-12)"
+log "eryth $(git rev-parse --short HEAD) src sha1 engine $(cat src/*.h src/*.mm src/*.inc | shasum | cut -c1-12) kernels $(cat src/kernels.metal src/kernels_sg.metal | shasum | cut -c1-12) binary $(shasum build/eryth | cut -c1-12)"
 
 srv_wait() {  # srv_wait PID URL MODEL: until a 1-token chat reply comes back
   local pid=$1 url=$2 model=$3

@@ -1,8 +1,9 @@
-// Compile src/kernels.metal the way the engine does (runtime compile, same macros; src/engine_load.mm) without
-// loading a model: a syntax and type check for Macs without the offline Metal toolchain. Compiles 4- and 8-bit, KV 16
-// and 8, and the Metal 4 tensor-op library when the GPU has it. No kernel runs.
+// Compile build/kernels.metal (src/kernels.metal + src/kernels_sg.metal, made by build.sh) the way the engine does
+// (runtime compile, same macros; src/engine_load.mm) without loading a model: a syntax and type check for Macs
+// without the offline Metal toolchain. Compiles 4- and 8-bit, KV 16 and 8, and the Metal 4 tensor-op library when
+// the GPU has it. No kernel runs.
 // build: clang++ -std=c++17 -fobjc-arc tools/metal_check.mm -framework Metal -framework Foundation -o build/metal_check
-// usage: MC_DEFS="$(build/eryth shape-macros [DIR]) [-DA=1 ...]" build/metal_check src/kernels.metal [DX]
+// usage: MC_DEFS="$(build/eryth shape-macros [DIR]) [-DA=1 ...]" build/metal_check build/kernels.metal [DX]
 // (MC_DEFS: macros as -DA=1 or A=1, separated by spaces or commas; the shape macros are required)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>

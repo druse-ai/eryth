@@ -17,7 +17,9 @@ if ! awk -v t="$MACOSX_DEPLOYMENT_TARGET" -v m="$MIN" 'BEGIN { split(t, a, ".");
   exit 1
 fi
 mkdir -p build
-xxd -i -n kernels_metal src/kernels.metal > build/kernels_src.h
+# one kernel source: kernels.metal, then the prefill kernels for GPUs without tensor ops (kernels_sg.metal)
+cat src/kernels.metal src/kernels_sg.metal > build/kernels.metal
+xxd -i -n kernels_metal build/kernels.metal > build/kernels_src.h
 server=(-DERYTH_NO_SERVER)
 if [ "${ERYTH_NO_SERVER:-0}" = 1 ]; then
   echo "build.sh: WARNING: ERYTH_NO_SERVER=1: building the engine only, without 'eryth server' (not for release)" >&2
@@ -40,7 +42,7 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
   for b in 4 8; do
     for kv in "0 0" "1 1" "1 0"; do
       set -- $kv
-      xcrun metal -std=metal3.2 "${shape[@]}" -DMODEL_BITS=$b -DKV8=$1 -DBK8=$2 -DNSG=2 -c src/kernels.metal \
+      xcrun metal -std=metal3.2 "${shape[@]}" -DMODEL_BITS=$b -DKV8=$1 -DBK8=$2 -DNSG=2 -c build/kernels.metal \
         -o build/k$b-kv$1-bk$2.air
     done
   done
@@ -49,7 +51,7 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
   # accelerators), when this SDK knows Metal 4
   if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then
     for b in 4 8; do
-      xcrun metal -std=metal4.0 "${shape[@]}" -DMODEL_BITS=$b -DNAX=1 -DNAXONLY=1 -DNSG=2 -c src/kernels.metal \
+      xcrun metal -std=metal4.0 "${shape[@]}" -DMODEL_BITS=$b -DNAX=1 -DNAXONLY=1 -DNSG=2 -c build/kernels.metal \
         -o build/kn$b.air
     done
     echo "offline tensor-op kernel check passed (Metal 4.0, MODEL_BITS 4/8)"

@@ -146,14 +146,14 @@ with every matmul over all the chunk's tokens:
 
 - `qmm`: a simdgroup-matrix kernel on MLX 4/8-bit weights. 64x64 output tiles (32x64 for experts), K steps of 32,
   weights dequantized to half in threadgroup memory, fp32 accumulation, the HC norm or PLE gate fused into the load.
-- Skinny outputs (HC down/inject, router, shared gate) split K, by N and K only, never by chunk length, so a prompt
-  gives the same result however it is chunked.
+- Skinny outputs (HC down/inject, router, shared gate) split K, by N and K only, never by chunk length.
 - MoE: `route_p` routes every token, `moe_group_p` builds a tile table grouped by expert, one gate/up+SwiGLU and one
   down matmul cover all experts, and `moe_comb_p` sums in the reference order. The expert matmuls launch with a
   worst-case grid; idle tiles return at once.
 - The gated-delta recurrence, attention (QSA top-512 per 128-token sub-chunk), norms and conv states reuse the decode
-  kernels over the chunk. The matmuls differ from decode in more than summation order: `qmm` rounds weights to half
-  and converts bf16 activations to half, clamped to +-65504; decode keeps both in fp32.
+  kernels ([or faster ones](prefill-no-tensor-ops.md) without tensor ops). The matmuls differ from decode in more
+  than summation order: `qmm` rounds weights to half and converts bf16 activations to half, clamped to +-65504;
+  decode keeps both in fp32.
 - On an M4 Pro, one 2K chunk spends 22% in expert gate/up, 17% in the shared 8192x2048 matmuls, 11% in expert down,
   21% in other dense matmuls, 7% in attention and 6% in the delta recurrence. 64-row expert tiles (`QW_BMG64`, 15%
   slower at 2K), 32-row dense tiles and K steps of 64 did not help.
