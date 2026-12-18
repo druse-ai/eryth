@@ -1744,16 +1744,17 @@ struct Engine {
         bind(fx, 0, 0); bind(fhW, 0, 1); bind(fhS, 0, 2); bind(fhB, 0, 3); bind(part, 0, 4);
         bind(fhAlog, 0, 5); bytes(&s2, sizeof(s2), 6); bytes(&voc, 4, 7);
         go("lm_headq" + sfx(), lm_ntg, 32 * nsg);
-        uint32_t ntg = lm_ntg; float dl = (float)fh_delta;
-        bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4); bind(fhAlog, 0, 5); bind(logits, 0, 6); step_bytes(7);
-        bytes(&ntg, 4, 8); bytes(&dl, 4, 9); bind(amax, out_slot * 32, 10); bind(fhStats, 0, 11); bytes(&voc, 4, 12);
-        if (fhead == 2) {  // certified candidates (exact)
+        if (fhead == 2) {  // certified candidates (exact; ERYTH_TILE builds)
           bind(fx, 0, 0); setq(lmhead, 1); bind(fhAlog, 0, 4); bind(logits, 0, 5); step_bytes(6);
           bind(amax, out_slot * 32, 7); bind(fhStats, 0, 8); bytes(&voc, 4, 9); bind(fhCerr, 0, 10);
           bind(fhCand, 0, 11); bind(fhCval, 0, 12);
           go("head_cert", nt, 1024);
-        } else
-        go("head_rescore", nt, 1024);
+        } else {  // candidates within fh_delta of the approximate maximum
+          uint32_t ntg = lm_ntg; float dl = (float)fh_delta;
+          bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4); bind(fhAlog, 0, 5); bind(logits, 0, 6); step_bytes(7);
+          bytes(&ntg, 4, 8); bytes(&dl, 4, 9); bind(amax, out_slot * 32, 10); bind(fhStats, 0, 11); bytes(&voc, 4, 12);
+          go("head_rescore", nt, 1024);
+        }
       } else {
       bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4);
       bind(logits, 0, 5); step_bytes(6); bytes(&voc, 4, 7);
