@@ -18,6 +18,9 @@ struct PresetWeights {         // the model and the optional weights found
   std::string mtp, df;         // MTP head file, DFlash drafter dir ("" = not found)
   double mtp_bytes = 0, df_bytes = 0;
   bool mtp_builtin = false;    // the model's own files hold the mtp.* tensors (they load with it)
+  // the KV cache's shape from config.json (Engine::kv_bytes_per_token): attention layers, head_dim, indexer_head_dim,
+  // indexer_compress_ratio. Default: Qwen4-35B-A3B's (builtin_shape(), 10 attention layers of 40)
+  int natt = 10, hd = 256, ihd = 128, cr = 4;
 };
 struct PresetReq {             // the command line; -1 / "" = not given
   std::string preset;          // "" = $QW_PRESET, else balanced
@@ -58,11 +61,11 @@ static std::string fmt_int(long v) {
 }
 static std::string fmt_gb(double b) { char t[32]; snprintf(t, sizeof(t), "%.1f GB", b / 1e9); return t; }
 
-// the context Engine::init's ctx auto picks: KV bytes per token as Engine::kv_bytes_per_token (10 attention layers,
+// the context Engine::init's ctx auto picks: KV bytes per token as Engine::kv_bytes_per_token (w's attention layers,
 // plus the MTP block's when that head is loaded)
-static long preset_ctx_fit(double ws, double weights, int kv, bool mtp) {
-  const double krow = kv == 8 ? HD + HD / 16 : HD * 2, bk = kv == 8 ? IHD + IHD / 16 : IHD * 2;
-  const double per = (mtp ? 11 : 10) * (4 * krow + IHD * 2 + bk / CR) + NTMAX * 4 + 8;
+static long preset_ctx_fit(const PresetWeights& w, double ws, double weights, int kv, bool mtp) {
+  const double krow = kv == 8 ? w.hd + w.hd / 16 : w.hd * 2, bk = kv == 8 ? w.ihd + w.ihd / 16 : w.ihd * 2;
+  const double per = (w.natt + (mtp ? 1 : 0)) * (4 * krow + w.ihd * 2 + bk / w.cr) + NTMAX * 4 + 8;
   return (long)((ws - weights - CTX_RESERVE) / per);
 }
 
@@ -145,7 +148,7 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
     rule(have_mtp, have_df);
     if (maxctx && p.draft != "none") {  // drafters only where they do not cost context
       const double wb = w.bytes + (p.draft == "mtp" && !w.mtp_builtin ? w.mtp_bytes : 0) + (p.draft == "dflash" ? w.df_bytes : 0);
-      if (preset_ctx_fit(h.ws, wb, p.kv, p.draft == "mtp" || w.mtp_builtin) < NATIVE_CTX) {
+      if (preset_ctx_fit(w, h.ws, wb, p.kv, p.draft == "mtp" || w.mtp_builtin) < NATIVE_CTX) {
         p.draft = "none"; p.k = 0;
         p.why_draft = "plain decode: a drafter would take memory from the context";
       } else p.why_draft += "; the native context fits next to it";
@@ -153,7 +156,7 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
     if (p.draft == "mtp") p.mtpw = mtpw;
     if (p.draft == "dflash") p.dfdir = dfdir;
     if (p.draft == "dflash" && r.serve && have_mtp) {  // DFlash drafts greedy requests only; sampled ones use MTP
-      const bool room = preset_ctx_fit(h.ws, w.bytes + w.df_bytes + (w.mtp_builtin ? 0 : w.mtp_bytes), p.kv, true) >= NATIVE_CTX;
+      const bool room = preset_ctx_fit(w, h.ws, w.bytes + w.df_bytes + (w.mtp_builtin ? 0 : w.mtp_bytes), p.kv, true) >= NATIVE_CTX;
       if (!maxctx || room) p.mtpw = mtpw;
     }
   }
@@ -172,7 +175,7 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
   // ---- context
   const bool lmtp = !p.mtpw.empty() || w.mtp_builtin;
   p.weights = w.bytes + (!p.mtpw.empty() ? w.mtp_bytes : 0) + (!p.dfdir.empty() ? w.df_bytes : 0);
-  const long fit = preset_ctx_fit(h.ws, p.weights, p.kv, lmtp);
+  const long fit = preset_ctx_fit(w, h.ws, p.weights, p.kv, lmtp);
   p.ctx = none && !r.serve ? 32768 : 0;
   if (r.ctx > 0) { p.ctx = r.ctx; over("--ctx"); }
   else if (r.ctx == 0) p.ctx = 0;
@@ -245,6 +248,11 @@ static PresetWeights preset_weights(const std::string& model, int bits = 0) {
     JV c;
     if (read_json(model + "/config.json", c))
       if (const JV* q = c.get("quantization"); q && q->get("bits") && q->get("bits")->t == JV::NUM) w.bits = (int)q->get("bits")->n;
+    // the KV shape; a config.json that does not load keeps the defaults (Engine::init stops on it with the reason)
+    if (Shape s; load_shape(model, s).empty()) {
+      w.hd = s.HD; w.ihd = s.IHD; w.cr = s.CR;
+      if (!s.linear.empty()) w.natt = (int)std::count(s.linear.begin(), s.linear.end(), false);
+    }
     for (auto& f : ls(model)) {
       if (ends_with(f, ".safetensors")) {  // the engine loads every one of these
         JV h; double b = 0;

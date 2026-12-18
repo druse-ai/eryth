@@ -40,16 +40,50 @@
 
 #include "kernels_src.h"  // generated: kernels_metal[] / kernels_metal_len
 
-// ------------------------------------------------------------------ model constants
-static const int HID = 2048, NHC = 4, HCD = 8192, LR = 256, PROJW = 260, NE = 256, TOPK = 8, FFN = 512;
-static const int NVH = 32, VALD = 4096, CONVD = 8192;
-static const int IH_ = 4;
-static const int NQH = 16, HD = 256, QPD = 8192, IHD = 128, CR = 4, BTOPK = 512;
-static const int NLAYER = 40, VOCAB = 248320, PLE_LAYER = 1;
+// ------------------------------------------------------------------ engine constants (not the model's)
 static const int ROUTE_STRIDE = 1024;  // bytes per layer of the route buffer (struct Route is 808); MTP block last
 static const int NTMAX = 8, NSLOT = NTMAX + 1;  // a smode-0 pass of NTMAX tokens writes NTMAX slots after cur
-// end-of-sequence ids the CLI stops at; the text model's own (text_config.eos_token_id) also pads the PLE n-gram hash
-static const int STOP_IDS[2] = {248046, 248044}, TEXT_EOS = 248044;
+static const int SSQS = 512;  // floats per (token, stream) of the sum-of-squares partials of H (the kernels' SSQS)
+
+// ------------------------------------------------------------------ the model's shapes
+// Read from the model's config.json at load (load_shape). The upper-case fields are also macros of the kernels
+// (kernels.metal) and go to the Metal compile under the same names, so every kernel loop bound and array size stays a
+// compile-time constant, set by the model's config rather than by an edit.
+struct Shape {
+  // from config.json (the text model's fields: text_config in the mlx-vlm layout, the top level in mlx-lm's)
+  int NLAYER = 0;         // num_hidden_layers
+  int HID = 0;            // hidden_size
+  int VOCAB = 0;          // vocab_size
+  int NHC = 0, LR = 0;    // hc_count (hyper-connection streams of HID each), hc_lowrank (rank of their mixer)
+  int NE = 0, TOPK = 0;   // num_experts, num_experts_per_tok
+  int FFN = 0;            // moe_intermediate_size (the shared expert's is the same)
+  int NKH = 0, NVH = 0;   // gated delta net: linear_num_key_heads, linear_num_value_heads
+  int DK = 0, DV = 0;     // linear_key_head_dim, linear_value_head_dim
+  int CONVK = 0;          // linear_conv_kernel_dim
+  int NQH = 0, NKV = 0;   // attention: num_attention_heads, num_key_value_heads
+  int HD = 0, ROT = 0;    // head_dim; rotary dimensions (head_dim * partial_rotary_factor)
+  double THETA = 0;       // rope_theta
+  double EPS = 0;         // rms_norm_eps
+  int IH = 0, IHD = 0;    // sparse-attention indexer: indexer_n_heads, indexer_head_dim
+  int CR = 0, BUDGET = 0; // indexer_compress_ratio (keys per block), indexer_budget (keys attended)
+  int PLE_LAYER = 0;      // the n-gram embedding's layer (ple_layer_ids, 1-based there)
+  int NGRAM = 0;          // ngram_size
+  int PLE_HEADS = 0;      // n-gram heads: (ngram_size - 1) * heads_per_ngram
+  int PLE_CONVK = 0;      // ple_conv_kernel_size
+  uint64_t PLE_BASE = 0;  // ngram_vocab_size_base
+  uint64_t PLE_SEED = 0;  // seed (the n-gram hash multipliers)
+  int TEXT_EOS = 0;       // text_config.eos_token_id: also pads the n-gram hash
+  std::vector<int> stop_ids;      // every eos_token_id listed: the CLI stops at them
+  std::vector<bool> linear;       // layer_types: true for a gated-delta layer (checked against the tensors)
+  // derived
+  int HCD = 0;    // NHC * HID: the hyper-connection state of one token
+  int PROJW = 0;  // LR + NHC: rows of a hyper-connection's down projection and its injection gates
+  int KEYD = 0;   // NKH * DK
+  int VALD = 0;   // NVH * DV
+  int CONVD = 0;  // 2 * KEYD + VALD: the delta net's q, k and v rows
+  int QPD = 0;    // 2 * NQH * HD: query and output gate
+  int BTOPK = 0;  // BUDGET / CR: the blocks the indexer keeps
+};
 
 struct StepP { int pos0, nt, cur, smode, nslot, chain, maxctx, write_logits, commit_m, ntmax; };
 struct MM4P { uint32_t rows[4]; uint32_t K; };
@@ -188,48 +222,181 @@ struct JP {
 };
 
 // ------------------------------------------------------------------ the model's config.json
-// The engine is built for one model's shapes (the constants above). config.json is checked against them at load, so
-// another model, or another size of this one, stops with a clear message instead of loading as noise. "" if it matches.
-static std::string model_config_error(const std::string& dir) {
+static void shape_derive(Shape& s) {
+  s.HCD = s.NHC * s.HID;
+  s.PROJW = s.LR + s.NHC;
+  s.KEYD = s.NKH * s.DK;
+  s.VALD = s.NVH * s.DV;
+  s.CONVD = 2 * s.KEYD + s.VALD;
+  s.QPD = 2 * s.NQH * s.HD;
+  s.BTOPK = s.BUDGET / s.CR;
+}
+// The kernels' own defaults (the #ifndef values in kernels.metal: Qwen4-35B-A3B). Only the self-tests that run
+// without a model use them, because they compile the kernels without shape macros.
+static Shape builtin_shape() {
+  Shape s;
+  s.NLAYER = 40; s.HID = 2048; s.VOCAB = 248320; s.NHC = 4; s.LR = 256; s.NE = 256; s.TOPK = 8; s.FFN = 512;
+  s.NKH = 16; s.NVH = 32; s.DK = 128; s.DV = 128; s.CONVK = 4; s.NQH = 16; s.NKV = 2; s.HD = 256; s.ROT = 64;
+  s.THETA = 1e7; s.EPS = 1e-6; s.IH = 4; s.IHD = 128; s.CR = 4; s.BUDGET = 2048;
+  shape_derive(s);
+  return s;
+}
+// Reads the model's shapes from DIR/config.json into s (the fields of struct Shape). "" on success, else what is wrong.
+// Whether the kernels support those shapes is shape_unsupported's question.
+static std::string load_shape(const std::string& dir, Shape& s) {
   const std::string p = dir + "/config.json";
   FILE* f = fopen(p.c_str(), "rb");
   if (!f) return p + ": " + strerror(errno) + " (--model must be a model snapshot directory)";
-  std::string s;
+  std::string txt;
   char b[65536];
-  for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0 && s.size() < (16u << 20);) s.append(b, n);
+  for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0 && txt.size() < (16u << 20);) txt.append(b, n);
   fclose(f);
-  JP jp{s.data(), s.data() + s.size()};
+  JP jp{txt.data(), txt.data() + txt.size()};
   JV c = jp.doc();
   if (jp.bad || c.t != JV::OBJ) return p + ": not a JSON object";
   const JV* tc = c.get("text_config");  // mlx-vlm layout; mlx-lm has the text model's fields at the top
   const JV& m = tc && tc->t == JV::OBJ ? *tc : c;
-  struct Want { const char* k; int v; };
-  for (const Want& w : {Want{"num_hidden_layers", NLAYER}, Want{"hidden_size", HID}, Want{"vocab_size", VOCAB},
-                        Want{"num_experts", NE}, Want{"num_experts_per_tok", TOPK}, Want{"moe_intermediate_size", FFN},
-                        Want{"num_attention_heads", NQH}, Want{"head_dim", HD}}) {
-    const JV* v = m.get(w.k);
-    long long x;
-    if (!v) return p + ": no " + w.k + "; this engine runs Qwen4-35B-A3B only";
-    if (!v->is_int(INT32_MIN, INT32_MAX, &x) || x != w.v)
-      return p + ": " + w.k + " is " + (v->t == JV::NUM ? v->s : std::string("not an integer")) + ", but this engine is built for " +
-             std::to_string(w.v) + " (Qwen4-35B-A3B only)";
+  std::string err;
+  auto shown = [](const JV* v) { return v->t == JV::NUM || v->t == JV::STR ? v->s : std::string("not a number"); };
+  // an integer field in [lo, hi]; absent: dflt, or an error when there is no default (dflt < lo)
+  auto num = [&](const JV& o, const char* k, long long lo, long long hi, long long dflt = LLONG_MIN) -> long long {
+    const JV* v = o.get(k);
+    long long x = 0;
+    if (!err.empty()) return 0;
+    if (!v || v->t == JV::NUL) {
+      if (dflt < lo) err = p + ": no " + k;
+      return dflt;
+    }
+    if (!v->is_int(lo, hi, &x))
+      err = p + ": " + k + " is " + shown(v) + ", expected an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]";
+    return x;
+  };
+  auto real = [&](const JV* o, const char* k, double dflt) -> double {  // a number field; absent: dflt
+    const JV* v = o ? o->get(k) : nullptr;
+    if (!err.empty() || !v || v->t == JV::NUL) return dflt;
+    if (v->t != JV::NUM) err = p + ": " + k + " is not a number";
+    return v->n;
+  };
+  auto text = [&](const char* k) { const JV* v = m.get(k); return v && v->t == JV::STR ? v->s : std::string(); };
+  s.NLAYER = (int)num(m, "num_hidden_layers", 1, 1024);
+  s.HID = (int)num(m, "hidden_size", 64, 65536);
+  s.VOCAB = (int)num(m, "vocab_size", 2, 1 << 24);
+  s.NHC = (int)num(m, "hc_count", 2, 16);
+  s.LR = (int)num(m, "hc_lowrank", 1, 4096);
+  s.NE = (int)num(m, "num_experts", 1, 4096);
+  s.TOPK = (int)num(m, "num_experts_per_tok", 1, 64);
+  s.FFN = (int)num(m, "moe_intermediate_size", 64, 65536);
+  if (num(m, "shared_expert_intermediate_size", 1, 65536, s.FFN) != s.FFN && err.empty())
+    err = p + ": shared_expert_intermediate_size differs from moe_intermediate_size (the kernels need them equal)";
+  s.NKH = (int)num(m, "linear_num_key_heads", 1, 256);
+  s.NVH = (int)num(m, "linear_num_value_heads", 1, 256);
+  s.DK = (int)num(m, "linear_key_head_dim", 1, 1024);
+  s.DV = (int)num(m, "linear_value_head_dim", 1, 1024);
+  s.CONVK = (int)num(m, "linear_conv_kernel_dim", 1, 16);
+  s.NQH = (int)num(m, "num_attention_heads", 1, 256);
+  s.NKV = (int)num(m, "num_key_value_heads", 1, 256);
+  s.HD = (int)num(m, "head_dim", 1, 1024);
+  s.IH = (int)num(m, "indexer_n_heads", 1, 64);
+  s.IHD = (int)num(m, "indexer_head_dim", 1, 1024);
+  s.CR = (int)num(m, "indexer_compress_ratio", 1, 64);
+  s.BUDGET = (int)num(m, "indexer_budget", 1, 1 << 20);
+  if (num(m, "indexer_kv_heads", 1, 64, 1) != 1 && err.empty()) err = p + ": indexer_kv_heads must be 1";
+  if (!text("output_gate_type").empty() && text("output_gate_type") != "sigmoid" && err.empty())
+    err = p + ": output_gate_type " + text("output_gate_type") + " (the kernels implement sigmoid)";
+  // rope: rope_parameters (transformers 5), else the older top-level fields
+  const JV* rp = m.get("rope_parameters");
+  if (!rp || rp->t != JV::OBJ) rp = &m;
+  s.THETA = real(rp, "rope_theta", real(&m, "rope_theta", 0));
+  const double prf = real(rp, "partial_rotary_factor", real(&m, "partial_rotary_factor", 1));
+  if (err.empty() && !(s.THETA > 0)) err = p + ": no rope_theta";
+  if (err.empty() && !(prf > 0 && prf <= 1 && s.HD * prf == (int)(s.HD * prf) && (int)(s.HD * prf) % 2 == 0))
+    err = p + ": partial_rotary_factor " + std::to_string(prf) + " does not give a whole, even number of rotary dimensions";
+  s.ROT = (int)(s.HD * prf);
+  s.EPS = real(&m, "rms_norm_eps", 0);
+  if (err.empty() && !(s.EPS > 0)) err = p + ": no rms_norm_eps";
+  // the n-gram embedding (PLE): one layer, hashed as mlx-vlm's qwen4_exp does
+  if (const JV* ids = m.get("ple_layer_ids"); err.empty()) {
+    long long x = 0;
+    if (!ids || ids->t != JV::ARR || ids->a.size() != 1 || !ids->a[0].is_int(1, s.NLAYER, &x))
+      err = p + ": ple_layer_ids must list exactly one layer (1-based)";
+    s.PLE_LAYER = (int)x - 1;
   }
-  int listed = 0;
+  s.NGRAM = (int)num(m, "ngram_size", 2, 8);
+  s.PLE_HEADS = (s.NGRAM - 1) * (int)num(m, "heads_per_ngram", 1, 64);
+  s.PLE_CONVK = (int)num(m, "ple_conv_kernel_size", 1, 16);
+  s.PLE_BASE = (uint64_t)num(m, "ngram_vocab_size_base", 2, 1LL << 40);
+  s.PLE_SEED = (uint64_t)num(m, "seed", 0, LLONG_MAX, 1234);  // mlx-vlm's default
+  if (num(m, "ple_embed_dim", 1, 1 << 20, s.HID) != s.HID && err.empty()) err = p + ": ple_embed_dim differs from hidden_size";
+  // layer kinds: layer_types, else every full_attention_interval-th layer is an attention layer
+  if (const JV* lt = m.get("layer_types"); err.empty() && lt && lt->t != JV::NUL) {
+    if (lt->t != JV::ARR || (int)lt->a.size() != s.NLAYER) err = p + ": layer_types must have num_hidden_layers entries";
+    for (size_t i = 0; err.empty() && i < lt->a.size(); ++i) {
+      const JV& k = lt->a[i];
+      if (k.t != JV::STR || (k.s != "linear_attention" && k.s != "full_attention"))
+        err = p + ": layer_types[" + std::to_string(i) + "] is " + shown(&k) + " (linear_attention or full_attention)";
+      s.linear.push_back(k.s == "linear_attention");
+    }
+  } else if (const long long fi = num(m, "full_attention_interval", 1, 1024, 0); err.empty() && fi > 0) {
+    for (int i = 0; i < s.NLAYER; ++i) s.linear.push_back((i + 1) % fi != 0);
+  }
+  // end-of-sequence ids: every one listed (top level and text model) stops the CLI; the text model's first also pads
+  // the n-gram hash
   for (const JV* v : {c.get("eos_token_id"), tc ? tc->get("eos_token_id") : nullptr}) {
-    if (!v || v->t == JV::NUL) continue;
+    if (!err.empty() || !v || v->t == JV::NUL) continue;
     std::vector<const JV*> ids;
     if (v->t == JV::ARR) for (auto& y : v->a) ids.push_back(&y);
     else ids.push_back(v);
     for (const JV* y : ids) {
       long long x;
-      if (!y->is_int(0, VOCAB - 1, &x) || (x != STOP_IDS[0] && x != STOP_IDS[1]))
-        return p + ": eos_token_id " + (y->t == JV::NUM ? y->s : std::string("not an integer")) + " is not one of this engine's (" +
-               std::to_string(STOP_IDS[0]) + ", " + std::to_string(STOP_IDS[1]) + ")";
-      ++listed;
+      if (!y->is_int(0, s.VOCAB - 1, &x)) { err = p + ": eos_token_id " + shown(y) + " is not a token id"; break; }
+      if (std::find(s.stop_ids.begin(), s.stop_ids.end(), (int)x) == s.stop_ids.end()) s.stop_ids.push_back((int)x);
+      if (v == m.get("eos_token_id") && y == ids[0]) s.TEXT_EOS = (int)x;
     }
   }
-  if (!listed) return p + ": no eos_token_id";
+  if (err.empty() && s.stop_ids.empty()) err = p + ": no eos_token_id";
+  if (err.empty() && !m.get("eos_token_id")) err = p + ": no eos_token_id for the text model";
+  if (!err.empty()) return err;
+  if (s.BUDGET % s.CR) return p + ": indexer_budget is not a multiple of indexer_compress_ratio";
+  shape_derive(s);
   return "";
+}
+
+// "" if the kernels support shape s, else why not. The kernels take every field as a compile-time constant, but their
+// thread layouts and per-lane arrays were written for Qwen4-35B-A3B's values; each check names the kernels that assume
+// one (the same list is a static_assert in kernels.metal). Free today: the layer count and kinds, the vocabulary, the
+// n-gram layer and hash, rope theta and the end-of-sequence ids.
+static std::string shape_unsupported(const Shape& s) {
+  struct Need { bool ok; const char* what; };
+  const Need need[] = {
+      {s.HID == 2048 && s.NHC == 4, "hidden_size 2048 with hc_count 4 (ple_mix, ple_a_p, ple_b_p, mtp_in, hc_post)"},
+      {s.LR == 256, "hc_lowrank 256 (hc_post)"},
+      {s.NE == 256 && s.TOPK == 8, "num_experts 256, num_experts_per_tok 8 (route_tg, route1, route_p, struct Route)"},
+      {s.FFN == 512, "moe_intermediate_size 512 (moe_down)"},
+      {s.DK == 128 && s.DV == 128 && s.NVH % s.NKH == 0,
+       "linear_key_head_dim and linear_value_head_dim 128, value heads a multiple of key heads (delta_step, gnorm)"},
+      {s.CONVK == 4, "linear_conv_kernel_dim 4 (delta_in, dconv_p)"},
+      {s.HD == 256 && s.NQH == 8 * s.NKV && s.NQH * s.HD == s.VALD,
+       "head_dim 256, 8 query heads per KV head, query width equal to the delta value width (attn_decode, out_inject)"},
+      {s.ROT == 64, "64 rotary dimensions (norm_rope)"},
+      {s.IH == 4 && s.IHD == 128 && s.CR == 4 && s.BUDGET == 2048,
+       "indexer_n_heads 4, indexer_head_dim 128, indexer_compress_ratio 4, indexer_budget 2048 (attn_prep, idx_score, idx_topk)"},
+      {s.NGRAM == 3 && s.PLE_HEADS == 16 && s.PLE_CONVK == 4, "ngram_size 3, heads_per_ngram 8, ple_conv_kernel_size 4 (ple_embed, ple_mix)"},
+      {s.HID / 4 <= SSQS, "hidden_size / 4 sum-of-squares partials per stream at most SSQS"},
+      {s.EPS == 1e-6, "rms_norm_eps 1e-6 (the kernels' EPS)"},
+  };
+  for (const Need& n : need)
+    if (!n.ok) return std::string("the kernels need ") + n.what + "; this engine runs the Qwen4-35B-A3B shapes only";
+  return "";
+}
+// the shape fields that are kernel macros (kernels.metal), by name
+static void shape_macros(const Shape& s, NSMutableDictionary* m) {
+  const std::pair<const char*, int> f[] = {
+      {"HID", s.HID},     {"NHC", s.NHC},     {"HCD", s.HCD},   {"LR", s.LR},     {"PROJW", s.PROJW}, {"NE", s.NE},
+      {"TOPK", s.TOPK},   {"FFN", s.FFN},     {"DK", s.DK},     {"DV", s.DV},     {"NKH", s.NKH},     {"NVH", s.NVH},
+      {"KEYD", s.KEYD},   {"VALD", s.VALD},   {"CONVD", s.CONVD}, {"CONVK", s.CONVK}, {"NQH", s.NQH},   {"NKV", s.NKV},
+      {"HD", s.HD},       {"QPD", s.QPD},     {"IH", s.IH},     {"IHD", s.IHD},   {"CR", s.CR},       {"BTOPK", s.BTOPK},
+      {"BUDGET", s.BUDGET}};
+  for (auto& kv : f) m[@(kv.first)] = @(kv.second);
 }
 
 // ------------------------------------------------------------------ safetensors store
@@ -475,6 +642,7 @@ struct Layer {
 };
 
 struct Engine {
+  Shape S;  // the model's shapes (config.json), set in init before any weight is read
   id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib;
   Store st;
   bool vlm = false;  // mlx-vlm key layout
@@ -513,7 +681,7 @@ struct Engine {
     if (!dump2 || profile) return;
     [enc endEncoding];
     id<MTLBlitCommandEncoder> bl = [pcb blitCommandEncoder];
-    [bl copyFromBuffer:src sourceOffset:off toBuffer:dump2 destinationOffset:(size_t)idx * HCD * 2 size:HCD * 2];
+    [bl copyFromBuffer:src sourceOffset:off toBuffer:dump2 destinationOffset:(size_t)idx * S.HCD * 2 size:S.HCD * 2];
     [bl endEncoding];
     enc = [pcb computeCommandEncoder];
     [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
@@ -525,7 +693,7 @@ struct Engine {
     [enc endEncoding];
     id<MTLBlitCommandEncoder> bl = [pcb blitCommandEncoder];
     [bl copyFromBuffer:H sourceOffset:0 toBuffer:probebuf
-          destinationOffset:((size_t)which * probe_cap + sp.pos0) * HCD * 2 size:(size_t)nt * HCD * 2];
+          destinationOffset:((size_t)which * probe_cap + sp.pos0) * S.HCD * 2 size:(size_t)nt * S.HCD * 2];
     [bl endEncoding];
     enc = [pcb computeCommandEncoder];
     [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
@@ -594,13 +762,12 @@ struct Engine {
   // and KV head). With kv 8 the indexer block keys are q8_0 too unless QW_BK8=0.
   int kvbits = 16;
   bool bk8 = false;
-  int kspl = 64, NSPLIT = (2048 + 4 + 63) / 64;  // attention keys per split (QW_KS) and splits per head
-  size_t krow = (size_t)HD * 2, bkrow = (size_t)IHD * 2;  // bytes per K/V row (one position, one KV head) and per BK block
-  size_t kv_bytes_per_token() const { return (size_t)natt * (4 * krow + IHD * 2 + bkrow / CR); }
+  int kspl = 64, NSPLIT = 0;  // attention keys per split (QW_KS) and splits per head
+  size_t krow = 0, bkrow = 0;  // bytes per K/V row (one position, one KV head) and per BK block
+  size_t kv_bytes_per_token() const { return (size_t)natt * (4 * krow + S.IHD * 2 + bkrow / S.CR); }
   void init(const std::string& dir, int nsg_override, int ctx) {
     if (kvbits != 8 && kvbits != 16) die("--kv must be 8 or 16");
     bk8 = kvbits == 8 && !(getenv("QW_BK8") && atoi(getenv("QW_BK8")) == 0);
-    krow = kvbits == 8 ? HD + HD / 16 : HD * 2;
     if (getenv("QW_KS")) kspl = atoi(getenv("QW_KS"));
     // tuning overrides: only geometries the kernels support (others divide by zero, skip work or overflow arrays)
     auto pow2 = [](int v, int lo, int hi) { return v >= lo && v <= hi && (v & (v - 1)) == 0; };
@@ -622,9 +789,11 @@ struct Engine {
     if (df_vocab < 16) die("QW_DFVOCAB must be at least 16");  // the selector takes each slot's top 16
     if (ecap < 0 || ecap > 1000) die("QW_ECAP / --fast-ecap must be in [0, 1000]");
     if (nsg_override < 0 || nsg_override > 8 || (nsg_override & (nsg_override - 1))) die("--nsg must be 1, 2, 4 or 8");
-    NSPLIT = (2048 + CR + kspl - 1) / kspl;
-    bkrow = bk8 ? IHD + IHD / 16 : IHD * 2;
-    if (const std::string err = model_config_error(dir); !err.empty()) die("%s", err.c_str());
+    if (const std::string err = load_shape(dir, S); !err.empty()) die("%s", err.c_str());
+    if (const std::string err = shape_unsupported(S); !err.empty()) die("%s/config.json: %s", dir.c_str(), err.c_str());
+    krow = kvbits == 8 ? S.HD + S.HD / 16 : S.HD * 2;
+    NSPLIT = (S.BUDGET + S.CR + kspl - 1) / kspl;
+    bkrow = bk8 ? S.IHD + S.IHD / 16 : S.IHD * 2;
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
     queue = [dev newCommandQueue];
@@ -651,14 +820,14 @@ struct Engine {
     st.open(dir, dev);
     // tensors of a layer past the last one: a deeper model of the same width, which would load and run 40 layers
     const std::string extra = (st.has("language_model.model.embed_tokens.weight") ? "language_model.model.layers." : "model.layers.") +
-                              std::to_string(NLAYER) + ".";
+                              std::to_string(S.NLAYER) + ".";
     auto ex = st.t.lower_bound(extra);
     if (ex != st.t.end() && ex->first.compare(0, extra.size(), extra) == 0)
-      die("%s: tensor %s, but this engine is built for %d layers", dir.c_str(), ex->first.c_str(), NLAYER);
+      die("%s: tensor %s, but this engine is built for %d layers", dir.c_str(), ex->first.c_str(), S.NLAYER);
     if (!mtp_path.empty()) st.add_file(mtp_path, dev);
     vlm = st.has("language_model.model.embed_tokens.weight");
     pre = vlm ? "language_model.model." : "model.";
-    embed = st.q(pre + "embed_tokens", VOCAB, HID);
+    embed = st.q(pre + "embed_tokens", S.VOCAB, S.HID);
     bits = embed.bits;
     fprintf(stderr, "[eryth] device %s, %s layout, %d-bit, nsg %d, %zu files\n", name.c_str(), vlm ? "mlx-vlm" : "mlx-lm",
             bits, nsg, st.maps.size());
@@ -688,12 +857,12 @@ struct Engine {
   void hc_mats(const std::string& p, QMat& down, QMat& inj, QMat& up, size_t& norm) {
     const bool own_inj = st.has(p + ".block_inject_weight.weight");
     const int dr = st.q(p + ".input_mix_weight_down").rows;
-    QMat d = mat(p + ".input_mix_weight_down", !own_inj && dr == LR + NHC ? LR + NHC : LR, HCD);
-    if (own_inj) { down = d; inj = mat(p + ".block_inject_weight", NHC, HCD); }
-    else if (d.rows == LR + NHC) { down = rows_view(d, 0, LR); inj = rows_view(d, LR, NHC); }
+    QMat d = mat(p + ".input_mix_weight_down", !own_inj && dr == S.LR + S.NHC ? S.LR + S.NHC : S.LR, S.HCD);
+    if (own_inj) { down = d; inj = mat(p + ".block_inject_weight", S.NHC, S.HCD); }
+    else if (d.rows == S.LR + S.NHC) { down = rows_view(d, 0, S.LR); inj = rows_view(d, S.LR, S.NHC); }
     else { down = d; inj = d; inj.rows = 0; }
-    up = mat(p + ".input_mix_weight_up", HCD, LR);
-    norm = put(norm_mult(p + ".hc_norm.weight", HCD, true));
+    up = mat(p + ".input_mix_weight_up", S.HCD, S.LR);
+    norm = put(norm_mult(p + ".hc_norm.weight", S.HCD, true));
   }
 
   // ------------------------------------------------------------ DFlash 2 block drafter (optional, --dflash DIR)
@@ -705,7 +874,7 @@ struct Engine {
   bool has_df = false;
   int df_B = 8, df_W = 2048, df_mask = 248077, df_ntap = 5, df_tapmode = 0;
   std::vector<int> df_taps;
-  int df_slot_of[NLAYER + 1];    // capture slot by target layer index at which the tap is read, -1 if none
+  std::vector<int> df_slot_of;  // capture slot by target layer index at which the tap is read, -1 if none
   float df_eps = 1e-6f, df_theta = 1e7f;
   QMat df_fc, df_selp;           // df_selp: candidate_selector.hidden_projection [256, 2048]
   size_t df_hnorm = 0, df_fnorm = 0, df_invf = 0;
@@ -791,10 +960,10 @@ struct Engine {
       return (int)x;
     };
     auto is = [&](const JV* o, const char* k, int want, double dflt) { return whole(o, k, dflt, 0, INT32_MAX) == want; };
-    if (!is(&c, "hidden_size", HID, 0) || !is(&c, "num_attention_heads", 16, 0) || !is(&c, "num_key_value_heads", 2, 0) ||
+    if (!is(&c, "hidden_size", S.HID, 0) || !is(&c, "num_attention_heads", 16, 0) || !is(&c, "num_key_value_heads", 2, 0) ||
         !is(&c, "head_dim", 128, 0) || !is(&c, "intermediate_size", 6144, 0) || !is(&c, "num_hidden_layers", 5, 0))
       die("dflash: unsupported drafter shape in %s (expected the Qwen4-35B-A3B Dflash2 drafter)", cp.c_str());
-    df_B = whole(dc, "block_size", 8, 2, NTMAX); df_mask = whole(dc, "mask_token_id", 248077, 0, VOCAB - 1);
+    df_B = whole(dc, "block_size", 8, 2, NTMAX); df_mask = whole(dc, "mask_token_id", 248077, 0, S.VOCAB - 1);
     // the window is the drafter's KV ring and its capture buffer, which also holds up to 64 rows waiting for entry
     df_W = whole(&c, "sliding_window", 2048, 64, 65536);
     df_eps = (float)real(&c, "rms_norm_eps", 1e-6, 0, 1); df_theta = (float)real(&c, "rope_theta", 1e7, 1, 1e12);
@@ -808,12 +977,12 @@ struct Engine {
     df_tapmode = getenv("QW_DFTAP") ? atoi(getenv("QW_DFTAP")) : 0;
     if (df_tapmode < 0 || df_tapmode > 2) die("QW_DFTAP must be 0, 1 or 2");
     df_taps.clear();
-    for (int i = 0; i <= NLAYER; ++i) df_slot_of[i] = -1;
+    df_slot_of.assign(S.NLAYER + 1, -1);
     for (int s = 0; s < 5; ++s) {
       long long v;
-      if (!tl->a[s].is_int(0, NLAYER - 1, &v)) die("dflash: target_layer_ids must be integers in [0, %d]", NLAYER - 1);
+      if (!tl->a[s].is_int(0, S.NLAYER - 1, &v)) die("dflash: target_layer_ids must be integers in [0, %d]", S.NLAYER - 1);
       const int at = (int)v + (df_tapmode == 0 ? 1 : 0);
-      if (at >= NLAYER) die("dflash: target layer %d out of range", (int)v);
+      if (at >= S.NLAYER) die("dflash: target layer %d out of range", (int)v);
       if (df_slot_of[at] >= 0) die("dflash: target layer %d appears twice", (int)v);
       df_taps.push_back((int)v);
       df_slot_of[at] = s;
@@ -827,8 +996,8 @@ struct Engine {
     @autoreleasepool {  // the file's buffer and mapping go with the pool: everything kept from it is copied
     Store ds;
     ds.add_file(df_path + "/model.safetensors", dev);
-    df_fc = df_quant(ds, "fc.weight", HID, 5 * HID);
-    df_hnorm = put(ds.f32("hidden_norm.weight", HID)); df_fnorm = put(ds.f32("norm.weight", HID));
+    df_fc = df_quant(ds, "fc.weight", S.HID, 5 * S.HID);
+    df_hnorm = put(ds.f32("hidden_norm.weight", S.HID)); df_fnorm = put(ds.f32("norm.weight", S.HID));
     std::vector<float> inv(64);
     for (int i = 0; i < 64; ++i) inv[i] = (float)std::pow((double)df_theta, -2.0 * i / 128.0);
     df_invf = put(inv);
@@ -836,25 +1005,25 @@ struct Engine {
     for (int i = 0; i < 5; ++i) {
       std::string p = "layers." + std::to_string(i) + ".";
       DFLayer& l = DL[i];
-      l.q = df_quant(ds, p + "self_attn.q_proj.weight", HID, HID); l.k = df_quant(ds, p + "self_attn.k_proj.weight", 256, HID);
-      l.v = df_quant(ds, p + "self_attn.v_proj.weight", 256, HID); l.o = df_quant(ds, p + "self_attn.o_proj.weight", HID, HID);
-      l.gate = df_quant(ds, p + "mlp.gate_proj.weight", 6144, HID); l.up = df_quant(ds, p + "mlp.up_proj.weight", 6144, HID);
-      l.down = df_quant(ds, p + "mlp.down_proj.weight", HID, 6144);
-      l.akp = df_quant(ds, p + "attention_conv.kernel_projection.weight", 512, HID);
-      l.mkp = df_quant(ds, p + "mlp_conv.kernel_projection.weight", 512, HID);
-      l.in_norm = put(ds.f32(p + "input_layernorm.weight", HID)); l.post_norm = put(ds.f32(p + "post_attention_layernorm.weight", HID));
+      l.q = df_quant(ds, p + "self_attn.q_proj.weight", S.HID, S.HID); l.k = df_quant(ds, p + "self_attn.k_proj.weight", 256, S.HID);
+      l.v = df_quant(ds, p + "self_attn.v_proj.weight", 256, S.HID); l.o = df_quant(ds, p + "self_attn.o_proj.weight", S.HID, S.HID);
+      l.gate = df_quant(ds, p + "mlp.gate_proj.weight", 6144, S.HID); l.up = df_quant(ds, p + "mlp.up_proj.weight", 6144, S.HID);
+      l.down = df_quant(ds, p + "mlp.down_proj.weight", S.HID, 6144);
+      l.akp = df_quant(ds, p + "attention_conv.kernel_projection.weight", 512, S.HID);
+      l.mkp = df_quant(ds, p + "mlp_conv.kernel_projection.weight", 512, S.HID);
+      l.in_norm = put(ds.f32(p + "input_layernorm.weight", S.HID)); l.post_norm = put(ds.f32(p + "post_attention_layernorm.weight", S.HID));
       l.qn = put(ds.f32(p + "self_attn.q_norm.weight", 128)); l.kn = put(ds.f32(p + "self_attn.k_norm.weight", 128));
-      l.abase = put(ds.f32(p + "attention_conv.base_kernel", 4 * HID)); l.mbase = put(ds.f32(p + "mlp_conv.base_kernel", 4 * HID));
+      l.abase = put(ds.f32(p + "attention_conv.base_kernel", 4 * S.HID)); l.mbase = put(ds.f32(p + "mlp_conv.base_kernel", 4 * S.HID));
     }
     // candidate selector (dflash_config.selector_rank 256, selector_top_k 16): the drafts take a greedy walk over
     // each slot's top-16 candidates instead of the plain argmax (QW_DFSEL=1; default off)
     if (ds.has("candidate_selector.hidden_projection.weight") && df_sel_cfg) {
-      df_selp = df_quant(ds, "candidate_selector.hidden_projection.weight", 256, HID);
+      df_selp = df_quant(ds, "candidate_selector.hidden_projection.weight", 256, S.HID);
       auto table = [&](const char* name) {
         const Tensor& x = ds.get(name);
-        if (x.dtype != "BF16" || x.shape.size() != 2 || x.shape[0] != (size_t)VOCAB || x.shape[1] != 256)
+        if (x.dtype != "BF16" || x.shape.size() != 2 || x.shape[0] != (size_t)S.VOCAB || x.shape[1] != 256)
           die("dflash: %s shape", name);
-        id<MTLBuffer> b = [dev newBufferWithBytes:ds.ptr(x) length:(size_t)VOCAB * 256 * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [dev newBufferWithBytes:ds.ptr(x) length:(size_t)S.VOCAB * 256 * 2 options:MTLResourceStorageModeShared];
         if (!b) die("dflash: alloc failed for %s", name);
         df_wbufs.push_back(b);
         return b;
@@ -874,13 +1043,13 @@ struct Engine {
   void alloc_df() {
     const size_t bf = 2, R = NTMAX;
     dfRK = mk((size_t)5 * df_W * 2 * 128 * bf); dfRV = mk((size_t)5 * df_W * 2 * 128 * bf);
-    dfCapP = mk((size_t)df_W * 5 * HID * bf);  // captured target rows: prefill chunks, and generation rows pending entry
-    dfH = mk(R * HID * 4); dfXn = mk(R * HID * bf); dfXc = mk(R * HID * bf); dfDyn = mk(R * 512 * bf);
-    dfQ = mk(R * HID * bf); dfK = mk(R * 256 * bf); dfV = mk(R * 256 * bf); dfQo = mk(R * HID * 4);
+    dfCapP = mk((size_t)df_W * 5 * S.HID * bf);  // captured target rows: prefill chunks, and generation rows pending entry
+    dfH = mk(R * S.HID * 4); dfXn = mk(R * S.HID * bf); dfXc = mk(R * S.HID * bf); dfDyn = mk(R * 512 * bf);
+    dfQ = mk(R * S.HID * bf); dfK = mk(R * 256 * bf); dfV = mk(R * 256 * bf); dfQo = mk(R * S.HID * 4);
     dfKb = mk(R * 256 * bf); dfVb = mk(R * 256 * bf);
     dfOp = mk(R * 16 * 8 * 128 * 4); dfML = mk(R * 16 * 8 * 2 * 4);
-    dfAo = mk(R * HID * bf); dfO = mk(R * HID * bf); dfGt = mk(R * 6144 * bf); dfUp = mk(R * 6144 * bf);
-    dfAct = mk(R * 6144 * bf); dfT = mk(R * HID * bf);
+    dfAo = mk(R * S.HID * bf); dfO = mk(R * S.HID * bf); dfGt = mk(R * 6144 * bf); dfUp = mk(R * 6144 * bf);
+    dfAct = mk(R * 6144 * bf); dfT = mk(R * S.HID * bf);
     dfCand = mk(R * 16 * 4); dfUn = mk(R * 16 * 4); dfHp = mk(R * 256 * bf);
   }
 
@@ -899,9 +1068,9 @@ struct Engine {
     if (mb != bits) die("MTP weights are %d-bit, the model %d-bit: extract them with --bits %d", mb, bits, bits);
     load_block(mtpL, "mtp.layers.0.");
     if (mtpL.linear) die("MTP block is not an attention block");
-    mtp_fce = mat("mtp.fc_embedding", HID, HID); mtp_fch = mat("mtp.fc_hidden", HID, HID);
-    mtp_me = put(norm_mult("mtp.pre_fc_norm_embedding.weight", HID, true));
-    mtp_mh = put(norm_mult("mtp.pre_fc_norm_hidden.weight", HCD, true));
+    mtp_fce = mat("mtp.fc_embedding", S.HID, S.HID); mtp_fch = mat("mtp.fc_hidden", S.HID, S.HID);
+    mtp_me = put(norm_mult("mtp.pre_fc_norm_embedding.weight", S.HID, true));
+    mtp_mh = put(norm_mult("mtp.pre_fc_norm_hidden.weight", S.HCD, true));
     QMat jd;
     hc_mats("mtp.hyper_connection_mixer", mtp_mixd, jd, mtp_mixu, mtp_mixn);
     has_mtp = true;
@@ -912,88 +1081,93 @@ struct Engine {
     hc_mats(p + "attn_hyper_connection", l.hcA_down, l.hcA_inj, l.hcA_up, l.hcA_norm);
     hc_mats(p + "mlp_hyper_connection", l.hcM_down, l.hcM_inj, l.hcM_up, l.hcM_norm);
     // the block's residual injection reads NHC gates from proj[LR..LR+NHC): their rows must exist
-    if (l.hcA_inj.rows != NHC || l.hcM_inj.rows != NHC) die("%s: hyper-connection injection rows missing (%d/%d, need %d)",
-                                                             p.c_str(), l.hcA_inj.rows, l.hcM_inj.rows, NHC);
+    if (l.hcA_inj.rows != S.NHC || l.hcM_inj.rows != S.NHC) die("%s: hyper-connection injection rows missing (%d/%d, need %d)",
+                                                             p.c_str(), l.hcA_inj.rows, l.hcM_inj.rows, S.NHC);
     if (l.linear) {
       std::string a = p + "linear_attn.";
-      l.qkv = mat(a + "in_proj_qkv", CONVD, HID); l.z = mat(a + "in_proj_z", VALD, HID);
-      l.b = mat(a + "in_proj_b", NVH, HID); l.a = mat(a + "in_proj_a", NVH, HID);
-      l.out = mat(a + "out_proj", HID, VALD);
-      l.d_normw = put(st.f32(a + "norm.weight", VALD / NVH));
-      l.d_convw = put(st.f32(a + "conv1d.weight", (size_t)CONVD * 4));  // [8192,4,1]
-      std::vector<float> A = st.f32(a + "A_log", NVH);
+      l.qkv = mat(a + "in_proj_qkv", S.CONVD, S.HID); l.z = mat(a + "in_proj_z", S.VALD, S.HID);
+      l.b = mat(a + "in_proj_b", S.NVH, S.HID); l.a = mat(a + "in_proj_a", S.NVH, S.HID);
+      l.out = mat(a + "out_proj", S.HID, S.VALD);
+      l.d_normw = put(st.f32(a + "norm.weight", S.DV));
+      l.d_convw = put(st.f32(a + "conv1d.weight", (size_t)S.CONVD * S.CONVK));  // [CONVD, CONVK, 1]
+      std::vector<float> A = st.f32(a + "A_log", S.NVH);
       for (auto& x : A) x = expf(x);
       l.d_A = put(A);
-      l.d_dt = put(st.f32(a + "dt_bias", NVH));
+      l.d_dt = put(st.f32(a + "dt_bias", S.NVH));
       l.lin_idx = nlin++;
     } else {
       std::string a = p + "self_attn.";
-      l.q = mat(a + "q_proj", QPD, HID); l.k = mat(a + "k_proj", 2 * HD, HID); l.v = mat(a + "v_proj", 2 * HD, HID);
-      l.o = mat(a + "o_proj", HID, NQH * HD);
-      l.idx = mat(a + "indexer.index_qk_proj", (IH_ + 1) * IHD, HID);
-      l.qn = put(norm_mult(a + "q_norm.weight", HD, true));
-      l.kn = put(norm_mult(a + "k_norm.weight", HD, true));
-      l.iqn = put(norm_mult(a + "indexer.q_layernorm.weight", IHD, true));
-      l.ikn = put(norm_mult(a + "indexer.k_layernorm.weight", IHD, true));
+      l.q = mat(a + "q_proj", S.QPD, S.HID); l.k = mat(a + "k_proj", S.NKV * S.HD, S.HID); l.v = mat(a + "v_proj", S.NKV * S.HD, S.HID);
+      l.o = mat(a + "o_proj", S.HID, S.NQH * S.HD);
+      l.idx = mat(a + "indexer.index_qk_proj", (S.IH + 1) * S.IHD, S.HID);
+      l.qn = put(norm_mult(a + "q_norm.weight", S.HD, true));
+      l.kn = put(norm_mult(a + "k_norm.weight", S.HD, true));
+      l.iqn = put(norm_mult(a + "indexer.q_layernorm.weight", S.IHD, true));
+      l.ikn = put(norm_mult(a + "indexer.k_layernorm.weight", S.IHD, true));
       l.att_idx = natt++;
     }
     std::string m = p + "mlp.";
     const Tensor& gw = st.get(m + "gate.weight");
     l.router_dense = gw.dtype == "BF16";
     if (l.router_dense) {
-      if (gw.shape != std::vector<int64_t>{NE, HID}) die("%sgate.weight: expected %dx%d", m.c_str(), NE, HID);
+      if (gw.shape != std::vector<int64_t>{S.NE, S.HID}) die("%sgate.weight: expected %dx%d", m.c_str(), S.NE, S.HID);
       l.rd_buf = st.bufs[gw.file]; l.rd_off = gw.off + st.bdelta[gw.file];
       if (l.rd_off % 2) die("misaligned tensor %sgate.weight", m.c_str());
-    } else l.router_q = mat(m + "gate", NE, HID);
-    l.sgate = mat(m + "shared_expert_gate", 1, HID);
-    l.eg = mat(m + "switch_mlp.gate_proj", NE * FFN, HID); l.eu = mat(m + "switch_mlp.up_proj", NE * FFN, HID);
-    l.ed = mat(m + "switch_mlp.down_proj", NE * HID, FFN);
-    l.sg_ = mat(m + "shared_expert.gate_proj", FFN, HID); l.su = mat(m + "shared_expert.up_proj", FFN, HID);
-    l.sd = mat(m + "shared_expert.down_proj", HID, FFN);
+    } else l.router_q = mat(m + "gate", S.NE, S.HID);
+    l.sgate = mat(m + "shared_expert_gate", 1, S.HID);
+    l.eg = mat(m + "switch_mlp.gate_proj", S.NE * S.FFN, S.HID); l.eu = mat(m + "switch_mlp.up_proj", S.NE * S.FFN, S.HID);
+    l.ed = mat(m + "switch_mlp.down_proj", S.NE * S.HID, S.FFN);
+    l.sg_ = mat(m + "shared_expert.gate_proj", S.FFN, S.HID); l.su = mat(m + "shared_expert.up_proj", S.FFN, S.HID);
+    l.sd = mat(m + "shared_expert.down_proj", S.HID, S.FFN);
   }
   void build_model() {
-    L.resize(NLAYER);
-    for (int i = 0; i < NLAYER; ++i) load_block(L[i], pre + "layers." + std::to_string(i) + ".");
+    L.resize(S.NLAYER);
+    for (int i = 0; i < S.NLAYER; ++i) {
+      load_block(L[i], pre + "layers." + std::to_string(i) + ".");
+      if (!S.linear.empty() && L[i].linear != S.linear[i])
+        die("layer %d: config.json's layer_types says %s, the weights are %s", i, S.linear[i] ? "linear_attention" : "full_attention",
+            L[i].linear ? "linear_attention" : "full_attention");
+    }
     if (st.has("mtp.fc_embedding.weight")) build_mtp();
     else if (!mtp_path.empty()) die("%s has no mtp.* tensors", mtp_path.c_str());
     if (!df_path.empty()) build_df();
     QMat jd;
     hc_mats(pre + "hyper_connection_mixer", mix_down, jd, mix_up, mix_norm);
-    lmhead = mat(vlm ? "language_model.lm_head" : "lm_head", VOCAB, HID);
+    lmhead = mat(vlm ? "language_model.lm_head" : "lm_head", S.VOCAB, S.HID);
     // PLE
-    std::string pp = pre + "layers." + std::to_string(PLE_LAYER) + ".ple.";
-    ple_key = mat(pp + "key_proj", HCD, HID); ple_val = mat(pp + "value_proj", HID, HID);
-    ple_mk = put(norm_mult(pp + "norm_key.weight", HCD, true));
-    ple_mq = put(norm_mult(pp + "norm_query.weight", HCD, true));
-    ple_mc = put(norm_mult(pp + "norm_conv.weight", HCD, true));
-    ple_cw = put(st.f32(pp + "conv1d.weight", (size_t)HCD * 4));
+    std::string pp = pre + "layers." + std::to_string(S.PLE_LAYER) + ".ple.";
+    ple_key = mat(pp + "key_proj", S.HCD, S.HID); ple_val = mat(pp + "value_proj", S.HID, S.HID);
+    ple_mk = put(norm_mult(pp + "norm_key.weight", S.HCD, true));
+    ple_mq = put(norm_mult(pp + "norm_query.weight", S.HCD, true));
+    ple_mc = put(norm_mult(pp + "norm_conv.weight", S.HCD, true));
+    ple_cw = put(st.f32(pp + "conv1d.weight", (size_t)S.HCD * S.PLE_CONVK));
     setup_ple(pp);
-    // rope inverse frequencies: rotary dim 64, theta 1e7
-    std::vector<float> inv(32);
-    for (int i = 0; i < 32; ++i) inv[i] = (float)(1.0 / pow(1e7, (2.0 * i) / 64.0));
+    // rope inverse frequencies of the S.ROT rotary dimensions
+    std::vector<float> inv(S.ROT / 2);
+    for (int i = 0; i < S.ROT / 2; ++i) inv[i] = (float)(1.0 / pow(S.THETA, (2.0 * i) / S.ROT));
     small = [dev newBufferWithLength:smallv.size() * 4 options:MTLResourceStorageModeShared];
     memcpy(small.contents, smallv.data(), smallv.size() * 4);
-    invf = [dev newBufferWithBytes:inv.data() length:128 options:MTLResourceStorageModeShared];
+    invf = [dev newBufferWithBytes:inv.data() length:inv.size() * 4 options:MTLResourceStorageModeShared];
     fprintf(stderr, "[eryth] %d delta layers, %d attention layers, router %s, hc_norm[0]=%.4f\n", nlin, natt,
             L[0].router_dense ? "bf16" : "quantized", smallv[L[0].hcA_norm]);
   }
 
   void setup_ple(const std::string& pp) {
-    const uint64_t vocab = VOCAB, seed = 1234, base_n = 10000000;
+    const uint64_t vocab = S.VOCAB, seed = S.PLE_SEED, base_n = S.PLE_BASE;
     uint64_t maxl = (1ull << 63) - 1, mmax = maxl / vocab, half = std::max<uint64_t>(1, mmax / 2);
-    for (int i = 0; i < 3; ++i) pleP.mult[i] = 2 * (splitmix64(seed + 0x9E3779B97F4A7C15ull * (uint64_t)(i + 1)) % half) + 1;
+    for (int i = 0; i < S.NGRAM; ++i) pleP.mult[i] = 2 * (splitmix64(seed + 0x9E3779B97F4A7C15ull * (uint64_t)(i + 1)) % half) + 1;
     uint64_t prime = base_n - 1, total = 0;
-    for (int h = 0; h < 16; ++h) {
+    for (int h = 0; h < S.PLE_HEADS; ++h) {
       prime += 1; while (!is_prime(prime)) prime += 1;
       pleP.sizes[h] = prime; pleP.offs[h] = total; total += prime;
     }
-    pleP.eos = TEXT_EOS;
+    pleP.eos = S.TEXT_EOS;
     std::string tb = pp + "ple_embedding.ngram_embedding.";
     std::vector<PleTab> tabs;
     int bits_ple = 0;
     auto add = [&](const std::string& n) {
       QMat m = st.q(n);
-      if (m.K != 128) die("%s: PLE rows are %d wide, expected 128", n.c_str(), m.K);
+      if (m.K != S.HID / S.PLE_HEADS) die("%s: PLE rows are %d wide, expected %d", n.c_str(), m.K, S.HID / S.PLE_HEADS);
       if (bits_ple && m.bits != bits_ple) die("%s: PLE tables of mixed bit widths (%d vs %d)", n.c_str(), m.bits, bits_ple);
       bits_ple = m.bits;
       PleTab t{m.buf.gpuAddress + m.w, m.sbuf.gpuAddress + m.s, m.bbuf.gpuAddress + m.b, (uint64_t)m.rows};
@@ -1001,7 +1175,7 @@ struct Engine {
     };
     if (st.has(tb + "0.weight")) {
       pleP.per_head = 1;
-      for (int h = 0; h < 16; ++h) {
+      for (int h = 0; h < S.PLE_HEADS; ++h) {
         add(tb + std::to_string(h));
         if (tabs.back().rows != pleP.sizes[h]) die("PLE head %d rows %llu != %llu", h, tabs.back().rows, pleP.sizes[h]);
       }
@@ -1025,7 +1199,7 @@ struct Engine {
       }
       if (st.has(pp + "ple_embedding.layer_multipliers")) {
         const Tensor& t = st.get(pp + "ple_embedding.layer_multipliers");
-        int64_t m[3];
+        int64_t m[3];  // S.NGRAM (shape_unsupported)
         if (t.dtype != "I64" || t.nbytes != sizeof(m)) die("%sple_embedding.layer_multipliers: expected 3 I64 values", pp.c_str());
         memcpy(m, st.ptr(t), sizeof(m));
         for (int i = 0; i < 3; ++i) if ((uint64_t)m[i] != pleP.mult[i]) die("PLE multiplier %d mismatch", i);
@@ -1042,6 +1216,8 @@ struct Engine {
     NSString* src = [[NSString alloc] initWithBytes:kernels_metal length:kernels_metal_len encoding:NSUTF8StringEncoding];
     NSMutableDictionary* macros = @{@"MODEL_BITS" : @(bits), @"NSG" : @(nsg), @"EXP" : @(getenv("QW_EXP") ? atoi(getenv("QW_EXP")) : 0),
                                 @"GUSG" : @(gusg), @"GUR" : @(gur), @"MDSG" : @(mdsg), @"HSPLIT" : @(hsplit), @"KV8" : @(kvbits == 8 ? 1 : 0), @"KS" : @(kspl), @"BK8" : @(bk8 ? 1 : 0), @"QBK" : @(qbk)}.mutableCopy;
+    shape_macros(S, macros);  // the model's shapes, as compile-time constants
+    macros[@"SSQS"] = @(SSQS);
     // decode kernel variants (bit mask, QW_DX overrides; see DX in kernels.metal)
     macros[@"DX"] = @(dx);
     macros[@"ERYTH_TILE"] = @(ERYTH_TILE);  // TILE mode and the certified head (compile-time, default 0)
@@ -1105,38 +1281,41 @@ struct Engine {
 
   void alloc() {
     const size_t bf = 2;
-    H = mk(NTMAX * HCD * bf); proj = mk(NTMAX * PROJW * 4); hcx = mk(NTMAX * PROJW * 4); rinv = mk(NTMAX * 4 * 4); mixed = mk(NTMAX * HID * bf);
-    conv_out = mk(NTMAX * CONVD * bf); zb = mk(NTMAX * VALD * bf); ba = mk(NTMAX * 64 * bf); yb = mk(NTMAX * VALD * bf); gx = mk(NTMAX * VALD * bf); ssq = mk(NTMAX * 4 * 512 * 4);
+    H = mk(NTMAX * S.HCD * bf); proj = mk(NTMAX * S.PROJW * 4); hcx = mk(NTMAX * S.PROJW * 4); rinv = mk(NTMAX * S.NHC * 4); mixed = mk(NTMAX * S.HID * bf);
+    conv_out = mk(NTMAX * S.CONVD * bf); zb = mk(NTMAX * S.VALD * bf); ba = mk(NTMAX * 2 * S.NVH * bf); yb = mk(NTMAX * S.VALD * bf); gx = mk(NTMAX * S.VALD * bf);
+    ssq = mk(NTMAX * S.NHC * SSQS * 4);
     rdone = mk(16, true); memset(rdone.contents, 0, 16);
     fcnt = mk(1024, true); memset(fcnt.contents, 0, 1024);  // last-threadgroup counters of the fused decode kernels
-    dconv = mk((size_t)nlin * 3 * CONVD * bf, true); memset(dconv.contents, 0, dconv.length);
-    dpend = mk((size_t)nlin * NTMAX * CONVD * bf);
-    size_t SL = (size_t)NVH * 128 * 128 * 4;
+    dconv = mk((size_t)nlin * (S.CONVK - 1) * S.CONVD * bf, true); memset(dconv.contents, 0, dconv.length);
+    dpend = mk((size_t)nlin * NTMAX * S.CONVD * bf);
+    size_t SL = state_bytes();
     dstate = mk((size_t)nlin * NSLOT * SL, true); memset(dstate.contents, 0, dstate.length);
-    logits_r = mk(NTMAX * (NE + 1) * 4); hout = mk(NTMAX * (TOPK + 1) * FFN * bf); route = mk((size_t)(NLAYER + 1) * ROUTE_STRIDE, true);
-    qraw = mk(NTMAX * QPD * bf); kraw = mk(NTMAX * 512 * bf); vraw = mk(NTMAX * 512 * bf); iraw = mk(NTMAX * 640 * bf);
-    Qb = mk(NTMAX * NQH * HD * bf); IQ = mk(NTMAX * 4 * IHD * bf);
-    Ob = mk((size_t)NTMAX * NQH * NSPLIT * HD * 4); ML = mk((size_t)NTMAX * NQH * NSPLIT * 2 * 4);
-    attn_x = mk(NTMAX * 4096 * bf); scores = mk((size_t)NTMAX * (maxctx / CR) * 4); sel = mk(NTMAX * BTOPK * 4);
+    logits_r = mk(NTMAX * (S.NE + 1) * 4); hout = mk(NTMAX * (S.TOPK + 1) * S.FFN * bf); route = mk((size_t)(S.NLAYER + 1) * ROUTE_STRIDE, true);
+    qraw = mk(NTMAX * S.QPD * bf); kraw = mk(NTMAX * S.NKV * S.HD * bf); vraw = mk(NTMAX * S.NKV * S.HD * bf);
+    iraw = mk(NTMAX * (S.IH + 1) * S.IHD * bf);
+    Qb = mk(NTMAX * S.NQH * S.HD * bf); IQ = mk(NTMAX * S.IH * S.IHD * bf);
+    Ob = mk((size_t)NTMAX * S.NQH * NSPLIT * S.HD * 4); ML = mk((size_t)NTMAX * S.NQH * NSPLIT * 2 * 4);
+    attn_x = mk(NTMAX * S.NQH * S.HD * bf); scores = mk((size_t)NTMAX * (maxctx / S.CR) * 4); sel = mk(NTMAX * S.BTOPK * 4);
     for (int i = 0; i < natt; ++i) {
-      Kc.push_back(mk((size_t)2 * maxctx * krow)); Vc.push_back(mk((size_t)2 * maxctx * krow));
-      IK.push_back(mk((size_t)maxctx * IHD * bf)); BK.push_back(mk((size_t)(maxctx / CR) * bkrow));
+      Kc.push_back(mk((size_t)S.NKV * maxctx * krow)); Vc.push_back(mk((size_t)S.NKV * maxctx * krow));
+      IK.push_back(mk((size_t)maxctx * S.IHD * bf)); BK.push_back(mk((size_t)(maxctx / S.CR) * bkrow));
     }
-    emb = mk(NTMAX * HID * bf); pk = mk(NTMAX * HCD * bf); pv = mk(NTMAX * HID * bf);
-    pconv = mk(9 * HCD * bf, true); memset(pconv.contents, 0, pconv.length); ppend = mk(NTMAX * HCD * bf);
-    fx = mk(NTMAX * HID * bf);
-    lm_ntg = (VOCAB / rps() + nsg - 1) / nsg;
+    emb = mk(NTMAX * S.HID * bf); pk = mk(NTMAX * S.HCD * bf); pv = mk(NTMAX * S.HID * bf);
+    pconv = mk(pconv_bytes(), true);
+    memset(pconv.contents, 0, pconv.length); ppend = mk(NTMAX * S.HCD * bf);
+    fx = mk(NTMAX * S.HID * bf);
+    lm_ntg = (S.VOCAB / rps() + nsg - 1) / nsg;
     part = mk((size_t)NTMAX * lm_ntg * 8);
     amax = mk(4096 * 4, true);  // ring of argmax outputs
-    logits = mk((size_t)NTMAX * VOCAB * 4, true);
+    logits = mk((size_t)NTMAX * S.VOCAB * 4, true);
     tok_in = mk(NTMAX * 4 * 64, true);
     hist = mk((size_t)maxctx * 4, true);
     if (has_mtp) {
-      mtpE = mk(NTMAX * HID * bf); mtpHn = mk(NTMAX * HCD * bf); hkeep = mk(NTMAX * HCD * bf);
-      mtp_tok = mk(64 * 8 * 4, true); mtp_logits = mk((size_t)NTMAX * VOCAB * 4, true);
+      mtpE = mk(NTMAX * S.HID * bf); mtpHn = mk(NTMAX * S.HCD * bf); hkeep = mk(NTMAX * S.HCD * bf);
+      mtp_tok = mk(64 * 8 * 4, true); mtp_logits = mk((size_t)NTMAX * S.VOCAB * 4, true);
     }
     if (has_df) alloc_df();
-    dumpbuf = mk((size_t)(NLAYER + 1) * HCD * bf, true);
+    dumpbuf = mk((size_t)(S.NLAYER + 1) * S.HCD * bf, true);
   }
 
   void reset() {
@@ -1196,9 +1375,12 @@ struct Engine {
   }
   // delta states, delta conv states, PLE conv state and, with an MTP head, the pending MTP row (hkeep row 0)
   size_t rec_bytes() const {
-    return (size_t)nlin * NVH * 128 * 128 * 4 + (size_t)nlin * 3 * CONVD * 2 + (size_t)9 * HCD * 2 + (has_mtp ? HCD * 2 : 0);
+    return (size_t)nlin * state_bytes() + (size_t)nlin * (S.CONVK - 1) * S.CONVD * 2 + pconv_bytes() + (has_mtp ? S.HCD * 2 : 0);
   }
-  size_t kv_layer_bytes(int L, int B) const { return (size_t)4 * L * krow + (size_t)L * IHD * 2 + (size_t)B * bkrow; }
+  size_t state_bytes() const { return (size_t)S.NVH * S.DV * S.DK * 4; }  // one delta layer's recurrent state
+  size_t pconv_bytes() const { return (size_t)(S.PLE_CONVK - 1) * S.NGRAM * S.HCD * 2; }  // the PLE conv state
+  // a snapshot's KV segment per attention layer: K and V rows of each KV head, indexer keys, block keys
+  size_t kv_layer_bytes(int L, int B) const { return (size_t)2 * S.NKV * L * krow + (size_t)L * S.IHD * 2 + (size_t)B * bkrow; }
   size_t snap_bytes(const Snap& s) const { return (s.rec ? s.rec.length : 0) + (s.kv ? s.kv.length : 0) + s.nextlog.size() * 4 + s.toks.size() * 4; }
   // where the KV of position p / block b lives: the live buffers or a snapshot's private segment
   struct KVV { id<MTLBuffer> buf; int s, n; };  // buf nil = live
@@ -1206,16 +1388,16 @@ struct Engine {
     if (!v.buf) {
       if (kind == 0) { b = Kc[a]; off = ((size_t)h * maxctx + idx) * krow; }
       else if (kind == 1) { b = Vc[a]; off = ((size_t)h * maxctx + idx) * krow; }
-      else if (kind == 2) { b = IK[a]; off = (size_t)idx * IHD * 2; }
+      else if (kind == 2) { b = IK[a]; off = (size_t)idx * S.IHD * 2; }
       else { b = BK[a]; off = (size_t)idx * bkrow; }
       return;
     }
-    int L = v.n - v.s, B = v.n / CR - v.s / CR;
+    int L = v.n - v.s, B = v.n / S.CR - v.s / S.CR;
     size_t base = (size_t)a * kv_layer_bytes(L, B);
     b = v.buf;
-    if (kind <= 1) off = base + ((size_t)(kind * 2 + h) * L + (idx - v.s)) * krow;
-    else if (kind == 2) off = base + (size_t)4 * L * krow + (size_t)(idx - v.s) * IHD * 2;
-    else off = base + (size_t)4 * L * krow + (size_t)L * IHD * 2 + (size_t)(idx - v.s / CR) * bkrow;
+    if (kind <= 1) off = base + ((size_t)(kind * S.NKV + h) * L + (idx - v.s)) * krow;
+    else if (kind == 2) off = base + (size_t)2 * S.NKV * L * krow + (size_t)(idx - v.s) * S.IHD * 2;
+    else off = base + (size_t)2 * S.NKV * L * krow + (size_t)L * S.IHD * 2 + (size_t)(idx - v.s / S.CR) * bkrow;
   }
   // copy positions [p0, p1) and blocks [b0, b1) from view src to view dst
   void kv_copy(id<MTLBlitCommandEncoder> bl, const KVV& src, const KVV& dst, int p0, int p1, int b0, int b1) {
@@ -1223,8 +1405,8 @@ struct Engine {
       for (int kind = 0; kind < 4; ++kind) {
         int lo = kind == 3 ? b0 : p0, hi = kind == 3 ? b1 : p1;
         if (hi <= lo) continue;
-        size_t row = kind <= 1 ? krow : kind == 2 ? IHD * 2 : bkrow;
-        for (int h = 0; h < (kind <= 1 ? 2 : 1); ++h) {
+        size_t row = kind <= 1 ? krow : kind == 2 ? S.IHD * 2 : bkrow;
+        for (int h = 0; h < (kind <= 1 ? S.NKV : 1); ++h) {
           id<MTLBuffer> sb, db; size_t so, dof;
           kv_loc(src, a, kind, h, lo, sb, so); kv_loc(dst, a, kind, h, lo, db, dof);
           [bl copyFromBuffer:sb sourceOffset:so toBuffer:db destinationOffset:dof size:(size_t)(hi - lo) * row];
@@ -1243,7 +1425,7 @@ struct Engine {
       size_t need = 0;
       for (auto& y : snaps) {
         const int f = kv_from(y, q);
-        if (y.name != keep && y.s > f) need += (size_t)natt * kv_layer_bytes(y.n - f, y.n / CR - f / CR);
+        if (y.name != keep && y.s > f) need += (size_t)natt * kv_layer_bytes(y.n - f, y.n / S.CR - f / S.CR);
       }
       if (need == 0 || fits(need)) break;
       const Snap* kp = nullptr;
@@ -1258,11 +1440,11 @@ struct Engine {
       const int f = kv_from(y, q);
       if (&y == except || y.s <= f) continue;
       if (!cb) { cb = [queue commandBuffer]; bl = [cb blitCommandEncoder]; }
-      int L = y.n - f, B = y.n / CR - f / CR;
+      int L = y.n - f, B = y.n / S.CR - f / S.CR;
       id<MTLBuffer> nb = mk((size_t)natt * kv_layer_bytes(L, B));
       KVV live{nil, 0, 0}, old{y.kv, y.s, y.n}, nw{nb, f, y.n};
-      kv_copy(bl, live, nw, f, y.s, f / CR, y.s / CR);
-      if (y.kv) kv_copy(bl, old, nw, y.s, y.n, y.s / CR, y.n / CR);
+      kv_copy(bl, live, nw, f, y.s, f / S.CR, y.s / S.CR);
+      if (y.kv) kv_copy(bl, old, nw, y.s, y.n, y.s / S.CR, y.n / S.CR);
       upd.push_back({&y, nb, f});
     }
     if (!cb) return;
@@ -1278,28 +1460,28 @@ struct Engine {
     sp = StepP{0, 0, cur, 1, NSLOT, 0, maxctx, 0, pending_commit, NTMAX};
     uint32_t nl = nlin;
     bind(dconv, 0, 0); bind(dpend, 0, 1); bind(pconv, 0, 2); bind(ppend, 0, 3); step_bytes(4); bytes(&nl, 4, 5);
-    go_threads("commit", (nlin + 1) * CONVD, 256);
+    go_threads("commit", (nlin + 1) * S.CONVD, 256);
     [enc endEncoding]; [cb commit];
     wait_ok(cb, "conv commit");
     pending_commit = 0;
   }
   // copy the recurrent state between the live buffers and a snapshot's rec buffer
   void rec_copy(id<MTLBlitCommandEncoder> bl, id<MTLBuffer> rec, bool to_snap) {
-    size_t SL = (size_t)NVH * 128 * 128 * 4, o = 0;
+    size_t SL = state_bytes(), o = 0;
     for (int l = 0; l < nlin; ++l, o += SL) {
       size_t lo = ((size_t)l * NSLOT + cur) * SL;
       if (to_snap) [bl copyFromBuffer:dstate sourceOffset:lo toBuffer:rec destinationOffset:o size:SL];
       else [bl copyFromBuffer:rec sourceOffset:o toBuffer:dstate destinationOffset:lo size:SL];
     }
-    size_t cb = (size_t)nlin * 3 * CONVD * 2, pb = (size_t)9 * HCD * 2;
+    size_t cb = (size_t)nlin * (S.CONVK - 1) * S.CONVD * 2, pb = pconv_bytes();
     if (to_snap) {
       [bl copyFromBuffer:dconv sourceOffset:0 toBuffer:rec destinationOffset:o size:cb];
       [bl copyFromBuffer:pconv sourceOffset:0 toBuffer:rec destinationOffset:o + cb size:pb];
-      if (has_mtp) [bl copyFromBuffer:hkeep sourceOffset:0 toBuffer:rec destinationOffset:o + cb + pb size:HCD * 2];
+      if (has_mtp) [bl copyFromBuffer:hkeep sourceOffset:0 toBuffer:rec destinationOffset:o + cb + pb size:S.HCD * 2];
     } else {
       [bl copyFromBuffer:rec sourceOffset:o toBuffer:dconv destinationOffset:0 size:cb];
       [bl copyFromBuffer:rec sourceOffset:o + cb toBuffer:pconv destinationOffset:0 size:pb];
-      if (has_mtp) [bl copyFromBuffer:rec sourceOffset:o + cb + pb toBuffer:hkeep destinationOffset:0 size:HCD * 2];
+      if (has_mtp) [bl copyFromBuffer:rec sourceOffset:o + cb + pb toBuffer:hkeep destinationOffset:0 size:S.HCD * 2];
     }
   }
   Snap* find_snap(const std::string& name) {
@@ -1334,7 +1516,7 @@ struct Engine {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     rec_copy(bl, x.rec, false);
-    if (x.kv) kv_copy(bl, KVV{x.kv, x.s, x.n}, KVV{nil, 0, 0}, x.s, x.n, x.s / CR, x.n / CR);
+    if (x.kv) kv_copy(bl, KVV{x.kv, x.s, x.n}, KVV{nil, 0, 0}, x.s, x.n, x.s / S.CR, x.n / S.CR);
     [bl endEncoding]; [cb commit];
     wait_ok(cb, "restore");
     x.kv = nil; x.s = x.n;  // live now holds all of it
@@ -1377,13 +1559,13 @@ struct Engine {
   void fhead_build() {
     const double t0 = now_s();
     const int PB = bits >= 8 ? 4 : 2, SB = lmhead.bits ? lmhead.bits : bits;
-    const size_t G = HID / 64, wps = (size_t)HID * SB / 32, wpd = (size_t)HID * PB / 32;
+    const size_t G = S.HID / 64, wps = (size_t)S.HID * SB / 32, wpd = (size_t)S.HID * PB / 32;
     if (fh_delta < 0) fh_delta = PB == 4 ? 4.0 : 12.0;
-    fhW = mk((size_t)VOCAB * wpd * 4, true); fhS = mk((size_t)VOCAB * G * 2, true); fhB = mk((size_t)VOCAB * G * 2, true);
-    fhAlog = mk((size_t)NTMAX * VOCAB * 4); fhStats = mk(64, true);
+    fhW = mk((size_t)S.VOCAB * wpd * 4, true); fhS = mk((size_t)S.VOCAB * G * 2, true); fhB = mk((size_t)S.VOCAB * G * 2, true);
+    fhAlog = mk((size_t)NTMAX * S.VOCAB * 4); fhStats = mk(64, true);
     float* cerr = nullptr;
     if (fhead == 2) {
-      fhCerr = mk((size_t)VOCAB * 4, true); fhCand = mk((size_t)NTMAX * VOCAB * 4); fhCval = mk((size_t)NTMAX * VOCAB * 4);
+      fhCerr = mk((size_t)S.VOCAB * 4, true); fhCand = mk((size_t)NTMAX * S.VOCAB * 4); fhCval = mk((size_t)NTMAX * S.VOCAB * 4);
       cerr = (float*)fhCerr.contents;
     }
     memset(fhStats.contents, 0, 64);
@@ -1400,7 +1582,7 @@ struct Engine {
     std::vector<std::thread> th;
     for (int k = 0; k < NTH; ++k)
       th.emplace_back([&, k]() {
-        for (size_t r = k; r < (size_t)VOCAB; r += NTH) {
+        for (size_t r = k; r < (size_t)S.VOCAB; r += NTH) {
           memset(dw + r * wpd, 0, wpd * 4);
           double e2 = 0, a2 = 0, q2 = 0;
           for (size_t g = 0; g < G; ++g) {
@@ -1437,7 +1619,7 @@ struct Engine {
     for (auto& t : th) t.join();
     fh_build_s = now_s() - t0;
     fprintf(stderr, "[eryth] fast head: %d-bit copy of lm_head (%.0f MB) built in %.2fs, delta %.2f\n", PB,
-            (double)VOCAB * (wpd * 4 + G * 4) / 1e6, fh_build_s, fh_delta);
+            (double)S.VOCAB * (wpd * 4 + G * 4) / 1e6, fh_build_s, fh_delta);
   }
   // tiled: a TILE-mode kernel (DX & 0x1000000) reads each weight once for all nt rows, so it is not split
   void go_rows(const std::string& k, int tgs, int threads, bool tiled = false) {
@@ -1552,8 +1734,8 @@ struct Engine {
 
   // hyper-connection of the nt rows of H starting at row h0 (pre: norm + down/inject projection; post: mix)
   void hc(const QMat& down, const QMat& inj, const QMat& up, size_t norm, id<MTLBuffer> out, int h0 = 0) {
-    uint32_t nrows = LR + inj.rows;
-    const size_t hoff = (size_t)h0 * HCD * 2;
+    uint32_t nrows = S.LR + inj.rows;
+    const size_t hoff = (size_t)h0 * S.HCD * 2;
     bind(H, hoff, 0); setsm(norm, 1); setq(down, 2);
     if (inj.rows) setq(inj, 5); else setq(down, 5);
     bind(proj, 0, 8); bind(rinv, 0, 9);
@@ -1561,7 +1743,7 @@ struct Engine {
     go_rows("hc_pre", (dx & 0x1000000) ? (nrows + 7) / 8 : (nrows + 3) / 4, 128 * hsplit, true);  // TILE: 8 rows per TG
     bind((dx & 0x100000) ? hcx : proj, 0, 0); bind(H, hoff, 1); bind(rinv, 0, 2);
     setsm(norm, 3); setq(up, 4); bind(out, 0, 7);
-    go_rows("hc_post", HID / 2 / 4, 128, (dx & 0x100000) != 0);  // TILE mode: 8 outputs per TG, the same grid
+    go_rows("hc_post", S.HID / 2 / 4, 128, (dx & 0x100000) != 0);  // TILE mode: 8 outputs per TG, the same grid
   }
   // rows per simdgroup of mm4 and lm_head: 8 with the tile matvec (DX & 0x800000), whose row blocks must not straddle
   // two matrices
@@ -1592,19 +1774,19 @@ struct Engine {
     bind(x, 0, 0); bind(zb, 0, 1); setsm(xm ? normw : 0, 2);
     setq(w, 3); bind(H, 0, 6); bind((dx & 0x100000) ? hcx : proj, 0, 7); bind(ssq, 0, 8);
     const bool tl = (dx & 0x1000000) && xm == 0;  // TILE mode: 8 rows (and sum-of-squares partial) per threadgroup
-    if (xm == 0) go_rows("out_inject_0", tl ? HID / 8 : HID / 4, 32 * 4, true);
-    else go("out_inject_" + std::to_string(xm) + sfx(), HID / 4, 32 * 4);
-    ssq_np = tl ? HID / 8 : HID / 4;
+    if (xm == 0) go_rows("out_inject_0", tl ? S.HID / 8 : S.HID / 4, 32 * 4, true);
+    else go("out_inject_" + std::to_string(xm) + sfx(), S.HID / 4, 32 * 4);
+    ssq_np = tl ? S.HID / 8 : S.HID / 4;
   }
 
   void layer(int li) { block(L[li], li); }
   // one decoder block over the nt rows of H; li is the layer index (PLE, probes, dumps), -1 for the MTP block
   void block(Layer& l, int li) {
     if (li == probe_layer) snap(0);
-    if (li == PLE_LAYER) {
+    if (li == S.PLE_LAYER) {
       bind(hist, 0, 0); bind(pleTabs, 0, 1); bind(emb, 0, 2);
       step_bytes(3); bytes(&pleP, sizeof(pleP), 4);
-      go("ple_embed" + sfx(), nt * 16, 32);
+      go("ple_embed" + sfx(), nt * S.PLE_HEADS, 32);
       mm4(emb, {{ple_key, pk}, {ple_val, pv}});
       bind(pk, 0, 0); bind(pv, 0, 1); bind(H, 0, 2);
       setsm(ple_mk, 3); setsm(ple_mq, 4); setsm(ple_mc, 5); setsm(ple_cw, 6);
@@ -1613,34 +1795,35 @@ struct Engine {
       ssq_np = 1;
     }
     if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode == 1)
-      df_capture(H, sp.pos0, nt, HCD, df_slot_of[li], true);
+      df_capture(H, sp.pos0, nt, S.HCD, df_slot_of[li], true);
     hc(l.hcA_down, l.hcA_inj, l.hcA_up, l.hcA_norm, mixed);
     if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode != 1)
-      df_capture(mixed, sp.pos0, nt, HID, df_slot_of[li], false);
+      df_capture(mixed, sp.pos0, nt, S.HID, df_slot_of[li], false);
     if (l.linear) {
       size_t bf = 2;
       bind(mixed, 0, 0);
       setq(l.qkv, 1); setq(l.z, 4); setq(l.b, 7); setq(l.a, 10); setsm(l.d_convw, 13);
-      bind(dconv, (size_t)l.lin_idx * 3 * CONVD * bf, 14);
+      bind(dconv, (size_t)l.lin_idx * (S.CONVK - 1) * S.CONVD * bf, 14);
       bind(conv_out, 0, 15);
-      bind(dpend, (size_t)l.lin_idx * NTMAX * CONVD * bf, 16);
+      bind(dpend, (size_t)l.lin_idx * NTMAX * S.CONVD * bf, 16);
       bind(zb, 0, 17); bind(ba, 0, 18); step_bytes(19);
-      if ((dx & 0x1000000) && nax && tlnx) go("delta_in_nx" + sfx(), (CONVD + VALD + 64) / 64, 128);  // tensor ops, 64 rows/TG
+      if ((dx & 0x1000000) && nax && tlnx) go("delta_in_nx" + sfx(), (S.CONVD + S.VALD + 2 * S.NVH) / 64, 128);  // tensor ops, 64 rows/TG
       else {
         const int rs = (dx & 0x1000000) ? 8 * tlb : 4;  // TILE mode: 8 tlb rows per simdgroup
-        go("delta_in" + sfx(), (CONVD + VALD + 64) / rs / nsg + ((CONVD + VALD + 64) / rs % nsg ? 1 : 0), 32 * nsg);
+        const int rows = S.CONVD + S.VALD + 2 * S.NVH;  // qkv, z, b and a
+        go("delta_in" + sfx(), rows / rs / nsg + (rows / rs % nsg ? 1 : 0), 32 * nsg);
       }
       bind(conv_out, 0, 0); bind(ba, 0, 1); setsm(l.d_A, 2); setsm(l.d_dt, 3);
-      size_t SL = (size_t)NVH * 128 * 128 * 4;
+      size_t SL = state_bytes();
       bind(dstate, (size_t)l.lin_idx * NSLOT * SL, 4);
       bind(yb, 0, 5); step_bytes(6);
       if (dx & 4096) {  // gated norm done by the last threadgroup of each head
         bind(zb, 0, 7); setsm(l.d_normw, 8); bind(gx, 0, 9); bind(fcnt, 0, 10);
-        go("delta_stepg" + sfx(), NVH * 4, 256);
+        go("delta_stepg" + sfx(), S.NVH * 4, 256);
       } else {
-        go("delta_step" + sfx(), NVH * 4, 256);
+        go("delta_step" + sfx(), S.NVH * 4, 256);
         bind(yb, 0, 0); bind(zb, 0, 1); setsm(l.d_normw, 2); bind(gx, 0, 3);
-        go("gnorm" + sfx(), (nt * NVH + 7) / 8, 256);
+        go("gnorm" + sfx(), (nt * S.NVH + 7) / 8, 256);
       }
       out_inject(0, gx, 0, l.out);
     } else {
@@ -1651,9 +1834,9 @@ struct Engine {
       bind(invf, 0, 8); bind(Qb, 0, 9);
       bind(Kc[ai], 0, 10); bind(Vc[ai], 0, 11); bind(IQ, 0, 12);
       bind(IK[ai], 0, 13); bind(BK[ai], 0, 14); step_bytes(15);
-      go("attn_prep" + sfx(), nt * (NQH + 2 + 4) + 1, 32);
-      int nb_last = (sp.pos0 + nt) / CR;
-      if (nb_last > BTOPK) {
+      go("attn_prep" + sfx(), nt * (S.NQH + S.NKV + S.IH) + 1, 32);
+      int nb_last = (sp.pos0 + nt) / S.CR;
+      if (nb_last > S.BTOPK) {
         uint32_t tpt = (nb_last + 255) / 256;
         bind(IQ, 0, 0); bind(BK[ai], 0, 1); bind(scores, 0, 2);
         step_bytes(3); bytes(&tpt, 4, 4);
@@ -1663,17 +1846,17 @@ struct Engine {
       }
       bind(Qb, 0, 0); bind(Kc[ai], 0, 1); bind(Vc[ai], 0, 2);
       bind(sel, 0, 3); bind(Ob, 0, 4); bind(ML, 0, 5); step_bytes(6);
-      go("attn_decode" + sfx(), nt * 2 * NSPLIT, 256);
+      go("attn_decode" + sfx(), nt * S.NKV * NSPLIT, 256);
       bind(Ob, 0, 0); bind(ML, 0, 1); bind(qraw, 0, 2);
       bind(attn_x, 0, 3);
-      go("attn_combine" + sfx(), nt * NQH, 256);
+      go("attn_combine" + sfx(), nt * S.NQH, 256);
       out_inject(0, attn_x, 0, l.o);
     }
     if (li == probe_layer) snap(1);
-    if (li >= 0) dump_h(H, (size_t)(nt - 1) * HCD * 2, 2 * li);
+    if (li >= 0) dump_h(H, (size_t)(nt - 1) * S.HCD * 2, 2 * li);
     hc(l.hcM_down, l.hcM_inj, l.hcM_up, l.hcM_norm, mixed);
     // router (each layer keeps its own routing record, so the host can read u(NT) after a pass)
-    const size_t ro = (size_t)(li >= 0 ? li : NLAYER) * ROUTE_STRIDE;
+    const size_t ro = (size_t)(li >= 0 ? li : S.NLAYER) * ROUTE_STRIDE;
     bind(mixed, 0, 0);
     if (l.router_dense) { bind(l.rd_buf, l.rd_off, 1); setq(l.sgate, 2); }
     else { bind(small, 0, 1); setq(l.router_q, 2); }
@@ -1681,19 +1864,19 @@ struct Engine {
     // dx & 256: the shared expert's gate/up runs as FFN/4/nsg extra threadgroups of the router dispatch
     setq(l.sg_, 11); setq(l.su, 14); bind(hout, 0, 17);
     go(std::string("router_") + (l.router_dense ? "1" : "0") + sfx(),
-       (NE / 4 + 1 + nsg - 1) / nsg + ((dx & 256) ? FFN / ((dx & 0x1000000) ? 8 : 4) / nsg : 0), 32 * nsg);
+       (S.NE / 4 + 1 + nsg - 1) / nsg + ((dx & 256) ? S.FFN / ((dx & 0x1000000) ? 8 : 4) / nsg : 0), 32 * nsg);
     // gate/up (routing was computed by the router's last threadgroup)
     bind(mixed, 0, 0); bind(route, ro, 1);
     setq(l.eg, 2); setq(l.eu, 5); setq(l.sg_, 8); setq(l.su, 11);
     bind(hout, 0, 14);
-    int rbk = FFN / (gusg * ((dx & 0x2000000) ? 8 : gur));  // TILE MoE (DX & 0x2000000): 8 gate/up rows per simdgroup
-    go("moe_gate_up" + sfx(), (TOPK * nt + ((dx & 256) ? 0 : 1)) * rbk, 32 * gusg);
+    int rbk = S.FFN / (gusg * ((dx & 0x2000000) ? 8 : gur));  // TILE MoE (DX & 0x2000000): 8 gate/up rows per simdgroup
+    go("moe_gate_up" + sfx(), (S.TOPK * nt + ((dx & 256) ? 0 : 1)) * rbk, 32 * gusg);
     bind(hout, 0, 0); bind(route, ro, 1); setq(l.ed, 2); setq(l.sd, 5);
     bind(H, 0, 8); bind((dx & 0x100000) ? hcx : proj, 0, 9); bind(ssq, 0, 10);
-    go("moe_down" + sfx(), (dx & 0x2000000) ? HID / 8 : HID / 4, 32 * mdsg);  // TILE MoE: 8 rows per threadgroup
-    ssq_np = (dx & 0x2000000) ? HID / 8 : HID / 4;
+    go("moe_down" + sfx(), (dx & 0x2000000) ? S.HID / 8 : S.HID / 4, 32 * mdsg);  // TILE MoE: 8 rows per threadgroup
+    ssq_np = (dx & 0x2000000) ? S.HID / 8 : S.HID / 4;
     if (li == probe_layer) snap(2);
-    if (li >= 0) dump_h(H, (size_t)(nt - 1) * HCD * 2, 2 * li + 1);
+    if (li >= 0) dump_h(H, (size_t)(nt - 1) * S.HCD * 2, 2 * li + 1);
   }
 
   // Encode one forward pass of nt tokens at positions pos0.. into cb. tokens come from tok_in (or the
@@ -1718,18 +1901,18 @@ struct Engine {
       bind(dconv, 0, 0); bind(dpend, 0, 1);
       bind(pconv, 0, 2); bind(ppend, 0, 3); step_bytes(4);
       bytes(&nl, 4, 5);
-      go_threads("commit", (nlin + 1) * CONVD, 256);
+      go_threads("commit", (nlin + 1) * S.CONVD, 256);
     }
     setq(embed, 0); bind(tok_in, tok_off, 3); bind(amax, chain_slot * 32, 4);
     bind(hist, 0, 5); bind(H, 0, 6); step_bytes(7); bind(ssq, 0, 8);
-    go_threads("embed" + sfx(), nt * HID, 256);
-    ssq_np = HID / 256;
-    for (int li = 0; li < NLAYER; ++li) {
+    go_threads("embed" + sfx(), nt * S.HID, 256);
+    ssq_np = S.HID / 256;
+    for (int li = 0; li < S.NLAYER; ++li) {
       layer(li);
       if (dump_layers && !profile) {
         [enc endEncoding];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-        [bl copyFromBuffer:H sourceOffset:(size_t)(nt - 1) * HCD * 2 toBuffer:dumpbuf destinationOffset:(size_t)li * HCD * 2 size:HCD * 2];
+        [bl copyFromBuffer:H sourceOffset:(size_t)(nt - 1) * S.HCD * 2 toBuffer:dumpbuf destinationOffset:(size_t)li * S.HCD * 2 size:S.HCD * 2];
         [bl endEncoding];
         enc = [cb computeCommandEncoder];
         [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
@@ -1738,7 +1921,7 @@ struct Engine {
     if (want_head) {
       QMat jd; jd.rows = 0;
       hc(mix_down, jd, mix_up, mix_norm, fx);
-      uint32_t voc = VOCAB;
+      uint32_t voc = S.VOCAB;
       if (fhead && fhW) {  // approximate pre-head, then exact logits for the candidates (lossy, --fast-head)
         StepP s2 = sp; s2.write_logits = 1;
         bind(fx, 0, 0); bind(fhW, 0, 1); bind(fhS, 0, 2); bind(fhB, 0, 3); bind(part, 0, 4);
@@ -1795,11 +1978,11 @@ struct Engine {
       int c = nr - r0 >= 8 ? 8 : nr - r0 >= 4 ? 4 : nr - r0;
       nt = c;
       sp = StepP{pos0 + r0, c, cur, 0, NSLOT, 0, maxctx, write_logits ? 1 : 0, 0, NTMAX};
-      setq(embed, 0); bind(tk, tk_off + (size_t)r0 * 4, 3); bind(hs, hs_off + (size_t)r0 * HCD * 2, 4);
+      setq(embed, 0); bind(tk, tk_off + (size_t)r0 * 4, 3); bind(hs, hs_off + (size_t)r0 * S.HCD * 2, 4);
       setsm(mtp_me, 5); setsm(mtp_mh, 6); bind(mtpE, 0, 7); bind(mtpHn, 0, 8);
       go("mtp_in", c, 1024);
       bind(mtpE, 0, 0); bind(mtpHn, 0, 1); setq(mtp_fce, 2); setq(mtp_fch, 5); bind(H, 0, 8);
-      go("mtp_fuse" + sfx(), HID / 4 / nsg, 32 * nsg);
+      go("mtp_fuse" + sfx(), S.HID / 4 / nsg, 32 * nsg);
       ssq_np = 0;  // the fused state has no published sum-of-squares partials: hc_pre reads H
       block(mtpL, -1);
       r0 += c;
@@ -1811,9 +1994,9 @@ struct Engine {
     ssq_np = 0;
     QMat jd; jd.rows = 0;
     hc(mtp_mixd, jd, mtp_mixu, mtp_mixn, fx, last);
-    uint32_t voc = VOCAB;
+    uint32_t voc = S.VOCAB;
     bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4);
-    bind(mtp_logits, (size_t)lrow * VOCAB * 4, 5); step_bytes(6); bytes(&voc, 4, 7);
+    bind(mtp_logits, (size_t)lrow * S.VOCAB * 4, 5); step_bytes(6); bytes(&voc, 4, 7);
     go("lm_head_1", lm_ntg, 32 * nsg);
     uint32_t ntg = lm_ntg;
     bind(part, 0, 0); bind(out, out_off, 1); bytes(&ntg, 4, 2);
@@ -1841,7 +2024,7 @@ struct Engine {
     id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
     begin(cb);
     encode_mtp(pend - 1, pos_end - pend, hkeep, 0, mtp_tok, 0);
-    copy_buf(hkeep, (size_t)(pend - 1) * HCD * 2, hkeep, 0, HCD * 2);
+    copy_buf(hkeep, (size_t)(pend - 1) * S.HCD * 2, hkeep, 0, S.HCD * 2);
     end();
     [cb commit];
     wait_ok(cb, "mtp");
@@ -1850,7 +2033,7 @@ struct Engine {
 
   // ------------------------------------------------------------ DFlash 2 passes (into the open encoder)
   void df_bytes(const DFP& p, int i) { bytes(&p, sizeof(p), i); }
-  DFP dfp(int rows) { DFP p{}; p.rows = rows; p.W = df_W; p.eps = df_eps; p.mask_tok = df_mask; p.src_ld = HID; p.dst_ld = HID; p.cols = HID; return p; }
+  DFP dfp(int rows) { DFP p{}; p.rows = rows; p.W = df_W; p.eps = df_eps; p.mask_tok = df_mask; p.src_ld = S.HID; p.dst_ld = S.HID; p.cols = S.HID; return p; }
   // mm4 with an input offset, over nt rows (nt is set by the caller)
   void mm4o(id<MTLBuffer> x, size_t xoff, std::vector<std::pair<QMat, id<MTLBuffer>>> mats) {
     MM4P p{}; p.K = mats[0].first.K;
@@ -1870,16 +2053,16 @@ struct Engine {
   void df_capture(id<MTLBuffer> src, int pos0, int rows, size_t src_ld, int slot, bool mean) {
     int s = std::max(pos0, df_from) - pos0;
     if (s >= rows) return;
-    DFP p = dfp(rows - s); p.src_ld = (uint32_t)src_ld; p.dst_ld = 5 * HID; p.cols = HID;
-    bind(src, (size_t)s * src_ld * 2, 0); bind(df_dst, ((size_t)(pos0 + s - df_from) * 5 * HID + (size_t)slot * HID) * 2, 1); df_bytes(p, 2);
-    go_threads(mean ? "df_hcmean" : "df_copy2d", (rows - s) * HID, 256);
+    DFP p = dfp(rows - s); p.src_ld = (uint32_t)src_ld; p.dst_ld = 5 * S.HID; p.cols = S.HID;
+    bind(src, (size_t)s * src_ld * 2, 0); bind(df_dst, ((size_t)(pos0 + s - df_from) * 5 * S.HID + (size_t)slot * S.HID) * 2, 1); df_bytes(p, 2);
+    go_threads(mean ? "df_hcmean" : "df_copy2d", (rows - s) * S.HID, 256);
   }
   // enter n captured rows (capture rows r0.., positions pos0..) into the drafter's KV ring: fc, hidden_norm, k/v
   void encode_df_inject(int n, int pos0, id<MTLBuffer> cap, int r0) {
     for (int i = 0; i < n;) {
       int c = std::min(NTMAX, n - i);
       nt = c;
-      mm4o(cap, (size_t)(r0 + i) * 5 * HID * 2, {{df_fc, dfT}});
+      mm4o(cap, (size_t)(r0 + i) * 5 * S.HID * 2, {{df_fc, dfT}});
       DFP p = dfp(c);
       bind(dfT, 0, 0); setsm(df_hnorm, 1); bind(dfXn, 0, 2); df_bytes(p, 3);
       go("df_norm_b", c, 256);
@@ -1913,7 +2096,7 @@ struct Engine {
       mm4o(dfXn, 0, {{l.akp, dfDyn}});
       DFP c0 = p; c0.side = 0;
       bind(dfXn, 0, 0); bind(dfDyn, 0, 1); setsm(l.abase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c0, 5);
-      go_threads("df_conv", rows * HID, 256);
+      go_threads("df_conv", rows * S.HID, 256);
       mm4o(dfXc, 0, {{l.q, dfQ}, {l.k, dfK}, {l.v, dfV}});
       bind(dfQ, 0, 0); bind(dfK, 0, 1); bind(dfV, 0, 2); setsm(l.qn, 3); setsm(l.kn, 4); setsm(df_invf, 5);
       bind(dfQo, 0, 6); bind(dfKb, 0, 7); bind(dfVb, 0, 8); df_bytes(c0, 9);
@@ -1926,19 +2109,19 @@ struct Engine {
       mm4o(dfAo, 0, {{l.o, dfO}});
       DFP c1 = p; c1.side = 1;
       bind(dfO, 0, 0); bind(dfDyn, 0, 1); setsm(l.abase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c1, 5);
-      go_threads("df_conv", rows * HID, 256);
+      go_threads("df_conv", rows * S.HID, 256);
       // MLP half
       bind(dfH, 0, 0); setsm(l.post_norm, 1); bind(dfXn, 0, 2); df_bytes(p, 3);
       go("df_norm_f", rows, 256);
       mm4o(dfXn, 0, {{l.mkp, dfDyn}});
       bind(dfXn, 0, 0); bind(dfDyn, 0, 1); setsm(l.mbase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c0, 5);
-      go_threads("df_conv", rows * HID, 256);
+      go_threads("df_conv", rows * S.HID, 256);
       mm4o(dfXc, 0, {{l.gate, dfGt}, {l.up, dfUp}});
       bind(dfGt, 0, 0); bind(dfUp, 0, 1); bind(dfAct, 0, 2); df_bytes(p, 3);
       go_threads("df_swiglu", rows * 6144, 256);
       mm4o(dfAct, 0, {{l.down, dfO}});
       bind(dfO, 0, 0); bind(dfDyn, 0, 1); setsm(l.mbase, 2); bind(dfXc, 0, 3); bind(dfH, 0, 4); df_bytes(c1, 5);
-      go_threads("df_conv", rows * HID, 256);
+      go_threads("df_conv", rows * S.HID, 256);
     }
     bind(dfH, 0, 0); setsm(df_fnorm, 1); bind(dfXn, 0, 2); df_bytes(p, 3);
     go("df_norm_f", rows, 256);
@@ -1948,17 +2131,17 @@ struct Engine {
     // a quarter of the head's bytes. A draft outside them is simply wrong; the verify pass decides every token.
     nt = nd;
     sp = StepP{P + 1, nd, cur, 0, NSLOT, 0, maxctx, 0, 0, NTMAX};
-    uint32_t voc = (uint32_t)std::min(std::max(df_vocab, rps() * nsg), VOCAB);
+    uint32_t voc = (uint32_t)std::min(std::max(df_vocab, rps() * nsg), S.VOCAB);
     const int dntg = ((int)voc / rps() + nsg - 1) / nsg;
     const bool sel = df_has_sel && df_sel;
     if (sel) sp.write_logits = 1;  // the selector takes each slot's top 16
-    bind(dfXn, (size_t)HID * 2, 0); setq(lmhead, 1); bind(part, 0, 4);
+    bind(dfXn, (size_t)S.HID * 2, 0); setq(lmhead, 1); bind(part, 0, 4);
     bind(logits, 0, 5); step_bytes(6); bytes(&voc, 4, 7);
     go("lm_head" + sfx(), dntg, 32 * nsg);
     if (sel) {
       bind(logits, 0, 0); bind(dfCand, 0, 1); bind(dfUn, 0, 2); bytes(&voc, 4, 3);
       go("df_topk", nd, 1024);
-      mm4o(dfXn, (size_t)HID * 2, {{df_selp, dfHp}});
+      mm4o(dfXn, (size_t)S.HID * 2, {{df_selp, dfHp}});
       uint32_t ndu = nd;
       bind(df_selA, 0, 0); bind(df_selB, 0, 1); bind(dfHp, 0, 2); bind(dfCand, 0, 3); bind(dfUn, 0, 4);
       bind(tok_in, 0, 5); bytes(&ndu, 4, 6);
@@ -1984,17 +2167,17 @@ struct Engine {
   void ensure_pbuf() {
     if (pb_ready) return;
     const size_t C = CMAX, bf = 2;
-    pTok = mk((C + 1) * 4, true); pH = mk(C * HCD * bf); pSsq = mk(C * 4 * 512 * 4); pRinv = mk(C * 4 * 4);
-    pProj = mk(C * PROJW * 4); pUp = mk(C * HCD * bf); pMixed = mk(C * HID * bf); pQkv = mk(C * CONVD * bf);
-    pConv = mk(C * CONVD * bf); pZ = mk(C * VALD * bf); pBa = mk(C * 64 * bf); pY = mk(C * VALD * bf); pGx = mk(C * VALD * bf);
-    pBr = mk(C * HID * bf); pK = mk(C * 512 * bf); pV = mk(C * 512 * bf); pIr = mk(C * 640 * bf);
-    pQ = mk(C * NQH * HD * bf); pIQ = mk(C * 4 * IHD * bf); pAx = mk(C * 4096 * bf);
-    pO = mk((size_t)ATT_SUB * NQH * NSPLIT * HD * 4); pML = mk((size_t)ATT_SUB * NQH * NSPLIT * 2 * 4);
-    pSel = mk((size_t)ATT_SUB * BTOPK * 4); pScores = mk((size_t)ATT_SUB * (maxctx / CR) * 4);
-    pEmb = mk(C * HID * bf); pPk = mk(C * HCD * bf); pPv = mk(C * HID * bf); pPend = mk(C * HCD * bf); pSg = mk(C * 4 * 4);
-    pLog = mk(C * (NE + 1) * 4); pRe = mk(C * TOPK * 4); pRsc = mk(C * TOPK * 4); pRsh = mk(C * 4);
-    pList = mk(C * TOPK * 4); pTiles = mk((C * TOPK / BMG + NE + 1) * 16); pArgs = mk(64);
-    pHout = mk(C * (TOPK + 1) * FFN * bf); pYd = mk(C * (TOPK + 1) * HID * bf); pPart = mk(PART_BYTES);
+    pTok = mk((C + 1) * 4, true); pH = mk(C * S.HCD * bf); pSsq = mk(C * S.NHC * SSQS * 4); pRinv = mk(C * S.NHC * 4);
+    pProj = mk(C * S.PROJW * 4); pUp = mk(C * S.HCD * bf); pMixed = mk(C * S.HID * bf); pQkv = mk(C * S.CONVD * bf);
+    pConv = mk(C * S.CONVD * bf); pZ = mk(C * S.VALD * bf); pBa = mk(C * 2 * S.NVH * bf); pY = mk(C * S.VALD * bf); pGx = mk(C * S.VALD * bf);
+    pBr = mk(C * S.HID * bf); pK = mk(C * S.NKV * S.HD * bf); pV = mk(C * S.NKV * S.HD * bf); pIr = mk(C * (S.IH + 1) * S.IHD * bf);
+    pQ = mk(C * S.NQH * S.HD * bf); pIQ = mk(C * S.IH * S.IHD * bf); pAx = mk(C * S.NQH * S.HD * bf);
+    pO = mk((size_t)ATT_SUB * S.NQH * NSPLIT * S.HD * 4); pML = mk((size_t)ATT_SUB * S.NQH * NSPLIT * 2 * 4);
+    pSel = mk((size_t)ATT_SUB * S.BTOPK * 4); pScores = mk((size_t)ATT_SUB * (maxctx / S.CR) * 4);
+    pEmb = mk(C * S.HID * bf); pPk = mk(C * S.HCD * bf); pPv = mk(C * S.HID * bf); pPend = mk(C * S.HCD * bf); pSg = mk(C * S.NHC * 4);
+    pLog = mk(C * (S.NE + 1) * 4); pRe = mk(C * S.TOPK * 4); pRsc = mk(C * S.TOPK * 4); pRsh = mk(C * 4);
+    pList = mk(C * S.TOPK * 4); pTiles = mk((C * S.TOPK / BMG + S.NE + 1) * 16); pArgs = mk(64);
+    pHout = mk(C * (S.TOPK + 1) * S.FFN * bf); pYd = mk(C * (S.TOPK + 1) * S.HID * bf); pPart = mk(PART_BYTES);
     pb_ready = true;
   }
   struct QPh { uint64_t ew, es; uint32_t M, N, K, ldx, ldy, xmul, xadd, ymul, yadd, xdiv, ks; };
@@ -2030,7 +2213,7 @@ struct Engine {
     bytes(&q2, sizeof(q2), 8); bind(pRinv, 0, 9); setsm(mult, 10); bind(pList, 0, 11); bind(pTiles, 0, 12);
     bind(pArgs, 0, 13);
     // grouped: worst-case tile count (every expert one partial tile plus full tiles); idle tiles exit at once
-    int ty = args_off >= 0 ? nt * TOPK / bm + NE : (q.M + bm - 1) / bm;
+    int ty = args_off >= 0 ? nt * S.TOPK / bm + S.NE : (q.M + bm - 1) / bm;
     MTLSize grid = MTLSizeMake((q.N + (em2 ? 31 : 63)) / (em2 ? 32 : 64), ty, q2.ks);
     // profile names: kernel + output width, so the per-family table separates the projections
     std::string name = k;
@@ -2046,28 +2229,28 @@ struct Engine {
   void hc_p(int C, uint32_t npart, const QMat& down, const QMat& inj, const QMat& up, size_t norm, id<MTLBuffer> out) {
     bind(pH, 0, 0); bind(pSsq, 0, 1); bind(pRinv, 0, 2); bytes(&npart, 4, 3);
     go("hc_rinv_p", C, 128);
-    size_t rowb = (size_t)HCD * bits / 8;
-    if (inj.rows && inj.buf == down.buf && inj.sbuf == down.sbuf && inj.bbuf == down.bbuf && inj.w == down.w + LR * rowb && inj.s == down.s + LR * (HCD / 64) * 2 &&
-        inj.b == down.b + LR * (HCD / 64) * 2) {
-      QMat both = down; both.rows = LR + inj.rows;
-      qmm("qmm_hc", 64, pH, 0, both, nullptr, pProj, 0, qp(C, LR + inj.rows, HCD, HCD, PROJW), norm);
+    size_t rowb = (size_t)S.HCD * bits / 8;
+    if (inj.rows && inj.buf == down.buf && inj.sbuf == down.sbuf && inj.bbuf == down.bbuf && inj.w == down.w + S.LR * rowb && inj.s == down.s + S.LR * (S.HCD / 64) * 2 &&
+        inj.b == down.b + S.LR * (S.HCD / 64) * 2) {
+      QMat both = down; both.rows = S.LR + inj.rows;
+      qmm("qmm_hc", 64, pH, 0, both, nullptr, pProj, 0, qp(C, S.LR + inj.rows, S.HCD, S.HCD, S.PROJW), norm);
     } else {
-      qmm("qmm_hc", 64, pH, 0, down, nullptr, pProj, 0, qp(C, LR, HCD, HCD, PROJW), norm);
-      if (inj.rows) qmm("qmm_hc", 64, pH, 0, inj, nullptr, pProj, LR * 4, qp(C, inj.rows, HCD, HCD, PROJW), norm);
+      qmm("qmm_hc", 64, pH, 0, down, nullptr, pProj, 0, qp(C, S.LR, S.HCD, S.HCD, S.PROJW), norm);
+      if (inj.rows) qmm("qmm_hc", 64, pH, 0, inj, nullptr, pProj, S.LR * 4, qp(C, inj.rows, S.HCD, S.HCD, S.PROJW), norm);
     }
-    qmm("qmm_mix", 64, pProj, 0, up, nullptr, pUp, 0, qp(C, HCD, LR, PROJW, HCD));
+    qmm("qmm_mix", 64, pProj, 0, up, nullptr, pUp, 0, qp(C, S.HCD, S.LR, S.PROJW, S.HCD));
     bind(pUp, 0, 0); bind(pH, 0, 1); bind(pRinv, 0, 2); setsm(norm, 3); bind(out, 0, 4);
-    go_threads("hc_comb_p", C * HID, 256);
+    go_threads("hc_comb_p", C * S.HID, 256);
   }
   void layer_p(int li, int C, int pos0, uint32_t& npart) { block_p(L[li], li, C, pos0, npart); }
   void block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     // li = -1: the MTP layer (encode_prefill_mtp); it has no DFlash tap (df_slot_of[-1] would read outside the array)
     const size_t bf = 2;
-    if (li == PLE_LAYER) {
+    if (li == S.PLE_LAYER) {
       bind(hist, 0, 0); bind(pleTabs, 0, 1); bind(pEmb, 0, 2); step_bytes(3); bytes(&pleP, sizeof(pleP), 4);
-      go("ple_embed_4096", C * 16, 32);
-      qmm("qmm_x", 64, pEmb, 0, ple_key, nullptr, pPk, 0, qp(C, ple_key.rows, HID, HID, ple_key.rows));
-      qmm("qmm_x", 64, pEmb, 0, ple_val, nullptr, pPv, 0, qp(C, ple_val.rows, HID, HID, ple_val.rows));
+      go("ple_embed_4096", C * S.PLE_HEADS, 32);
+      qmm("qmm_x", 64, pEmb, 0, ple_key, nullptr, pPk, 0, qp(C, ple_key.rows, S.HID, S.HID, ple_key.rows));
+      qmm("qmm_x", 64, pEmb, 0, ple_val, nullptr, pPv, 0, qp(C, ple_val.rows, S.HID, S.HID, ple_val.rows));
       // fast verify (pverify): the PLE conv rows stay pending in ppend (the next pass's commit folds the kept ones)
       id<MTLBuffer> pend_b = pverify ? ppend : pPend;
       bind(pPk, 0, 0); bind(pPv, 0, 1); bind(pH, 0, 2); setsm(ple_mk, 3); setsm(ple_mq, 4); setsm(ple_mc, 5);
@@ -2076,56 +2259,57 @@ struct Engine {
       bind(pPv, 0, 0); bind(pH, 0, 1); setsm(ple_cw, 2); bind(pconv, 0, 3); bind(pend_b, 0, 4); bind(pSg, 0, 5); bind(pSsq, 0, 6);
       go("ple_b_p", C, 1024);
       if (!pverify) {
-        uint32_t c = C, w = 9, width = HCD;
+        uint32_t c = C, w = (S.PLE_CONVK - 1) * S.NGRAM, width = S.HCD;
         bind(pconv, 0, 0); bind(pPend, 0, 1); bytes(&c, 4, 2); bytes(&w, 4, 3); bytes(&width, 4, 4);
-        go_threads("cstate_p", HCD, 256);
+        go_threads("cstate_p", S.HCD, 256);
       }
       npart = 1;
     }
-    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode == 1) df_capture(pH, pos0, C, HCD, df_slot_of[li], true);
+    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode == 1) df_capture(pH, pos0, C, S.HCD, df_slot_of[li], true);
     hc_p(C, npart, l.hcA_down, l.hcA_inj, l.hcA_up, l.hcA_norm, pMixed);
-    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode != 1) df_capture(pMixed, pos0, C, HID, df_slot_of[li], false);
+    if (has_df && li >= 0 && df_from != INT_MAX && df_slot_of[li] >= 0 && df_tapmode != 1) df_capture(pMixed, pos0, C, S.HID, df_slot_of[li], false);
     if (l.linear) {
       // fast verify (pverify): the qkv rows go straight to the decode path's pending conv rows (dpend), and the conv
       // state is not advanced here (the next pass's commit folds the kept rows, as after a decode verify pass)
       id<MTLBuffer> qkv_b = pverify ? dpend : pQkv;
-      const size_t qkv_o = pverify ? (size_t)l.lin_idx * NTMAX * CONVD * bf : 0;
-      qmm("qmm_x", 64, pMixed, 0, l.qkv, nullptr, qkv_b, qkv_o, qp(C, CONVD, HID, HID, CONVD));
-      qmm("qmm_x", 64, pMixed, 0, l.z, nullptr, pZ, 0, qp(C, VALD, HID, HID, VALD));
+      const size_t qkv_o = pverify ? (size_t)l.lin_idx * NTMAX * S.CONVD * bf : 0;
+      qmm("qmm_x", 64, pMixed, 0, l.qkv, nullptr, qkv_b, qkv_o, qp(C, S.CONVD, S.HID, S.HID, S.CONVD));
+      qmm("qmm_x", 64, pMixed, 0, l.z, nullptr, pZ, 0, qp(C, S.VALD, S.HID, S.HID, S.VALD));
       if (pverify) {  // fast verify: two split-K matmuls fill the GPU better than one 64-column pair tile
-        qmm("qmm_x", 64, pMixed, 0, l.b, nullptr, pBa, 0, qp(C, NVH, HID, HID, 64));
-        qmm("qmm_x", 64, pMixed, 0, l.a, nullptr, pBa, NVH * bf, qp(C, NVH, HID, HID, 64));
+        qmm("qmm_x", 64, pMixed, 0, l.b, nullptr, pBa, 0, qp(C, S.NVH, S.HID, S.HID, 2 * S.NVH));
+        qmm("qmm_x", 64, pMixed, 0, l.a, nullptr, pBa, S.NVH * bf, qp(C, S.NVH, S.HID, S.HID, 2 * S.NVH));
       } else {
-        qmm("qmm_pair", 64, pMixed, 0, l.b, &l.a, pBa, 0, qp(C, NVH, HID, HID, 64));  // b -> cols 0..31, a -> 32..63
+        qmm("qmm_pair", 64, pMixed, 0, l.b, &l.a, pBa, 0, qp(C, S.NVH, S.HID, S.HID, 2 * S.NVH));  // b -> cols 0..NVH-1, a -> NVH..2NVH-1
       }
-      size_t co = (size_t)l.lin_idx * 3 * CONVD * bf;
+      size_t co = (size_t)l.lin_idx * (S.CONVK - 1) * S.CONVD * bf;
       bind(qkv_b, qkv_o, 0); bind(dconv, co, 1); setsm(l.d_convw, 2); bind(pConv, 0, 3);
-      go_threads("dconv_p", C * CONVD, 256);
+      go_threads("dconv_p", C * S.CONVD, 256);
       if (!pverify) {
-        uint32_t c = C, w = 3, width = CONVD;
+        uint32_t c = C, w = S.CONVK - 1, width = S.CONVD;
         bind(dconv, co, 0); bind(pQkv, 0, 1); bytes(&c, 4, 2); bytes(&w, 4, 3); bytes(&width, 4, 4);
-        go_threads("cstate_p", CONVD, 256);
+        go_threads("cstate_p", S.CONVD, 256);
       }
-      size_t SL = (size_t)NVH * 128 * 128 * 4;
+      size_t SL = state_bytes();
       bind(pConv, 0, 0); bind(pBa, 0, 1); setsm(l.d_A, 2); setsm(l.d_dt, 3);
       bind(dstate, (size_t)l.lin_idx * NSLOT * SL, 4); bind(pY, 0, 5); step_bytes(6);
-      go("delta_step_0", NVH * 4, 256);
+      go("delta_step_0", S.NVH * 4, 256);
       bind(pY, 0, 0); bind(pZ, 0, 1); setsm(l.d_normw, 2); bind(pGx, 0, 3);
-      go("gnorm_4096", (C * NVH + 7) / 8, 256);
-      qmm("qmm_x", 64, pGx, 0, l.out, nullptr, pBr, 0, qp(C, HID, VALD, VALD, HID));
+      go("gnorm_4096", (C * S.NVH + 7) / 8, 256);
+      qmm("qmm_x", 64, pGx, 0, l.out, nullptr, pBr, 0, qp(C, S.HID, S.VALD, S.VALD, S.HID));
     } else {
       int ai = l.att_idx;
-      qmm("qmm_x", 64, pMixed, 0, l.q, nullptr, pQkv, 0, qp(C, QPD, HID, HID, QPD));
-      qmm("qmm_x", 64, pMixed, 0, l.k, nullptr, pK, 0, qp(C, 512, HID, HID, 512));
-      qmm("qmm_x", 64, pMixed, 0, l.v, nullptr, pV, 0, qp(C, 512, HID, HID, 512));
-      qmm("qmm_x", 64, pMixed, 0, l.idx, nullptr, pIr, 0, qp(C, 640, HID, HID, 640));
+      qmm("qmm_x", 64, pMixed, 0, l.q, nullptr, pQkv, 0, qp(C, S.QPD, S.HID, S.HID, S.QPD));
+      const int kvw = S.NKV * S.HD, iw = (S.IH + 1) * S.IHD;  // k and v rows; indexer q and k rows
+      qmm("qmm_x", 64, pMixed, 0, l.k, nullptr, pK, 0, qp(C, kvw, S.HID, S.HID, kvw));
+      qmm("qmm_x", 64, pMixed, 0, l.v, nullptr, pV, 0, qp(C, kvw, S.HID, S.HID, kvw));
+      qmm("qmm_x", 64, pMixed, 0, l.idx, nullptr, pIr, 0, qp(C, iw, S.HID, S.HID, iw));
       bind(pQkv, 0, 0); bind(pK, 0, 1); bind(pV, 0, 2); bind(pIr, 0, 3);
       setsm(l.qn, 4); setsm(l.kn, 5); setsm(l.iqn, 6); setsm(l.ikn, 7); bind(invf, 0, 8); bind(pQ, 0, 9);
       bind(Kc[ai], 0, 10); bind(Vc[ai], 0, 11); bind(pIQ, 0, 12); bind(IK[ai], 0, 13); bind(BK[ai], 0, 14); step_bytes(15);
-      go("attn_prep_0", C * (NQH + 2 + 4), 32);
+      go("attn_prep_0", C * (S.NQH + S.NKV + S.IH), 32);
       bind(pIr, 0, 0); bind(IK[ai], 0, 1); step_bytes(2);
       go("idx_keys_p", C, 32);
-      int nblk = (pos0 + C) / CR - pos0 / CR;
+      int nblk = (pos0 + C) / S.CR - pos0 / S.CR;
       if (nblk > 0) {
         bind(IK[ai], 0, 0); bind(BK[ai], 0, 1); setsm(l.ikn, 2); bind(invf, 0, 3); step_bytes(4);
         go("idx_bk_p", nblk, 32);
@@ -2133,66 +2317,66 @@ struct Engine {
       for (int s0 = 0; s0 < C; s0 += ATT_SUB) {
         int ns = std::min(ATT_SUB, C - s0);
         StepP s2 = sp; s2.pos0 = pos0 + s0; s2.nt = ns;
-        int nb_last = (s2.pos0 + ns) / CR;
-        if (nb_last > BTOPK) {
+        int nb_last = (s2.pos0 + ns) / S.CR;
+        if (nb_last > S.BTOPK) {
           uint32_t tpt = (nb_last + 255) / 256;
-          bind(pIQ, (size_t)s0 * IH_ * IHD * bf, 0); bind(BK[ai], 0, 1); bind(pScores, 0, 2); bytes(&s2, sizeof(s2), 3); bytes(&tpt, 4, 4);
+          bind(pIQ, (size_t)s0 * S.IH * S.IHD * bf, 0); bind(BK[ai], 0, 1); bind(pScores, 0, 2); bytes(&s2, sizeof(s2), 3); bytes(&tpt, 4, 4);
           go("idx_score_8", ns * tpt, 256);
           bind(pScores, 0, 0); bind(pSel, 0, 1); bytes(&s2, sizeof(s2), 2);
           go("idx_topk_8", ns, 1024);
         }
-        bind(pQ, (size_t)s0 * NQH * HD * bf, 0); bind(Kc[ai], 0, 1); bind(Vc[ai], 0, 2);
+        bind(pQ, (size_t)s0 * S.NQH * S.HD * bf, 0); bind(Kc[ai], 0, 1); bind(Vc[ai], 0, 2);
         bind(pSel, 0, 3); bind(pO, 0, 4); bind(pML, 0, 5); bytes(&s2, sizeof(s2), 6);
-        go("attn_decode_8", ns * 2 * NSPLIT, 256);
-        bind(pO, 0, 0); bind(pML, 0, 1); bind(pQkv, (size_t)s0 * QPD * bf, 2); bind(pAx, (size_t)s0 * 4096 * bf, 3);
-        go("attn_combine_8", ns * NQH, 256);
+        go("attn_decode_8", ns * S.NKV * NSPLIT, 256);
+        bind(pO, 0, 0); bind(pML, 0, 1); bind(pQkv, (size_t)s0 * S.QPD * bf, 2); bind(pAx, (size_t)s0 * S.NQH * S.HD * bf, 3);
+        go("attn_combine_8", ns * S.NQH, 256);
       }
-      qmm("qmm_x", 64, pAx, 0, l.o, nullptr, pBr, 0, qp(C, HID, 4096, 4096, HID));
+      qmm("qmm_x", 64, pAx, 0, l.o, nullptr, pBr, 0, qp(C, S.HID, S.NQH * S.HD, S.NQH * S.HD, S.HID));
     }
     bind(pBr, 0, 0); bind(pH, 0, 1); bind(pProj, 0, 2); bind(pSsq, 0, 3);
-    go_threads("inj_p", C * HID / 4, 256);
-    npart = HID / 4;
-    if (li >= 0) dump_h(pH, (size_t)(C - 1) * HCD * 2, 2 * li);
+    go_threads("inj_p", C * S.HID / 4, 256);
+    npart = S.HID / 4;
+    if (li >= 0) dump_h(pH, (size_t)(C - 1) * S.HCD * 2, 2 * li);
     hc_p(C, npart, l.hcM_down, l.hcM_inj, l.hcM_up, l.hcM_norm, pMixed);
     // router logits (+ shared-expert gate in column 256), routing, grouping by expert
     if (l.router_dense) {
-      QMat rd; rd.buf = rd.sbuf = rd.bbuf = l.rd_buf; rd.w = rd.s = rd.b = l.rd_off; rd.rows = NE; rd.K = HID; rd.bits = 16;
-      qmm("qmm_fd", 64, pMixed, 0, rd, nullptr, pLog, 0, qp(C, NE, HID, HID, NE + 1));
+      QMat rd; rd.buf = rd.sbuf = rd.bbuf = l.rd_buf; rd.w = rd.s = rd.b = l.rd_off; rd.rows = S.NE; rd.K = S.HID; rd.bits = 16;
+      qmm("qmm_fd", 64, pMixed, 0, rd, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
     } else {
-      qmm("qmm_f", 64, pMixed, 0, l.router_q, nullptr, pLog, 0, qp(C, NE, HID, HID, NE + 1));
+      qmm("qmm_f", 64, pMixed, 0, l.router_q, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
     }
-    qmm("qmm_f", 64, pMixed, 0, l.sgate, nullptr, pLog, NE * 4, qp(C, 1, HID, HID, NE + 1));
+    qmm("qmm_f", 64, pMixed, 0, l.sgate, nullptr, pLog, S.NE * 4, qp(C, 1, S.HID, S.HID, S.NE + 1));
     // expert tiles of 64 pairs once the chunk averages enough pairs per expert (fewer weight re-reads)
-    int bm_e = C * TOPK / NE >= (getenv("QW_BMG64") ? atoi(getenv("QW_BMG64")) : 1 << 30) ? 64 : 32;
+    int bm_e = C * S.TOPK / S.NE >= (getenv("QW_BMG64") ? atoi(getenv("QW_BMG64")) : 1 << 30) ? 64 : 32;
     uint32_t c = C, bmg = bm_e;
     bind(pLog, 0, 0); bind(pRe, 0, 1); bind(pRsc, 0, 2); bind(pRsh, 0, 3); bytes(&c, 4, 4);
     go("route_p", (C + 7) / 8, 256);
     bind(pRe, 0, 0); bind(pList, 0, 1); bind(pTiles, 0, 2); bind(pArgs, 0, 3); bytes(&c, 4, 4); bytes(&bmg, 4, 5);
     go("moe_group_p", 1, 1024);
     // gate/up + SwiGLU: shared expert into slot 8, routed experts grouped
-    QPh q = qp(C, FFN, HID, HID, FFN); q.ymul = TOPK + 1; q.yadd = TOPK;
+    QPh q = qp(C, S.FFN, S.HID, S.HID, S.FFN); q.ymul = S.TOPK + 1; q.yadd = S.TOPK;
     if (pverify) {  // fast verify: gate and up as split-K matmuls (16 pair tiles alone leave the GPU idle)
-      if (!pFvGU) pFvGU = mk((size_t)NTMAX * 2 * FFN * 4);
-      qmm("qmm_f", 64, pMixed, 0, l.sg_, nullptr, pFvGU, 0, qp(C, FFN, HID, HID, 2 * FFN));
-      qmm("qmm_f", 64, pMixed, 0, l.su, nullptr, pFvGU, FFN * 4, qp(C, FFN, HID, HID, 2 * FFN));
+      if (!pFvGU) pFvGU = mk((size_t)NTMAX * 2 * S.FFN * 4);
+      qmm("qmm_f", 64, pMixed, 0, l.sg_, nullptr, pFvGU, 0, qp(C, S.FFN, S.HID, S.HID, 2 * S.FFN));
+      qmm("qmm_f", 64, pMixed, 0, l.su, nullptr, pFvGU, S.FFN * 4, qp(C, S.FFN, S.HID, S.HID, 2 * S.FFN));
       bind(pFvGU, 0, 0); bind(pHout, 0, 1); bytes(&q, sizeof(q), 2);
-      go_threads("swiglu_p", C * FFN, 256);
+      go_threads("swiglu_p", C * S.FFN, 256);
     } else {
       qmm("qmm_gu", 64, pMixed, 0, l.sg_, &l.su, pHout, 0, q);
     }
-    QPh g = qp(0, FFN, HID, HID, FFN); g.xdiv = TOPK + 1;
-    g.ew = (uint64_t)FFN * (HID * bits / 32); g.es = (uint64_t)FFN * (HID / 64);
+    QPh g = qp(0, S.FFN, S.HID, S.HID, S.FFN); g.xdiv = S.TOPK + 1;
+    g.ew = (uint64_t)S.FFN * (S.HID * bits / 32); g.es = (uint64_t)S.FFN * (S.HID / 64);
     qmm(bm_e == 64 ? "qmm_gug64" : "qmm_gug", bm_e, pMixed, 0, l.eg, &l.eu, pHout, 0, g, 0, 0);
     // down
-    QPh d = qp(C, HID, FFN, FFN, HID); d.xmul = d.ymul = TOPK + 1; d.xadd = d.yadd = TOPK;
+    QPh d = qp(C, S.HID, S.FFN, S.FFN, S.HID); d.xmul = d.ymul = S.TOPK + 1; d.xadd = d.yadd = S.TOPK;
     qmm("qmm_x", 64, pHout, 0, l.sd, nullptr, pYd, 0, d);
-    QPh dg = qp(0, HID, FFN, FFN, HID);
-    dg.ew = (uint64_t)HID * (FFN * bits / 32); dg.es = (uint64_t)HID * (FFN / 64);
+    QPh dg = qp(0, S.HID, S.FFN, S.FFN, S.HID);
+    dg.ew = (uint64_t)S.HID * (S.FFN * bits / 32); dg.es = (uint64_t)S.HID * (S.FFN / 64);
     qmm(bm_e == 64 ? "qmm_dng64" : "qmm_dng", bm_e, pHout, 0, l.ed, nullptr, pYd, 0, dg, 0, 16);
     bind(pYd, 0, 0); bind(pRsc, 0, 1); bind(pRsh, 0, 2); bind(pH, 0, 3); bind(pProj, 0, 4); bind(pSsq, 0, 5);
-    go_threads("moe_comb_p", C * HID / 4, 256);
-    npart = HID / 4;
-    if (li >= 0) dump_h(pH, (size_t)(C - 1) * HCD * 2, 2 * li + 1);
+    go_threads("moe_comb_p", C * S.HID / 4, 256);
+    npart = S.HID / 4;
+    if (li >= 0) dump_h(pH, (size_t)(C - 1) * S.HCD * 2, 2 * li + 1);
   }
   // one chunk of C tokens at pos0 (tokens already in pTok); with want_head, the logits of the last token land in
   // logits row 0 and its argmax in amax[0]
@@ -2209,19 +2393,19 @@ struct Engine {
     if (pending_commit > 0) {
       uint32_t nl = nlin;
       bind(dconv, 0, 0); bind(dpend, 0, 1); bind(pconv, 0, 2); bind(ppend, 0, 3); step_bytes(4); bytes(&nl, 4, 5);
-      go_threads("commit", (nlin + 1) * CONVD, 256);
+      go_threads("commit", (nlin + 1) * S.CONVD, 256);
     }
     pending_commit = 0;
     sp.commit_m = 0;
     setq(embed, 0); bind(pTok, 0, 3); bind(pTok, 0, 4); bind(hist, 0, 5); bind(pH, 0, 6); step_bytes(7); bind(pSsq, 0, 8);
-    go_threads("embed_4096", C * HID, 256);
-    uint32_t npart = HID / 256;
-    for (int li = 0; li < NLAYER; ++li) layer_p(li, C, pos0, npart);
+    go_threads("embed_4096", C * S.HID, 256);
+    uint32_t npart = S.HID / 256;
+    for (int li = 0; li < S.NLAYER; ++li) layer_p(li, C, pos0, npart);
     if (want_head) {
       if (!profile) [enc endEncoding];
       id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-      [bl copyFromBuffer:pH sourceOffset:(size_t)(C - 1) * HCD * 2 toBuffer:H destinationOffset:0 size:HCD * 2];
-      [bl copyFromBuffer:pSsq sourceOffset:(size_t)(C - 1) * 4 * 512 * 4 toBuffer:ssq destinationOffset:0 size:4 * 512 * 4];
+      [bl copyFromBuffer:pH sourceOffset:(size_t)(C - 1) * S.HCD * 2 toBuffer:H destinationOffset:0 size:S.HCD * 2];
+      [bl copyFromBuffer:pSsq sourceOffset:(size_t)(C - 1) * S.NHC * SSQS * 4 toBuffer:ssq destinationOffset:0 size:S.NHC * SSQS * 4];
       [bl endEncoding];
       if (!profile) {
         enc = [cb computeCommandEncoder];
@@ -2232,7 +2416,7 @@ struct Engine {
       ssq_np = npart;
       QMat jd; jd.rows = 0;
       hc(mix_down, jd, mix_up, mix_norm, fx);
-      uint32_t voc = VOCAB;
+      uint32_t voc = S.VOCAB;
       bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4); bind(logits, 0, 5); step_bytes(6); bytes(&voc, 4, 7);
       go("lm_head_1", lm_ntg, 32 * nsg);
       uint32_t ntg = lm_ntg;
@@ -2273,21 +2457,21 @@ struct Engine {
     if (pending_commit > 0) {
       uint32_t nl = nlin;
       bind(dconv, 0, 0); bind(dpend, 0, 1); bind(pconv, 0, 2); bind(ppend, 0, 3); step_bytes(4); bytes(&nl, 4, 5);
-      go_threads("commit", (nlin + 1) * CONVD, 256);
+      go_threads("commit", (nlin + 1) * S.CONVD, 256);
     }
     pending_commit = 0;
     sp.commit_m = 0;
     setq(embed, 0); bind(tok_in, tok_off, 3); bind(tok_in, tok_off, 4); bind(hist, 0, 5); bind(pH, 0, 6); step_bytes(7);
     bind(pSsq, 0, 8);
-    go_threads("embed_4096", C * HID, 256);
-    uint32_t npart = HID / 256;
+    go_threads("embed_4096", C * S.HID, 256);
+    uint32_t npart = S.HID / 256;
     pverify = true;
-    for (int li = 0; li < NLAYER; ++li) layer_p(li, C, pos0, npart);
+    for (int li = 0; li < S.NLAYER; ++li) layer_p(li, C, pos0, npart);
     pverify = false;
     if (!profile) [enc endEncoding];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-    [bl copyFromBuffer:pH sourceOffset:0 toBuffer:H destinationOffset:0 size:(size_t)C * HCD * 2];
-    [bl copyFromBuffer:pSsq sourceOffset:0 toBuffer:ssq destinationOffset:0 size:(size_t)C * 4 * 512 * 4];
+    [bl copyFromBuffer:pH sourceOffset:0 toBuffer:H destinationOffset:0 size:(size_t)C * S.HCD * 2];
+    [bl copyFromBuffer:pSsq sourceOffset:0 toBuffer:ssq destinationOffset:0 size:(size_t)C * S.NHC * SSQS * 4];
     [bl endEncoding];
     if (!profile) {
       enc = [cb computeCommandEncoder];
@@ -2297,9 +2481,9 @@ struct Engine {
     ssq_np = npart;
     QMat jd; jd.rows = 0;
     hc(mix_down, jd, mix_up, mix_norm, fx);
-    uint32_t voc = VOCAB;
+    uint32_t voc = S.VOCAB;
     if (fast_head) {  // the head as one batched matmul (fp32 logits rows), then an argmax per row
-      qmm("qmm_f", 64, fx, 0, lmhead, nullptr, logits, 0, qp(C, VOCAB, HID, HID, VOCAB));
+      qmm("qmm_f", 64, fx, 0, lmhead, nullptr, logits, 0, qp(C, S.VOCAB, S.HID, S.HID, S.VOCAB));
       bind(logits, 0, 0); bind(amax, out_slot * 32, 1); bytes(&voc, 4, 2);
       go("argmax_rows", C, 1024);
     } else {
@@ -2331,10 +2515,10 @@ struct Engine {
   int pld_k = getenv("QW_PLDK") ? atoi(getenv("QW_PLDK")) : 4;
   int pld_rounds = 0, pld_drafted = 0, pld_accepted = 0;
   // max - second max of a logits row (0 when the maximum is tied); 16 lanes of (max, second), ~30 us per row on M5
-  static float top2_gap(const float* L) {
+  static float top2_gap(const float* L, int vocab) {
     simd_float16 a = -INFINITY, b = -INFINITY;
     int i = 0;
-    for (; i + 16 <= VOCAB; i += 16) {
+    for (; i + 16 <= vocab; i += 16) {
       simd_float16 v;
       memcpy(&v, L + i, sizeof(v));
       b = simd_max(b, simd_min(a, v)); a = simd_max(a, v);
@@ -2342,13 +2526,13 @@ struct Engine {
     float A = simd_reduce_max(a), S = simd_reduce_max(b);
     int na = 0;
     for (int j = 0; j < 16; ++j) { if (a[j] == A) ++na; else S = std::max(S, a[j]); }
-    for (; i < VOCAB; ++i) { const float v = L[i]; if (v > A) { S = A; A = v; na = 1; } else if (v == A) ++na; else S = std::max(S, v); }
+    for (; i < vocab; ++i) { const float v = L[i]; if (v > A) { S = A; A = v; na = 1; } else if (v == A) ++na; else S = std::max(S, v); }
     return na > 1 ? 0.f : A - S;
   }
   bool draft_ok(const int* va, const int* ti, const float* lg, int r) const {
     if (va[r] == ti[1 + r]) return true;
     if (fast_margin <= 0) return false;
-    const float* L = lg + (size_t)r * VOCAB;
+    const float* L = lg + (size_t)r * S.VOCAB;
     return L[ti[1 + r]] >= L[va[r]] - (float)fast_margin;
   }
 
@@ -2356,7 +2540,7 @@ struct Engine {
   // pos0+t+1. The prompt's last row waits in hkeep for the token after it.
   void encode_prefill_mtp(int C, int pos0, int next_tok) {
     const int rows = next_tok >= 0 ? C : C - 1;
-    if (next_tok < 0) copy_buf(pH, (size_t)(C - 1) * HCD * 2, hkeep, 0, HCD * 2);
+    if (next_tok < 0) copy_buf(pH, (size_t)(C - 1) * S.HCD * 2, hkeep, 0, S.HCD * 2);
     if (rows <= 0) return;
     ((int*)pTok.contents)[C] = next_tok;
     nt = rows;
@@ -2364,10 +2548,10 @@ struct Engine {
     setq(embed, 0); bind(pTok, 4, 3); bind(pH, 0, 4); setsm(mtp_me, 5); setsm(mtp_mh, 6);
     bind(pEmb, 0, 7); bind(pUp, 0, 8);
     go("mtp_in", rows, 1024);
-    qmm("qmm_x", 64, pEmb, 0, mtp_fce, nullptr, pBr, 0, qp(rows, HID, HID, HID, HID));
-    qmm("qmm_x", 64, pUp, 0, mtp_fch, nullptr, pQkv, 0, qp(rows * NHC, HID, HID, HID, HID));
+    qmm("qmm_x", 64, pEmb, 0, mtp_fce, nullptr, pBr, 0, qp(rows, S.HID, S.HID, S.HID, S.HID));
+    qmm("qmm_x", 64, pUp, 0, mtp_fch, nullptr, pQkv, 0, qp(rows * S.NHC, S.HID, S.HID, S.HID, S.HID));
     bind(pBr, 0, 0); bind(pQkv, 0, 1); bind(pH, 0, 2);
-    go_threads("mtp_comb_p", rows * HCD, 256);
+    go_threads("mtp_comb_p", rows * S.HCD, 256);
     uint32_t np0 = 0;
     block_p(mtpL, -1, rows, pos0, np0);
   }
@@ -2409,12 +2593,12 @@ struct Engine {
   }
   int prefill_(const std::vector<int>& toks, int pos0, bool write_logits) {
     bool batched = prefill_mode == 2 || (prefill_mode == 0 && (int)toks.size() >= PMIN);
-    if (getenv("QW_DUMP2") && !dump2) dump2 = mk((size_t)2 * NLAYER * HCD * 2, true);
+    if (getenv("QW_DUMP2") && !dump2) dump2 = mk((size_t)2 * S.NLAYER * S.HCD * 2, true);
     struct DumpOut {
       Engine* e; ~DumpOut() {
         if (!e->dump2) return;
         FILE* f = fopen(getenv("QW_DUMP2"), "wb");
-        if (f) { fwrite(e->dump2.contents, 2, (size_t)2 * NLAYER * HCD, f); fclose(f); }
+        if (f) { fwrite(e->dump2.contents, 2, (size_t)2 * e->S.NLAYER * e->S.HCD, f); fclose(f); }
       }
     } dump_out{this};
     if (toks.empty()) return 0;
@@ -2441,7 +2625,7 @@ struct Engine {
         int* mt = (int*)mtp_tok.contents + slot * 8;
         for (int r = 0; r < rows; ++r) mt[r] = toks[i + r + 1];
         begin(cb);
-        if (last) copy_buf(H, (size_t)(c - 1) * HCD * 2, hkeep, 0, HCD * 2);
+        if (last) copy_buf(H, (size_t)(c - 1) * S.HCD * 2, hkeep, 0, S.HCD * 2);
         if (rows > 0) encode_mtp(rows, pos0 + i, H, 0, mtp_tok, (size_t)slot * 32);
         end();
       }
@@ -2470,15 +2654,15 @@ struct Engine {
     if (ids.empty()) return;
     kv_release(n_tokens);
     prefill(ids, n_tokens, true);
-    const float* lg = (const float*)logits.contents + (size_t)(last_c - 1) * VOCAB;
-    nextlog.assign(lg, lg + VOCAB);
+    const float* lg = (const float*)logits.contents + (size_t)(last_c - 1) * S.VOCAB;
+    nextlog.assign(lg, lg + S.VOCAB);
     live_toks.insert(live_toks.end(), ids.begin(), ids.end());
     n_tokens += (int)ids.size();
   }
   struct SampleP { float temperature = 0.f, top_p = 1.f, min_p = 0.f; int top_k = 0; uint64_t seed = 0; };
-  static int argmax_first(const float* lg) {
+  static int argmax_first(const float* lg, int vocab) {
     int bi = 0;
-    for (int i = 1; i < VOCAB; ++i) if (lg[i] > lg[bi]) bi = i;
+    for (int i = 1; i < vocab; ++i) if (lg[i] > lg[bi]) bi = i;
     return bi;
   }
   // The sampling distribution: temperature, then top-k, softmax, top-p, min-p. idx is sorted by probability, w holds
@@ -2488,14 +2672,14 @@ struct Engine {
   static float lkey(float x) { return x == x ? x : -INFINITY; }
   // below this logits / temperature can leave the range of a float; the distribution is the argmax long before
   static constexpr float MIN_TEMP = 1e-30f;
-  static Dist dist(const float* lg, const SampleP& p) {
+  static Dist dist(const float* lg, int vocab, const SampleP& p) {
     Dist d;
     std::vector<int>& idx = d.idx;
-    int k = p.top_k > 0 && p.top_k < VOCAB ? p.top_k : VOCAB;
-    idx.resize(VOCAB);
-    for (int i = 0; i < VOCAB; ++i) idx[i] = i;
+    int k = p.top_k > 0 && p.top_k < vocab ? p.top_k : vocab;
+    idx.resize(vocab);
+    for (int i = 0; i < vocab; ++i) idx[i] = i;
     auto cmp = [&](int a, int b) { const float x = lkey(lg[a]), y = lkey(lg[b]); return x > y || (x == y && a < b); };
-    if (k < VOCAB) { std::nth_element(idx.begin(), idx.begin() + k, idx.end(), cmp); idx.resize(k); }
+    if (k < vocab) { std::nth_element(idx.begin(), idx.begin() + k, idx.end(), cmp); idx.resize(k); }
     std::sort(idx.begin(), idx.end(), cmp);
     std::vector<double>& pr = d.w;
     pr.resize(idx.size());
@@ -2525,9 +2709,9 @@ struct Engine {
     for (size_t i = 0; i < d.idx.size(); ++i) { u -= d.w[i]; if (u < 0) return d.idx[i]; }
     return d.idx.back();
   }
-  static int sample(const float* lg, const SampleP& p, std::mt19937_64& rng) {
-    if (p.temperature <= 0.f) return argmax_first(lg);
-    return draw(dist(lg, p), rng);
+  static int sample(const float* lg, int vocab, const SampleP& p, std::mt19937_64& rng) {
+    if (p.temperature <= 0.f) return argmax_first(lg, vocab);
+    return draw(dist(lg, vocab, p), rng);
   }
   // Speculative sampling (Leviathan et al. 2023, Chen et al. 2023): draft d was drawn from q. Accept it with
   // probability min(1, p(d) / q(d)); otherwise draw the replacement from max(0, p - q), renormalised. The emitted token
@@ -2546,8 +2730,8 @@ struct Engine {
     for (size_t i = 0; i < p.idx.size(); ++i) { v -= r[i]; if (v < 0) { *repl = p.idx[i]; break; } }
     return false;
   }
-  static std::vector<double> dense(const Dist& d) {
-    std::vector<double> v(VOCAB, 0.0);
+  static std::vector<double> dense(const Dist& d, int vocab) {
+    std::vector<double> v(vocab, 0.0);
     for (size_t i = 0; i < d.idx.size(); ++i) v[d.idx[i]] = d.w[i] / d.tot;
     return v;
   }
@@ -2589,7 +2773,7 @@ struct Engine {
     kv_release(n_tokens);
     std::mt19937_64 rng(sp_.seed);
     auto is_stop = [&](int t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
-    out.push_back(sample(nextlog.data(), sp_, rng));
+    out.push_back(sample(nextlog.data(), S.VOCAB, sp_, rng));
     if (stream_out(out, -1)) maxn = 1;
     int stop_at = is_stop(out[0]) ? 0 : -1;   // index of the first stop token, -1 if none yet
     const int pos = n_tokens;
@@ -2618,7 +2802,7 @@ struct Engine {
             }
             if (issued == 0) encode_pass(cb, 1, pos, 1, false, 0, 1 % RING, true, true);
             else encode_pass(cb, 1, pos + issued, 1, true, issued % RING, (issued + 1) % RING, true, true);
-            if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, HCD * 2); end(); }
+            if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); }
             [cb commit];
             inflight.push_back(cb);
           }
@@ -2640,7 +2824,7 @@ struct Engine {
       }
       gs.passes = issued;
       const float* lg = (const float*)logits.contents;
-      nextlog.assign(lg, lg + VOCAB);
+      nextlog.assign(lg, lg + S.VOCAB);
       if (has_mtp) mtp_pend = 1;
     } else {
       for (int i = 0;; ++i) {
@@ -2649,19 +2833,19 @@ struct Engine {
           id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
           if (has_mtp && (i > 0 || mtp_pend)) { begin(cb); encode_mtp(1, pos + i - 1, hkeep, 0, tok_in, 0); end(); }
           encode_pass(cb, 1, pos + i, 1, false, 0, 1, true, true);
-          if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, HCD * 2); end(); }
+          if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); }
           [cb commit];
           wait_ok(cb, "decode");
         }
         ++gs.passes;
         if (stop_at >= 0 || i + 1 >= maxn) break;
-        out.push_back(sample((const float*)logits.contents, sp_, rng));
+        out.push_back(sample((const float*)logits.contents, S.VOCAB, sp_, rng));
         gs.tok_t.push_back(now_s());
         if (is_stop(out.back())) stop_at = i + 1;
         if (stream_out(out, stop_at)) maxn = (int)out.size();
       }
       const float* lg = (const float*)logits.contents;
-      nextlog.assign(lg, lg + VOCAB);
+      nextlog.assign(lg, lg + S.VOCAB);
       if (has_mtp) mtp_pend = 1;
     }
     if (stop_at >= 0) { out.resize(stop_at + 1); hit_stop = true; }
@@ -2802,12 +2986,12 @@ struct Engine {
         df_from = pos + fed; df_dst = dfCapP;
         encode_pass(cb, 1, pos + fed, 1, false, 0, 1, true, true);
         df_from = INT_MAX;
-        if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, HCD * 2); end(); pend = 1; }
+        if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); pend = 1; }
         [cb commit];
         wait(cb, "decode");
         ++gs.passes;
         inj_n = 1; inj_pos = pos + fed; ++fed;
-        nextlog.assign(lg, lg + VOCAB);
+        nextlog.assign(lg, lg + S.VOCAB);
         break;
       }
       if (probing && rnd >= df_autop && pm_n > 0 && sh_n > 0 && pd_ms > pd_x) {
@@ -2859,7 +3043,7 @@ struct Engine {
               if (issued == 0) encode_pass(cb, 1, pos + fed, 1, false, 0, 1, true, true);
               else encode_pass(cb, 1, pos + fed + issued, 1, true, issued, issued + 1, true, true);
               df_from = INT_MAX;
-              if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, HCD * 2); end(); }
+              if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); }
               [cb commit];
               fl[issued] = cb;
             }
@@ -2890,7 +3074,7 @@ struct Engine {
           for (int k = 0; k < 7; ++k) q[k] += (1.0 - std::pow(0.98, issued)) * (qprior[k] - q[k]);
         }
         if (issued > pushed) {  // the last step fed the final token (a stop or token maxn): its logits are nextlog
-          nextlog.assign(lg, lg + VOCAB);
+          nextlog.assign(lg, lg + S.VOCAB);
           break;
         }
         continue;
@@ -2917,7 +3101,7 @@ struct Engine {
       if (split) [cbd commit];
       if (df_wrong) {  // test: corrupt some drafts (the output must not change)
         wait(cbd, "draft");
-        for (int j = 0; j < nd; ++j) if (df_wrong == 1 || (gs.passes * 7 + j) % 3 == 0) ti[1 + j] = (ti[1 + j] + 1) % VOCAB;
+        for (int j = 0; j < nd; ++j) if (df_wrong == 1 || (gs.passes * 7 + j) % 3 == 0) ti[1 + j] = (ti[1 + j] + 1) % S.VOCAB;
       }
       const int cur0 = cur;
       id<MTLCommandBuffer> cb = split ? [queue commandBufferWithUnretainedReferences] : cbd;
@@ -2927,7 +3111,7 @@ struct Engine {
       if (fast_vp && nd > 0 && !mk) encode_verify_p(cb, 1 + nd, pos + fed, 1);
       else encode_pass(cb, 1 + nd, pos + fed, 0, false, 0, 1, true, true);
       df_from = INT_MAX;
-      if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * HCD * 2); end(); }
+      if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * S.HCD * 2); end(); }
       [cb commit];
       wait(cb, "verify");
       if (split) wait(cbd, "draft");
@@ -2970,7 +3154,7 @@ struct Engine {
       // fast mode near-tie guard: the first used row (0..n) whose top-2 gap is under tau ends the round before its token
       int g = -1;
       if (fast_guard > 0 && (fast_vp || ecap > 0) && nd > 0 && !mk && df_adapt)
-        for (int r = 0; r <= n; ++r) if (top2_gap(lg + (size_t)r * VOCAB) < (float)fast_guard) { g = r; break; }
+        for (int r = 0; r <= n; ++r) if (top2_gap(lg + (size_t)r * S.VOCAB, S.VOCAB) < (float)fast_guard) { g = r; break; }
       int keep = g >= 0 ? g : n;
       bool stopped = false;
       for (int i = 0; i < keep; ++i) if (is_stop(ti[1 + i])) { keep = i + 1; stopped = true; break; }
@@ -2993,7 +3177,7 @@ struct Engine {
       }
       if (stopped || (int)out.size() >= maxn) {
         if (stopped) stop_at = (int)out.size() - 1;
-        nextlog.assign(lg + (size_t)(m - 1) * VOCAB, lg + (size_t)m * VOCAB);
+        nextlog.assign(lg + (size_t)(m - 1) * S.VOCAB, lg + (size_t)m * S.VOCAB);
         break;
       }
       out.push_back(next);
@@ -3067,12 +3251,12 @@ struct Engine {
         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
         if (pend) { begin(cb); encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0); end(); }
         encode_pass(cb, 1, pos + fed, 1, false, 0, 1, true, true);
-        if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, HCD * 2); end(); }
+        if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); }
         [cb commit];
         wait(cb, "decode");
         ++gs.passes; ++fed;
         pend = has_mtp ? 1 : 0;
-        nextlog.assign(lg, lg + VOCAB);
+        nextlog.assign(lg, lg + S.VOCAB);
         break;
       }
       const int kmax = std::min(K, maxn - (int)out.size());
@@ -3088,14 +3272,14 @@ struct Engine {
           begin(cbd);
           encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0, true, tok_in, 4);
           for (int j = 1; j < nd; ++j)
-            encode_mtp(1, pos + fed + j - 1, H, (size_t)(j == 1 ? pend - 1 : 0) * HCD * 2, tok_in, 4 * j, true, tok_in,
+            encode_mtp(1, pos + fed + j - 1, H, (size_t)(j == 1 ? pend - 1 : 0) * S.HCD * 2, tok_in, 4 * j, true, tok_in,
                        4 * (j + 1));
           end();
           [cbd commit];
           if (mtp_wrong) {
             wait(cbd, "draft");
             for (int j = 0; j < nd; ++j)
-              if (mtp_wrong == 1 || (round * 7 + j) % 3 == 0) ti[1 + j] = (ti[1 + j] + 1) % VOCAB;
+              if (mtp_wrong == 1 || (round * 7 + j) % 3 == 0) ti[1 + j] = (ti[1 + j] + 1) % S.VOCAB;
           }
         } else {
           // sampled: each draft is drawn on the CPU from the MTP head's distribution (same sampling settings)
@@ -3104,15 +3288,15 @@ struct Engine {
             id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
             begin(cb);
             if (j == 0) encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0, true, mtp_tok, SCRATCH, true, 0);
-            else encode_mtp(1, pos + fed + j - 1, H, (size_t)(j == 1 ? pend - 1 : 0) * HCD * 2, tok_in, 4 * j, true,
+            else encode_mtp(1, pos + fed + j - 1, H, (size_t)(j == 1 ? pend - 1 : 0) * S.HCD * 2, tok_in, 4 * j, true,
                             mtp_tok, SCRATCH, true, j);
             end();
             [cb commit];
             wait(cb, "draft");
             gs.gpu_draft_s += cb.GPUEndTime - cb.GPUStartTime;
-            Dist q = dist((const float*)mtp_logits.contents + (size_t)j * VOCAB, sp_);
+            Dist q = dist((const float*)mtp_logits.contents + (size_t)j * S.VOCAB, S.VOCAB, sp_);
             ti[1 + j] = draw(q, rng);
-            qv.push_back(dense(q));
+            qv.push_back(dense(q, S.VOCAB));
           }
         }
       } else {
@@ -3131,7 +3315,7 @@ struct Engine {
       const int cur0 = cur;
       id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
       encode_pass(cb, 1 + nd, pos + fed, 0, false, 0, 1, true, true);
-      if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * HCD * 2); end(); }
+      if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * S.HCD * 2); end(); }
       [cb commit];
       wait(cb, "verify");
       if (cbd) { wait(cbd, "draft"); gs.gpu_draft_s += cbd.GPUEndTime - cbd.GPUStartTime; }
@@ -3146,9 +3330,9 @@ struct Engine {
       } else {
         for (; n < nd; ++n) {
           int repl;
-          if (!spec_accept(dist(lg + (size_t)n * VOCAB, sp_), qv[n], ti[1 + n], rng, &repl)) { next = repl; break; }
+          if (!spec_accept(dist(lg + (size_t)n * S.VOCAB, S.VOCAB, sp_), qv[n], ti[1 + n], rng, &repl)) { next = repl; break; }
         }
-        if (next < 0) next = draw(dist(lg + (size_t)nd * VOCAB, sp_), rng);
+        if (next < 0) next = draw(dist(lg + (size_t)nd * S.VOCAB, S.VOCAB, sp_), rng);
       }
       gs.drafted += nd;
       for (int i = 0; i < nd; ++i) gs.drafted_at[i]++;
@@ -3171,7 +3355,7 @@ struct Engine {
       if (has_mtp) { pend = m; ptok.assign(ti + 1, ti + 1 + keep); }
       if (stopped || (int)out.size() >= maxn) {
         if (stopped) stop_at = (int)out.size() - 1;
-        nextlog.assign(lg + (size_t)(m - 1) * VOCAB, lg + (size_t)m * VOCAB);
+        nextlog.assign(lg + (size_t)(m - 1) * S.VOCAB, lg + (size_t)m * S.VOCAB);
         break;
       }
       out.push_back(next);
@@ -3246,13 +3430,13 @@ struct Engine {
 
 
 // ------------------------------------------------------------------ main / CLI
-// token ids separated by whitespace and/or commas; every id must be in [0, VOCAB) and the whole file must parse
-static std::vector<int> read_ids(const std::string& path) {
+// token ids separated by whitespace and/or commas; every id must be in [0, vocab) and the whole file must parse
+static std::vector<int> read_ids(const std::string& path, int vocab) {
   FILE* f = fopen(path.c_str(), "r");
   if (!f) die("cannot open %s", path.c_str());
   std::vector<int> v; long long x; int r;
   while ((r = fscanf(f, " %lld", &x)) == 1) {
-    if (x < 0 || x >= VOCAB) die("%s: token id %lld at index %zu is outside [0, %d)", path.c_str(), x, v.size(), VOCAB);
+    if (x < 0 || x >= vocab) die("%s: token id %lld at index %zu is outside [0, %d)", path.c_str(), x, v.size(), vocab);
     v.push_back((int)x);
     if (fscanf(f, " ,") == EOF) break;
   }
@@ -3591,7 +3775,8 @@ static GenReq gen_req(ServeReq& q) {
 // the `info` reply
 struct ServeInfo {
   std::string model;
-  int bits = 0, ctx = 0, n_tokens = 0, kv_bits = 0, bk_bits = 0, mtp_default = 0, dflash_default = 0, mtp_default_sampled = 0;
+  int bits = 0, vocab = 0, ctx = 0, n_tokens = 0, kv_bits = 0, bk_bits = 0, mtp_default = 0, dflash_default = 0,
+      mtp_default_sampled = 0;
   size_t kv_bytes_per_token = 0, gpu_alloc = 0, snap_budget = 0;
   bool nax = false, mtp = false, dflash = false;
   std::string preset, settings = "null";  // settings: preset_json()
@@ -3601,7 +3786,7 @@ static std::string info_json(const ServeInfo& i) {
   auto n = [](auto x) { return std::to_string(x); };
   std::string sn = "[";
   for (size_t k = 0; k < i.snaps.size(); ++k) sn += (k ? "," : "") + jstr(i.snaps[k]);
-  return "{\"ok\": true, \"model\": " + jstr(i.model) + ", \"bits\": " + n(i.bits) + ", \"vocab\": " + n(VOCAB) +
+  return "{\"ok\": true, \"model\": " + jstr(i.model) + ", \"bits\": " + n(i.bits) + ", \"vocab\": " + n(i.vocab) +
          ", \"ctx\": " + n(i.ctx) + ", \"n_tokens\": " + n(i.n_tokens) + ", \"kv_bits\": " + n(i.kv_bits) +
          ", \"bk_bits\": " + n(i.bk_bits) + ", \"kv_bytes_per_token\": " + n(i.kv_bytes_per_token) +
          ", \"nax\": " + (i.nax ? "true" : "false") + ", \"mtp\": " + (i.mtp ? "true" : "false") +
@@ -3717,7 +3902,7 @@ static int serve_main(int argc, char** argv) {
         reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
       } else if (cmd == "info") {
         ServeInfo in;
-        in.model = mname; in.bits = e.bits; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = e.kvbits;
+        in.model = mname; in.bits = e.bits; in.vocab = e.S.VOCAB; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = e.kvbits;
         in.bk_bits = e.bk8 ? 8 : 16; in.kv_bytes_per_token = e.kv_bytes_per_token(); in.nax = e.nax; in.mtp = e.has_mtp;
         in.mtp_default = mtp_g; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize; in.snap_budget = e.snap_budget();
         for (auto& sn : e.snaps) in.snaps.push_back(sn.name);
@@ -3732,7 +3917,7 @@ static int serve_main(int argc, char** argv) {
       } else if (cmd == "prefill") {
         std::vector<int> ids = ints("ids");
         bool oor = false;
-        for (int x : ids) if (x < 0 || x >= VOCAB) oor = true;
+        for (int x : ids) if (x < 0 || x >= e.S.VOCAB) oor = true;
         if (!bad.empty()) reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
         else if (oor) reply = "{\"ok\": false, \"error\": \"token id out of range\"}";
         else if (e.n_tokens + (int)ids.size() > e.maxctx)
@@ -3862,15 +4047,15 @@ static int serve_main(int argc, char** argv) {
         else if (e.nextlog.empty()) reply = "{\"ok\": false, \"error\": \"empty state\"}";
         else {
           const float* lg = e.nextlog.data();
-          std::vector<int> idx(VOCAB);
-          for (int i = 0; i < VOCAB; ++i) idx[i] = i;
-          k = std::max(1, std::min(k, VOCAB));
+          std::vector<int> idx(e.S.VOCAB);
+          for (int i = 0; i < e.S.VOCAB; ++i) idx[i] = i;
+          k = std::max(1, std::min(k, e.S.VOCAB));
           std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) {
             const float x = Engine::lkey(lg[a]), y = Engine::lkey(lg[b]);
             return x > y || (x == y && a < b);
           });
           double m = lg[idx[0]], s = 0;
-          for (int i = 0; i < VOCAB; ++i) s += exp(lg[i] - m);
+          for (int i = 0; i < e.S.VOCAB; ++i) s += exp(lg[i] - m);
           double lse = m + log(s);
           std::string ids = "[", vals = "[";
           for (int i = 0; i < k; ++i) {
@@ -3881,7 +4066,7 @@ static int serve_main(int argc, char** argv) {
           const JV* dv = r.get("dump");
           std::string derr;
           if (!std::isfinite(lse)) derr = "the logits are not finite";  // and "nan" is not JSON
-          else if (dv && dv->t != JV::NUL) derr = write_dump(dump_dir, str("dump"), lg, (size_t)VOCAB * 4);
+          else if (dv && dv->t != JV::NUL) derr = write_dump(dump_dir, str("dump"), lg, (size_t)e.S.VOCAB * 4);
           if (!derr.empty()) reply = "{\"ok\": false, \"error\": " + jstr(derr) + "}";
           else reply = "{\"ok\": true, \"ids\": " + ids + "], \"logprobs\": " + vals + "]}";
         }
@@ -3922,10 +4107,11 @@ static int serve_main(int argc, char** argv) {
 // against p, must come out distributed as p, and the accept rate must be sum_i min(p_i, q_i). Synthetic logits; q is
 // p plus noise, with extra mass on tokens p does not have, so both the accept and the replacement path run.
 static int selftest_spec() {
+  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
   std::mt19937_64 g(12345);
   std::normal_distribution<float> nd(0.f, 1.f);
-  std::vector<float> lp(VOCAB), lq(VOCAB);
-  for (int i = 0; i < VOCAB; ++i) { lp[i] = -20.f; lq[i] = -20.f; }
+  std::vector<float> lp(sh.VOCAB), lq(sh.VOCAB);
+  for (int i = 0; i < sh.VOCAB; ++i) { lp[i] = -20.f; lq[i] = -20.f; }
   for (int i = 0; i < 64; ++i) { float x = 3.f * nd(g); lp[1000 + i] = x; lq[1000 + i] = x + 0.7f * nd(g); }
   for (int i = 0; i < 8; ++i) lq[1064 + i] = 3.f * nd(g) + 2.f;          // draft mass where p is 0
   struct Case { const char* name; Engine::SampleP p, q; };
@@ -3936,20 +4122,20 @@ static int selftest_spec() {
   const int N = 2000000;
   int fail = 0;
   for (auto& cs : cases) {
-    Engine::Dist P = Engine::dist(lp.data(), cs.p), Q = Engine::dist(lq.data(), cs.q);
-    std::vector<double> pv = Engine::dense(P), qv = Engine::dense(Q);
+    Engine::Dist P = Engine::dist(lp.data(), sh.VOCAB, cs.p), Q = Engine::dist(lq.data(), sh.VOCAB, cs.q);
+    std::vector<double> pv = Engine::dense(P, sh.VOCAB), qv = Engine::dense(Q, sh.VOCAB);
     double overlap = 0;
-    for (int i = 0; i < VOCAB; ++i) overlap += std::min(pv[i], qv[i]);
-    std::vector<int> cnt(VOCAB, 0);
+    for (int i = 0; i < sh.VOCAB; ++i) overlap += std::min(pv[i], qv[i]);
+    std::vector<int> cnt(sh.VOCAB, 0);
     int acc = 0;
     for (int n = 0; n < N; ++n) {
       int d = Engine::draw(Q, g), r = -1;
       if (Engine::spec_accept(P, qv, d, g, &r)) { ++acc; ++cnt[d]; } else ++cnt[r];
     }
     double tv = 0, tv_base = 0;
-    std::vector<int> base(VOCAB, 0);
+    std::vector<int> base(sh.VOCAB, 0);
     for (int n = 0; n < N; ++n) ++base[Engine::draw(P, g)];
-    for (int i = 0; i < VOCAB; ++i) { tv += fabs(cnt[i] / (double)N - pv[i]); tv_base += fabs(base[i] / (double)N - pv[i]); }
+    for (int i = 0; i < sh.VOCAB; ++i) { tv += fabs(cnt[i] / (double)N - pv[i]); tv_base += fabs(base[i] / (double)N - pv[i]); }
     tv /= 2; tv_base /= 2;
     double ar = acc / (double)N;
     bool ok = tv < 2.5 * tv_base + 1e-3 && fabs(ar - overlap) < 0.003;
@@ -3963,7 +4149,8 @@ static int selftest_spec() {
 // Sampling edge cases (no GPU): temperatures at the ends of the float range and logits that are not finite give a valid
 // token and finite weights, and ordinary settings the distribution they always gave.
 static int selftest_dist() {
-  std::vector<float> lg(VOCAB);
+  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
+  std::vector<float> lg(sh.VOCAB);
   std::mt19937_64 g(3);
   std::normal_distribution<float> nd(0.f, 5.f);
   for (auto& x : lg) x = nd(g);
@@ -3971,26 +4158,26 @@ static int selftest_dist() {
   int fail = 0;
   auto check = [&](const char* name, const std::vector<float>& l, float temp, float top_p, int top_k, int want, size_t support) {
     Engine::SampleP p; p.temperature = temp; p.top_p = top_p; p.top_k = top_k;
-    const Engine::Dist d = Engine::dist(l.data(), p);
+    const Engine::Dist d = Engine::dist(l.data(), sh.VOCAB, p);
     bool ok = !d.idx.empty() && d.idx.size() == d.w.size() && std::isfinite(d.tot) && d.tot > 0;
     for (double w : d.w) ok &= std::isfinite(w) && w >= 0;
     if (want >= 0) ok &= d.idx[0] == want;
     if (support) ok &= d.idx.size() == support;
-    for (int i = 0; ok && i < 100; ++i) { const int t = Engine::draw(d, g); ok &= t >= 0 && t < VOCAB; }
+    for (int i = 0; ok && i < 100; ++i) { const int t = Engine::draw(d, g); ok &= t >= 0 && t < sh.VOCAB; }
     fail += !ok;
     printf("%s %s: support %zu, top %d\n", ok ? "PASS" : "FAIL", name, d.idx.size(), d.idx.empty() ? -1 : d.idx[0]);
   };
-  check("temperature 1", lg, 1.f, 1.f, 0, 777, VOCAB);
+  check("temperature 1", lg, 1.f, 1.f, 0, 777, sh.VOCAB);
   check("temperature 1, top_k 40", lg, 1.f, 1.f, 40, 777, 40);
   check("temperature 1e-38", lg, 1e-38f, 1.f, 0, 777, 1);
   check("temperature 1e-38, top_p 0.9", lg, 1e-38f, 0.9f, 0, 777, 1);
   check("smallest temperature", lg, FLT_TRUE_MIN, 1.f, 5, 777, 1);
-  check("largest temperature", lg, FLT_MAX, 1.f, 0, 777, VOCAB);
+  check("largest temperature", lg, FLT_MAX, 1.f, 0, 777, sh.VOCAB);
   std::vector<float> n = lg;
-  for (int i = 0; i < VOCAB; i += 3) n[i] = NAN;  // 777 = 3 * 259 among them
+  for (int i = 0; i < sh.VOCAB; i += 3) n[i] = NAN;  // 777 = 3 * 259 among them
   check("some logits NaN", n, 1.f, 0.95f, 0, 778, 0);
   check("some logits NaN, top_k 20", n, 1.f, 1.f, 20, 778, 20);
-  n.assign(VOCAB, NAN);
+  n.assign(sh.VOCAB, NAN);
   check("all logits NaN", n, 1.f, 0.95f, 20, 0, 1);
   n = lg; n[5] = INFINITY;
   check("one logit +inf", n, 1.f, 1.f, 0, 5, 1);
@@ -4030,6 +4217,7 @@ static int selftest_store(const std::string& path) {
 // ordinary input: ids in range, the same for 1- and 8-row passes and the batched prefill, and a hash of all results
 // to compare builds (the optional argument is a kernels.metal to run instead of the built-in one).
 static int selftest_nan(const char* file) {
+  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
@@ -4070,8 +4258,8 @@ static int selftest_nan(const char* file) {
     auto bf = [](float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)(u >> 16); };
     auto fill = [&](id<MTLBuffer> b, float scale) { for (size_t i = 0; i < b.length / 2; ++i) ((uint16_t*)b.contents)[i] = bf(scale * nd(g)); };
     const int R = NTMAX;
-    id<MTLBuffer> X = buf((size_t)R * HID * 2), D = buf((size_t)NE * HID * 2), W = buf((size_t)FFN * HID / 2),
-                  S = buf((size_t)FFN * HID / 64 * 2), B = buf((size_t)FFN * HID / 64 * 2);
+    id<MTLBuffer> X = buf((size_t)R * sh.HID * 2), D = buf((size_t)sh.NE * sh.HID * 2), W = buf((size_t)sh.FFN * sh.HID / 2),
+                  S = buf((size_t)sh.FFN * sh.HID / 64 * 2), B = buf((size_t)sh.FFN * sh.HID / 64 * 2);
     fill(X, 1.f); fill(D, 0.03f); fill(S, 0.01f); fill(B, 0.01f);
     for (size_t i = 0; i < W.length / 4; ++i) ((uint32_t*)W.contents)[i] = g();
     uint64_t hash = 1469598103934665603ull;
@@ -4079,26 +4267,26 @@ static int selftest_nan(const char* file) {
     struct RouteH { int e[8][8]; float sc[8][8]; float sh[8]; int nu; int uniq[65]; };
     int fail = 0;
     auto report = [&](bool ok, const std::string& what) { fail += !ok; printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str()); };
-    const int ntg = (NE / 4 + 1 + nsg - 1) / nsg + ((dxv & 256) ? FFN / 4 / nsg : 0);
+    const int ntg = (sh.NE / 4 + 1 + nsg - 1) / nsg + ((dxv & 256) ? sh.FFN / 4 / nsg : 0);
     for (int bad : {0, 1}) {
       const std::string tag = bad ? " (NaN rows)" : "";
       // the router: one 8-row pass, then each row alone
       std::vector<std::vector<int>> ids(R);
       id<MTLBuffer> lg8 = nil;
-      if (bad) for (int t : {0, 3, 7}) ((uint16_t*)X.contents)[t * HID + 5] = 0x7fc0;
+      if (bad) for (int t : {0, 3, 7}) ((uint16_t*)X.contents)[t * sh.HID + 5] = 0x7fc0;
       for (int width : {R, 1}) {
         bool ok = true, same = true;
         for (int t0 = 0; t0 < R; t0 += width) {
-          id<MTLBuffer> x = buf((size_t)width * HID * 2), lg = buf((size_t)width * (NE + 1) * 4), rt = buf(ROUTE_STRIDE),
-                        done = buf(16), ho = buf((size_t)width * (TOPK + 1) * FFN * 2);
-          memcpy(x.contents, (uint8_t*)X.contents + (size_t)t0 * HID * 2, x.length);
+          id<MTLBuffer> x = buf((size_t)width * sh.HID * 2), lg = buf((size_t)width * (sh.NE + 1) * 4), rt = buf(ROUTE_STRIDE),
+                        done = buf(16), ho = buf((size_t)width * (sh.TOPK + 1) * sh.FFN * 2);
+          memcpy(x.contents, (uint8_t*)X.contents + (size_t)t0 * sh.HID * 2, x.length);
           memset(rt.contents, 0xa5, ROUTE_STRIDE);
           run(width == 1 ? "router_1_1" : "router_1_8", {x, D, W, S, B, W, S, B, lg, rt, done, W, S, B, W, S, B, ho}, {}, ntg, 32 * nsg);
           const RouteH& r = *(const RouteH*)rt.contents;
           std::vector<int> all;
           for (int t = 0; t < width; ++t) {
-            std::vector<int> e(r.e[t], r.e[t] + TOPK);
-            for (int i : e) ok &= i >= 0 && i < NE;
+            std::vector<int> e(r.e[t], r.e[t] + sh.TOPK);
+            for (int i : e) ok &= i >= 0 && i < sh.NE;
             all.insert(all.end(), e.begin(), e.end());
             if (width > 1) ids[t] = e; else same &= e == ids[t0];
             if (!bad) { mix(r.e[t], 32); mix(r.sc[t], 32); mix(&r.sh[t], 4); }
@@ -4110,13 +4298,13 @@ static int selftest_nan(const char* file) {
         report(ok, "router, passes of " + std::to_string(width) + ": ids in range, unique list right" + tag);
         if (width == 1) report(same, "router: 1-row passes route as the 8-row pass" + tag);
       }
-      id<MTLBuffer> re = buf(R * TOPK * 4), rsc = buf(R * TOPK * 4), rsh = buf(R * 4);
+      id<MTLBuffer> re = buf(R * sh.TOPK * 4), rsc = buf(R * sh.TOPK * 4), rsh = buf(R * 4);
       run("route_p", {lg8, re, rsc, rsh}, {(uint32_t)R}, 1, 256);
       bool same = true;
       for (int t = 0; t < R; ++t)
-        for (int j = 0; j < TOPK; ++j) {
-          const int i = ((int*)re.contents)[t * TOPK + j];
-          same &= i >= 0 && i < NE && i == ids[t][j];
+        for (int j = 0; j < sh.TOPK; ++j) {
+          const int i = ((int*)re.contents)[t * sh.TOPK + j];
+          same &= i >= 0 && i < sh.NE && i == ids[t][j];
         }
       report(same, "route_p (prefill): the same ids, in range" + tag);
       // token selection over a vocabulary of 70000: the argmax kernels and the drafter's top 16
@@ -4147,6 +4335,7 @@ static int selftest_nan(const char* file) {
 // bytes off a 16-byte boundary. idx_score (decode _1 and prefill _8) over random blocks must equal a scalar CPU
 // dequantization for odd and even blocks alike.
 static int selftest_bk8() {
+  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     NSString* src = [[NSString alloc] initWithBytes:kernels_metal length:kernels_metal_len encoding:NSUTF8StringEncoding];
@@ -4159,24 +4348,24 @@ static int selftest_bk8() {
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opt error:&err];
     if (!lib) die("metal compile failed: %s", err.localizedDescription.UTF8String);
     const int IH = 4, NB = 2051;  // > BTOPK blocks (sparse), odd count
-    const size_t BKR = IHD + IHD / 16;
+    const size_t BKR = sh.IHD + sh.IHD / 16;
     std::mt19937 g(7);
     std::uniform_int_distribution<int> qd(-127, 127);
     std::uniform_real_distribution<float> ud(-1.f, 1.f);
     std::vector<uint8_t> bk(NB * BKR);
     for (int b = 0; b < NB; ++b) {
-      for (int i = 0; i < IHD; ++i) bk[b * BKR + i] = (uint8_t)(int8_t)qd(g);
-      for (int s = 0; s < IHD / 32; ++s) { __fp16 h = (__fp16)(0.001f + 0.02f * (ud(g) + 1.f)); memcpy(&bk[b * BKR + IHD + 2 * s], &h, 2); }
+      for (int i = 0; i < sh.IHD; ++i) bk[b * BKR + i] = (uint8_t)(int8_t)qd(g);
+      for (int s = 0; s < sh.IHD / 32; ++s) { __fp16 h = (__fp16)(0.001f + 0.02f * (ud(g) + 1.f)); memcpy(&bk[b * BKR + sh.IHD + 2 * s], &h, 2); }
     }
-    std::vector<uint16_t> iq(IH * IHD);
-    std::vector<float> qf(IH * IHD);
-    for (int i = 0; i < IH * IHD; ++i) {
+    std::vector<uint16_t> iq(IH * sh.IHD);
+    std::vector<float> qf(IH * sh.IHD);
+    for (int i = 0; i < IH * sh.IHD; ++i) {
       float x = ud(g); uint32_t u; memcpy(&u, &x, 4); u &= 0xffff0000u; memcpy(&qf[i], &u, 4); iq[i] = (uint16_t)(u >> 16);
     }
     id<MTLBuffer> bIQ = [dev newBufferWithBytes:iq.data() length:iq.size() * 2 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bBK = [dev newBufferWithBytes:bk.data() length:bk.size() options:MTLResourceStorageModeShared];
     id<MTLBuffer> bS = [dev newBufferWithLength:NB * 4 options:MTLResourceStorageModeShared];
-    StepP p{NB * CR - 1, 1, 0, 0, NSLOT, 0, NB * CR, 0, 0, NTMAX};  // the token right after block NB-1 completed
+    StepP p{NB * sh.CR - 1, 1, 0, 0, NSLOT, 0, NB * sh.CR, 0, 0, NTMAX};  // the token right after block NB-1 completed
     uint32_t tpt = (NB + 255) / 256;
     int fail = 0;
     for (const char* kn : {"idx_score_1", "idx_score_8"}) {
@@ -4197,15 +4386,15 @@ static int selftest_bk8() {
       for (int b = 0; b < NB; ++b) {
         double a[4] = {0, 0, 0, 0};
         for (int h = 0; h < IH; ++h)
-          for (int gq = 0; gq < IHD / 32; ++gq) {
-            __fp16 sc; memcpy(&sc, &bk[b * BKR + IHD + 2 * gq], 2);
+          for (int gq = 0; gq < sh.IHD / 32; ++gq) {
+            __fp16 sc; memcpy(&sc, &bk[b * BKR + sh.IHD + 2 * gq], 2);
             double ag = 0;
-            for (int i = 0; i < 32; ++i) ag += (double)qf[h * IHD + gq * 32 + i] * (int8_t)bk[b * BKR + gq * 32 + i];
+            for (int i = 0; i < 32; ++i) ag += (double)qf[h * sh.IHD + gq * 32 + i] * (int8_t)bk[b * BKR + gq * 32 + i];
             a[h] += ag * (double)(float)sc;
           }
         double ref = 0;
         for (int h = 0; h < IH; ++h) ref += std::max(a[h], 0.0);
-        ref /= sqrt((double)IHD);
+        ref /= sqrt((double)sh.IHD);
         double e = fabs(s[b] - ref) / std::max(1e-3, fabs(ref));
         maxe[b & 1] = std::max(maxe[b & 1], e);
         if (!(e < 1e-4)) ++bad[b & 1];
@@ -4240,7 +4429,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "selftest-nan") return selftest_nan(argc > 2 ? argv[2] : nullptr);
   if (argc == 3 && std::string(argv[1]) == "selftest-store") return selftest_store(argv[2]);
   if (argc == 3 && std::string(argv[1]) == "selftest-dflash") {  // DIR: the checks on a drafter's config.json
-    Engine e; e.df_path = argv[2]; e.df_config();
+    Engine e; e.S = builtin_shape(); e.df_path = argv[2]; e.df_config();
     printf("ok\n");
     return 0;
   }
@@ -4417,18 +4606,18 @@ int main(int argc, char** argv) {
     if (e.fhead) e.fhead_build();
     if (bw) { bw_test(e); if (ids_path.empty()) return 0; }
     preset_log(ps, e.maxctx);
-    std::vector<int> prompt = read_ids(ids_path);
+    std::vector<int> prompt = read_ids(ids_path, e.S.VOCAB);
     if ((long)prompt.size() + gen + 8 > e.maxctx) die("prompt %zu + gen %d exceeds the context %d", prompt.size(), gen, e.maxctx);
     if (spec > 3) die("--spec max 3 (verify passes of up to 4 tokens)");
-    const std::vector<int> eos(STOP_IDS, STOP_IDS + 2);
+    const std::vector<int> eos = e.S.stop_ids;
     auto is_eos = [&](int t) { return std::find(eos.begin(), eos.end(), t) != eos.end(); };
     FILE* fl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "w");
     if (!dump_logits.empty() && !fl) die("--dump-logits %s: %s", dump_logits.c_str(), strerror(errno));
     auto log_top = [&](int step, int t) {
       if (!fl) return;
-      const float* lg = (const float*)e.logits.contents + (size_t)t * VOCAB;
-      std::vector<int> idx(VOCAB);
-      for (int i = 0; i < VOCAB; ++i) idx[i] = i;
+      const float* lg = (const float*)e.logits.contents + (size_t)t * e.S.VOCAB;
+      std::vector<int> idx(e.S.VOCAB);
+      for (int i = 0; i < e.S.VOCAB; ++i) idx[i] = i;
       std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
       fprintf(fl, "%d", step);
       for (int i = 0; i < 5; ++i) fprintf(fl, " %d:%.5f", idx[i], lg[idx[i]]);
@@ -4452,7 +4641,7 @@ int main(int argc, char** argv) {
     e.dump_layers = !dump_layers.empty();
     if (probe >= 0) {
       e.probe_layer = probe; e.probe_cap = (int)prompt.size();
-      e.probebuf = [e.dev newBufferWithLength:(size_t)3 * e.probe_cap * HCD * 2 options:MTLResourceStorageModeShared];
+      e.probebuf = [e.dev newBufferWithLength:(size_t)3 * e.probe_cap * e.S.HCD * 2 options:MTLResourceStorageModeShared];
     }
     // warm-up: one short prefill (touches the weights and buffers from the GPU once, like a running server), then reset
     if (warmup > 0 && !e.dump_layers && probe < 0) {
@@ -4502,13 +4691,13 @@ int main(int argc, char** argv) {
     e.dump_layers = false;
     if (!dump_layers.empty()) {
       FILE* f = fopen(dump_layers.c_str(), "wb");
-      fwrite(e.dumpbuf.contents, 2, (size_t)NLAYER * HCD, f);
+      fwrite(e.dumpbuf.contents, 2, (size_t)e.S.NLAYER * e.S.HCD, f);
       fclose(f);
     }
     if (probe >= 0) {
       std::string pp = out_path.empty() ? "probe.bin" : out_path + ".probe";
       FILE* f = fopen(pp.c_str(), "wb");
-      fwrite(e.probebuf.contents, 2, (size_t)3 * e.probe_cap * HCD, f);
+      fwrite(e.probebuf.contents, 2, (size_t)3 * e.probe_cap * e.S.HCD, f);
       fclose(f);
       e.probe_layer = -1;
     }
@@ -4538,8 +4727,8 @@ int main(int argc, char** argv) {
       // vbench reps), and the distinct experts per MoE layer u(nt). The tokens are the engine's own greedy
       // continuation, i.e. the rows a fully accepted draft would carry. 16 = two chained passes of 8.
       e.n_tokens = (int)prompt.size(); e.live_toks = prompt;
-      const float* lg0 = (const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB;
-      e.nextlog.assign(lg0, lg0 + VOCAB);
+      const float* lg0 = (const float*)e.logits.contents + (size_t)(e.last_c - 1) * e.S.VOCAB;
+      e.nextlog.assign(lg0, lg0 + e.S.VOCAB);
       if (!e.take_snapshot("vb")) die("verify bench: no room for a state snapshot");
       bool hit = false;
       std::vector<int> cont = e.live_generate(16, Engine::SampleP(), {}, hit, 0, 0, false);
@@ -4569,7 +4758,7 @@ int main(int argc, char** argv) {
             if (r == vbench)  // rows whose argmax is the greedy continuation's next token (all of them when exact)
               for (int t = 0; t < c && 8 * h + t + 1 < (int)cont.size(); ++t) { agree_n++; agree_ok += ((const int*)e.amax.contents)[8 + t] == cont[8 * h + t + 1]; }
             if (r == vbench && h == 0) {  // u(nt) of the first pass: route records of the 40 MoE layers
-              for (int li = 0; li < NLAYER; ++li) { usum += *(const int*)((const char*)e.route.contents + (size_t)li * ROUTE_STRIDE + 544); ++un; }
+              for (int li = 0; li < e.S.NLAYER; ++li) { usum += *(const int*)((const char*)e.route.contents + (size_t)li * ROUTE_STRIDE + 64 * e.S.TOPK + 32); ++un; }
             }
             if (w > 8 && h == 0) { e.pending_commit = c; e.cur = (cur0 + c) % NSLOT; }  // the second half follows the first
             else { e.cur = cur0; e.pending_commit = 0; }
@@ -4616,16 +4805,16 @@ int main(int argc, char** argv) {
       // every row kept. With fast verify (--fast / --fast-verify 1) the passes are fast verify passes, else decode
       // verify passes (equal to sequential decode). Format as tools race_quality.py ref.fvk: uint32 0x314B5646,
       // uint32 vocab, then float32 rows.
-      std::vector<int> tf = read_ids(tf_path);
+      std::vector<int> tf = read_ids(tf_path, e.S.VOCAB);
       if (tf.empty() || tf_out.empty()) die("--tf needs ids and --tf-out FILE");
       if (tfw < 1 || tfw > NTMAX) die("--tf-width must be 1..%d", NTMAX);
       if ((long)prompt.size() + (long)tf.size() + 8 > e.maxctx) die("--tf: prompt + %zu ids exceed the context", tf.size());
       FILE* f = fopen(tf_out.c_str(), "wb");
       if (!f) die("--tf-out %s: %s", tf_out.c_str(), strerror(errno));
-      const uint32_t hdr[2] = {0x314B5646u, (uint32_t)VOCAB};
+      const uint32_t hdr[2] = {0x314B5646u, (uint32_t)e.S.VOCAB};
       fwrite(hdr, 4, 2, f);
-      fwrite((const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB, 4, VOCAB, f);
-      int tpos = (int)prompt.size(), rows = 1, passes = 0, top1 = (int)(Engine::argmax_first((const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB) == tf[0]);
+      fwrite((const float*)e.logits.contents + (size_t)(e.last_c - 1) * e.S.VOCAB, 4, e.S.VOCAB, f);
+      int tpos = (int)prompt.size(), rows = 1, passes = 0, top1 = (int)(Engine::argmax_first((const float*)e.logits.contents + (size_t)(e.last_c - 1) * e.S.VOCAB, e.S.VOCAB) == tf[0]);
       e.pending_commit = 0;
       double g = 0, tt0 = now_s();
       for (size_t i = 0; i + 1 < tf.size();) {
@@ -4639,7 +4828,7 @@ int main(int argc, char** argv) {
         Engine::wait_ok(cb, "teacher forcing");
         g += cb.GPUEndTime - cb.GPUStartTime;
         const float* lg = (const float*)e.logits.contents;
-        fwrite(lg, 4, (size_t)c * VOCAB, f);
+        fwrite(lg, 4, (size_t)c * e.S.VOCAB, f);
         for (int r = 0; r < c; ++r) top1 += ((const int*)e.amax.contents)[8 + r] == tf[i + 1 + r];
         e.pending_commit = c; e.cur = (cur0 + c) % NSLOT;
         tpos += c; rows += c; i += c; ++passes;
@@ -4665,8 +4854,8 @@ int main(int argc, char** argv) {
     if (mtpk > 0 || e.df_k > 0) {
       // MTP / DFlash drafts on the live-state path (the serve-mode loop), without feeding the final token
       e.n_tokens = (int)prompt.size(); e.live_toks = prompt;
-      const float* lg = (const float*)e.logits.contents + (size_t)(e.last_c - 1) * VOCAB;
-      e.nextlog.assign(lg, lg + VOCAB);
+      const float* lg = (const float*)e.logits.contents + (size_t)(e.last_c - 1) * e.S.VOCAB;
+      e.nextlog.assign(lg, lg + e.S.VOCAB);
       bool hit = false;
       out = e.live_generate(gen, Engine::SampleP(), eos, hit, 0, mtpk, false);
       if (out.empty() || out[0] != first) die("draft path: first token %d != %d", out.empty() ? -1 : out[0], first);
@@ -4715,10 +4904,10 @@ int main(int argc, char** argv) {
           if (truth.empty()) {
             std::string f = draft_test;
             if (f.size() > 6 && f.substr(f.size() - 6) == ":wrong") { wrong = true; f.resize(f.size() - 6); }
-            truth = read_ids(f);
+            truth = read_ids(f, e.S.VOCAB);
           }
           nd = 0;
-          for (int i = 0; i < kmax && out.size() + i < truth.size(); ++i) dr[nd++] = (truth[out.size() + i] + (wrong ? 1 : 0)) % VOCAB;
+          for (int i = 0; i < kmax && out.size() + i < truth.size(); ++i) dr[nd++] = (truth[out.size() + i] + (wrong ? 1 : 0)) % e.S.VOCAB;
         } else {
           nd = draft_lookup(hist, kmax, dr);
         }
@@ -4774,7 +4963,7 @@ int main(int argc, char** argv) {
     char run_id[96]; snprintf(run_id, sizeof(run_id), "eryth-%ld-%d", (long)now_t, (int)getpid());
     int matched = -1;
     if (!ref_tokens.empty()) {
-      std::vector<int> r = read_ids(ref_tokens);
+      std::vector<int> r = read_ids(ref_tokens, e.S.VOCAB);
       matched = 0;
       while (matched < (int)std::min(r.size(), out.size()) && r[matched] == out[matched]) ++matched;
     }
@@ -4841,7 +5030,7 @@ int main(int argc, char** argv) {
                  "\"dflash_auto\": %d, \"dflash_mtp_rounds\": %d, \"dflash_auto_pick\": \"%s\", "
                  "\"dflash_auto_rate\": [%.4f, %.4f], \"dflash_auto_probe\": %d, \"draft_choice\": \"%s\"}",
                  e.df_k, jstr(dfdir.substr(dfdir.find_last_of('/') + 1)).c_str(), e.df_tapmode, e.df_wrong, e.df_adapt,
-                 e.df_wrong || e.df_split, std::min(e.df_vocab, VOCAB), (int)(e.df_has_sel && e.df_sel), e.df_bits,
+                 e.df_wrong || e.df_split, std::min(e.df_vocab, e.S.VOCAB), (int)(e.df_has_sel && e.df_sel), e.df_bits,
                  e.df_auto, e.df_mtp_rounds, e.df_auto_pick == 2 ? "mtp" : e.df_auto_pick == 1 ? "dflash" : "none",
                  e.df_auto_rate[0], e.df_auto_rate[1], e.df_autop, draft_choice);
         srow = srow.substr(0, srow.size() - 1) + b3;
