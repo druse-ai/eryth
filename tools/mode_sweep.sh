@@ -4,10 +4,12 @@
 # usage: tools/mode_sweep.sh [MODEL_DIR] [IDS_FILE]
 #   MODEL_DIR defaults to the newest Qwen4-35B-A3B 4-bit snapshot in the Hugging Face cache.
 #   IDS_FILE (token ids, one line, space separated) is made from a fixed coding prompt when omitted.
+# The output is meant to be pasted into a public issue: it names no hostname, user or home path.
 set -euo pipefail
 
+command -v eryth >/dev/null || { echo "eryth is not on PATH"; exit 1; }
 M=${1:-$(ls -dt ~/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-4bit/snapshots/*/ 2>/dev/null | head -1)}
-[ -d "$M" ] || { echo "model dir not found; pass it as the first argument"; exit 1; }
+[ -d "$M" ] || { echo "no Qwen4-35B-A3B 4-bit snapshot in the HF cache; pass the model dir as the first argument"; exit 1; }
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 IDS=${2:-}
@@ -35,26 +37,38 @@ fi
 echo "eryth: $(eryth --version 2>&1 | head -1)"
 echo "chip: $(sysctl -n machdep.cpu.brand_string), $(($(sysctl -n hw.memsize) / 1073741824)) GB, macOS $(sw_vers -productVersion)"
 echo "wired limit: $(sysctl -n iogpu.wired_limit_mb 2>/dev/null) MB, thermal: $(pmset -g therm 2>/dev/null | grep -o 'CPU_Speed_Limit.*' || echo n/a)"
-echo "model: $M"
+md=${M%/}
+echo "model: $(basename "$(dirname "$(dirname "$md")")" | sed 's/^models--//; s/--/\//') (snapshot $(basename "$md" | cut -c1-12))"
 echo
 
 MODES=("--exact-plain" "default" "--mtp 1" "--mtp 2" "--mtp 3")
+tagof() { echo "$1" | tr -d ' -'; }
 for round in 1 2 3; do
   for mode in "${MODES[@]}"; do
     flag=$mode; [ "$mode" = default ] && flag=""
-    tag=$(echo "$mode" | tr -d ' -')
+    tag=$(tagof "$mode"); log=$W/$tag-$round.log
     # shellcheck disable=SC2086
-    eryth --model "$M" --ids "$IDS" --gen 128 $flag --out "$W/$tag-$round.tok" > "$W/$tag-$round.log" 2>&1 || true
-    line=$(grep -E -i "decode|tok/s|accept" "$W/$tag-$round.log" | tail -2 | tr '\n' ' ')
+    eryth --model "$M" --ids "$IDS" --gen 128 $flag --out "$W/$tag-$round.tok" > /dev/null 2> "$log" && rc=0 || rc=$?
+    # Only eryth's own stderr lines: its stdout result row names the machine.
+    line=$(grep -h '^\[eryth\] decode ' "$log" | tail -1 || true)
+    if [ -z "$line" ]; then line="FAILED (exit $rc): $(grep -v '^\[eryth\] *drafts:\|ctx:' "$log" | tail -2 | tr '\n' ' ')"; fi
     printf '%-14s round %d  %s\n' "$mode" "$round" "$line"
-    sleep 10
+    if [ "$round" = 1 ]; then grep -h '^\[eryth\] preset ' "$log" | sed 's/^/                 /' || true; fi
+    [ "$round$mode" = "3--mtp 3" ] || sleep 10
   done
 done
 
 echo
-echo "tokens identical to --exact-plain (round 1):"
+echo "tokens identical to --exact-plain, per round (DIFFERENT is a bug only when that mode's preset line says"
+echo "its greedy output equals plain decoding):"
 for mode in "${MODES[@]:1}"; do
-  tag=$(echo "$mode" | tr -d ' -')
-  cmp -s "$W/exactplain-1.tok" "$W/$tag-1.tok" && r=same || r=DIFFERENT
-  printf '  %-10s %s\n' "$mode" "$r"
+  tag=$(tagof "$mode"); out=""
+  for round in 1 2 3; do
+    a=$W/exactplain-$round.tok; b=$W/$tag-$round.tok
+    if [ ! -s "$a" ] || [ ! -s "$b" ]; then r="n/a(run failed)"
+    elif cmp -s "$a" "$b"; then r=same; else r=DIFFERENT; fi
+    out="$out $r"
+  done
+  printf '  %-10s%s\n' "$mode" "$out"
 done
+echo "tokens per run (128 unless the model stopped early): $(wc -l < "$W/exactplain-1.tok" 2>/dev/null | tr -d ' ' || echo n/a)"
