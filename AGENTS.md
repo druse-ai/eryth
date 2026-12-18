@@ -79,6 +79,9 @@ fails the build.
   or disable a check. Fix the code or the doc instead. A maintainer changes gates, in a separate pull request.
   CODEOWNERS covers the CI scripts, workflows and this file.
 - No `snprintf` into a fixed buffer for text of unbounded length (paths, JSON): build it with `std::string`.
+- The hosted gates are `tools/ci/check.py` (limits in `tools/ci/limits.json`, files over the line ceiling in
+  `tools/ci/line_baseline.json`, which may only shrink) and `tools/ci/native.sh`, run by `.github/workflows/ci.yml`.
+  Run `python3 tools/ci/check.py` before you commit.
 A rule that can't be checked by a script stays here, and an outside review checks it before each release.
 
 ## Data and naming

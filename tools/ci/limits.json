@@ -1,0 +1,11 @@
+{
+  "_doc": "Limits read by tools/ci/check.py. Raising a number here weakens a gate: only a maintainer does it, in its own pull request (AGENTS.md).",
+  "doc_max_bytes": {
+    "README.md": 4096,
+    "*": 15360
+  },
+  "doc_globs": ["*.md", "docs/*.md", "docs/**/*.md"],
+  "source_max_lines": 1500,
+  "source_suffixes": [".mm", ".m", ".cc", ".cpp", ".c", ".h", ".hpp", ".inc", ".metal", ".rs", ".py", ".sh"],
+  "source_baseline": "tools/ci/line_baseline.json"
+}

@@ -1,0 +1,6 @@
+# The CI gates and the rules they enforce change only with a maintainer's review (AGENTS.md: never weaken a gate).
+# The druse-ai/maintainers team needs write access to this repository for these lines to take effect.
+/.github/ @druse-ai/maintainers
+/tools/ci/ @druse-ai/maintainers
+/AGENTS.md @druse-ai/maintainers
+/CLAUDE.md @druse-ai/maintainers
