@@ -10,6 +10,8 @@ option says otherwise, and every published number comes with the commands and pr
 - 0.2.1: DFlash 2 drafting in the CLI, greedy and lossless.
 - 0.2.2: drafting by default, with output equal to plain greedy decoding; `eryth drafters` builds the drafter
   weights. Benchmarks on the public, hash-pinned prompt set on three Macs.
+- 0.2.3: hardening. Model files, options and drafter downloads are checked before use; the server bounds what one
+  client can hold (connections, body memory, timeouts) and writes one status line per request.
 
 ## Serving
 
