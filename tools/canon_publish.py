@@ -22,8 +22,9 @@ Two comparisons, never mixed in one table or chart panel:
 Each row in the JSONL is the ledger's used attempt of one configuration at one length (its last clean attempt, or
 the last attempt marked † if none is clean).
 Where several configurations fill one cell, the cell takes the clean one with the highest decode; prefill comes from
-that same row. The lossy list (8-bit KV, approximate lm_head, drafted modes whose output differs from their own
-greedy) stays in docs/benchmarks.md.
+that same row. docs/benchmarks.md also gets eryth's 8-bit rows and each engine's fastest lossy decode without
+drafting (8-bit KV, approximate lm_head, ANE paths). The docs link the JSONL for run ids and configurations instead
+of listing them.
 """
 import argparse
 import json
@@ -271,24 +272,24 @@ def greedy_match(r):
     why = r["class_reason"] or ""
     m = re.search(r"streams identical to .*? at (.*) \((\d+) checks\)", why)
     if m:
-        pts = [x.split("/g") for x in m.group(1).split(", ")]
-        lens, gens = sorted({int(x[0]) for x in pts}), sorted({int(x[1]) for x in pts})
-        return (f"identical in {m.group(2)} checks ({short_len(lens[0])}-{short_len(lens[-1])}, "
-                f"{' and '.join(map(str, gens))} tokens)")
+        return f"identical ({m.group(2)} of {m.group(2)} streams)"
     m = re.search(r"diverges at token (\d+) \(of (\d+)\) from \S+ at (\d+) \(gen \d+\); (\d+ of \d+) streams differ", why)
     if m:
-        return f"diverges at token {m.group(1)} of {m.group(2)} ({short_len(int(m.group(3)))}); {m.group(4)} streams differ"
+        return f"differs ({m.group(4)} streams), first at token {m.group(1)} ({short_len(int(m.group(3)))})"
     return "not compared"
 
 
-def drafted(rows, slug):
-    """Fastest drafted decode per engine and length, lossy or not. Returns (table rows, winners): each table row is
-    (label, match, {length: row}) for a drafted configuration that is its engine's fastest at one length or more;
-    configurations with the same label and match (mlx-vlm draft block 2 and 3, flag variants) share a row, per length
-    the clean one with the highest decode. winners: {(engine, length): row}."""
+def drafted(rows, slug, lossy_plain=False):
+    """Fastest drafted decode per engine and length, lossy or not (lossy_plain: fastest lossy decode with no
+    drafting). Returns (table rows, winners): each table row is (label, match, {length: row}) for a configuration
+    that is its engine's fastest at one length or more; configurations with the same label and match (mlx-vlm draft
+    block 2 and 3, flag variants) share a row, per length the clean one with the highest decode.
+    winners: {(engine, length): row}."""
     groups, order = {}, []
     for r in rows:
-        if r["machine"] != slug or r["policy"] == "plain" or r["series"].startswith("llama-bench"):
+        if r["machine"] != slug or r["series"].startswith("llama-bench"):
+            continue
+        if lossy_plain != (r["policy"] == "plain") or (lossy_plain and r["class"] != "lossy"):
             continue
         if r["engine"] == "eryth" and r["series"] != "eryth default W4":
             continue
@@ -350,16 +351,6 @@ def chart_spec(rows, slug, chip, name):
 
 
 # ---------------------------------------------------------------------------------------------------------- render
-def table(rows, slug, cols, key, lossless=True):
-    cs = {lab: cells(rows, slug, s, lossless) for lab, s in cols}
-    cols = [(lab, s) for lab, s in cols if cs[lab]]
-    lens = [L for L in LENGTHS if any(cs[lab].get(L) for lab, _ in cols)]
-    out = ["| prompt | " + " | ".join(lab for lab, _ in cols) + " |", "|---|" + "---|" * len(cols)]
-    for L in lens:
-        out.append(f"| {short_len(L)} | " + " | ".join(fmt(cs[lab].get(L), key) for lab, _ in cols) + " |")
-    return "\n".join(out)
-
-
 def engine_table(rows, slug, cols, key):
     """Plain cells, one row per engine, one column per prompt length."""
     cs = {lab: plain_cells(rows, slug, s) for lab, s in cols}
@@ -371,11 +362,21 @@ def engine_table(rows, slug, cols, key):
     return "\n".join(out)
 
 
-def drafted_table(rows, slug, lens=None):
-    """Fastest drafted decode per engine, one row per configuration that is its engine's fastest somewhere."""
-    trs, _ = drafted(rows, slug)
+def drafted_table(rows, slug, lens=None, lossy_plain=False):
+    """Fastest drafted decode per engine (lossy_plain: fastest lossy decode without drafting), one row per
+    configuration that is its engine's fastest somewhere."""
+    trs, _ = drafted(rows, slug, lossy_plain)
+    if not trs:
+        return ""
     lens = lens or [L for L in LENGTHS if any(L in c for _, _, c in trs)]
-    out = ["| engine, drafting | " + " | ".join(short_len(L) for L in lens) + " | greedy output vs the engine's plain greedy |",
+    if lossy_plain:
+        out = ["| engine; lossy settings | " + " | ".join(short_len(L) for L in lens) + " |",
+               "|---|" + "---|" * len(lens)]
+        for lab, _, c in trs:
+            out.append(f"| {lab.replace(', no drafting', '')} | "
+                       + " | ".join(fmt(c.get(L), "decode_tps") for L in lens) + " |")
+        return "\n".join(out)
+    out = ["| engine, drafting | " + " | ".join(short_len(L) for L in lens) + " | output vs own plain greedy |",
            "|---|" + "---|" * len(lens) + "---|"]
     for lab, match, c in trs:
         out.append(f"| {lab} | " + " | ".join(fmt(c.get(L), "decode_tps") for L in lens) + f" | {match} |")
@@ -423,105 +424,69 @@ def pct(g):
     return f"{lo}%" if lo == hi else f"{lo}-{hi}%"
 
 
-def short_mode(r):
-    kv = {8: "KV8", 16: "KV16", "engine default": "KV8 (default)"}.get(r["kv"], f"KV {r['kv']}")
-    pol = POLICY.get(r["policy"], r["policy"])
-    why = r["class_reason"] or ""
-    m = re.search(r"diverges at token (\d+) \(of (\d+)\) from \S+ at (\d+)", why)
-    if m:
-        why = f"output differs from its own greedy at token {m.group(1)} of {m.group(2)} at {short_len(int(m.group(3)))}"
-    elif "needs" in why:
-        why = "lossy defaults on: " + ", ".join(lossy_settings(r))
-    flags = r["flags"] if r["engine"] in ("mometal", "filliptm") else None
-    return f"{r['engine']} {via(r)}, {kv}, {pol}" + (f" (`{flags}`)" if flags else "") + f": {why}"
+MACHINE_RE = re.compile(r"(?P<computer>.+?) \((?P<id>Mac[\d,]+)\), Apple (?P<chip>.+?) \((?P<cpu>\d+)-core CPU: "
+                        r"(?P<split>[^;]+); (?P<gpu>\d+)-core GPU\), (?P<mem>\d+) GB, (?P<bw>\w+) GB/s rated, "
+                        r"macOS (?P<macos>\S+), iogpu.wired_limit_mb (?P<wired>\d+)")
 
 
-def lossy_block(rows, slug):
-    """Fastest lossy decode per engine and length, with the mode named; prefill from the same attempt."""
-    engines = ["mometal", "filliptm", "llama.cpp", "mlx-vlm"]
-    best, modes = {}, []
-    for e in engines:
-        for L in LENGTHS:
-            rs = [r for r in rows if r["machine"] == slug and r["engine"] == e and r["class"] == "lossy"
-                  and r["prompt_length"] == L]
-            r = pick(rs)
-            if r:
-                m = short_mode(r)
-                if m not in modes:
-                    modes.append(m)
-                best[(e, L)] = (r, modes.index(m) + 1)
-    if not best:
-        return "No lossy configuration was measured on this machine."
-    es = [e for e in engines if any(k[0] == e for k in best)]
-    lens = [L for L in LENGTHS if any(k[1] == L for k in best)]
-    out = ["| prompt | " + " | ".join(f"{e} decode | {e} prefill" for e in es) + " |",
-           "|---|" + "---|---|" * len(es)]
-    for L in lens:
-        vals = []
-        for e in es:
-            b = best.get((e, L))
-            vals += [f"{fmt(b[0], 'decode_tps')} [{b[1]}]", fmt(b[0], "prefill_tps")] if b else ["", ""]
-        out.append(f"| {short_len(L)} | " + " | ".join(vals) + " |")
-    out.append("")
-    out += [f"{i + 1}. {m}" for i, m in enumerate(modes)]
+def machine_fields(name):
+    m = MACHINE_RE.fullmatch(name)
+    if not m:
+        sys.exit(f"canon_publish: cannot parse machine name {name!r}")
+    return m.groupdict()
+
+
+def short_machine(name):
+    """'M4 Max MacBook Pro (40-core GPU, 48 GB, macOS 26.6.2)'."""
+    f = machine_fields(name)
+    return f"{f['chip']} {f['computer']} ({f['gpu']}-core GPU, {f['mem']} GB, macOS {f['macos']})"
+
+
+def machines_table(rows, order):
+    ms = machines(rows)
+    out = ["| machine | computer | CPU cores | GPU cores | memory | bandwidth (rated) | macOS | `iogpu.wired_limit_mb` |",
+           "|---|---|---|---|---|---|---|---|"]
+    for slug in order:
+        f = machine_fields(ms[slug][1])
+        out.append(f"| {f['chip']} | {f['computer']} ({f['id']}) | {f['cpu']} ({f['split']}) | {f['gpu']} | "
+                   f"{f['mem']} GB | {f['bw']} GB/s | {f['macos']} | {f['wired']} |")
     return "\n".join(out)
 
 
-def rows_block(rows, slug):
-    used = {}
-    for lab, s in PLAIN + [("eryth --exact-plain W8", "eryth --exact-plain W8")]:
-        for L, r in plain_cells(rows, slug, s).items():
-            used[r["run_id"]] = (lab, r)
-    for L, r in cells(rows, slug, "eryth default W8").items():
-        used[r["run_id"]] = ("eryth speculative exact W8", r)
-    for lab, _, c in drafted(rows, slug)[0]:                   # the drafted table's cells
-        for L, r in c.items():
-            used[r["run_id"]] = (lab.split(",")[0].split(" (")[0] + " (drafted)", r)
-    for e in ("mometal", "filliptm", "llama.cpp", "mlx-vlm"):     # the lossy table's cells
-        for L in LENGTHS:
-            r = pick([r for r in rows if r["machine"] == slug and r["engine"] == e and r["class"] == "lossy"
-                      and r["prompt_length"] == L])
-            if r and r["run_id"] not in used:
-                used[r["run_id"]] = (f"{e} (lossy)", r)
-    out = ["| column | prompt | run id | config | prefill clock / decode clock | attempts |", "|---|---|---|---|---|---|"]
-    for rid, (lab, r) in sorted(used.items(), key=lambda x: (x[1][0], x[1][1]["prompt_length"], x[0])):
-        cfg = f"{r['path']}, {r['weights']}, KV {r['kv']}, {r['policy']}" + (f", `{r['flags']}`" if r["flags"] and r["engine"] != "eryth" and r["flags"] != "null" else "")
-        out.append(f"| {lab} | {short_len(r['prompt_length'])} | `{rid}` | {cfg} | {r['prefill_clock']} / "
-                   f"{r['decode_clock']} | {r['attempts']} |")
+def eryth_w8_table(rows, slug):
+    """eryth at 8-bit weights: decode and prefill of the default and --exact-plain, one row each."""
+    sets = [(f"{lab}, {what}", cells(rows, slug, s), key)
+            for what, key in (("decode", "decode_tps"), ("prefill", "prefill_tps"))
+            for lab, s in (("default", "eryth default W8"), ("--exact-plain", "eryth --exact-plain W8"))]
+    if not any(c for _, c, _ in sets):
+        return ""
+    lens = [L for L in LENGTHS if any(L in c for _, c, _ in sets)]
+    out = ["| eryth, 8-bit | " + " | ".join(short_len(L) for L in lens) + " |", "|---|" + "---|" * len(lens)]
+    for lab, c, key in sets:
+        out.append(f"| {lab} | " + " | ".join(fmt(c.get(L), key) for L in lens) + " |")
     return "\n".join(out)
 
 
 def machine_section(rows, slug, chip, name):
     g4, g8 = gain(rows, slug, "W4"), gain(rows, slug, "W8")
-    s = [f"### {chip}, 4-bit weights", "", f"{name}.", ""]
-    if not has_eryth022(rows, slug):
-        s += ["eryth 0.2.2 rows for this machine are still being measured and will be added here.", ""]
-    else:
+    s = [f"### {chip}", ""]
+    if has_eryth022(rows, slug):
         s += [f"![Decode and prefill tok/s on the {chip}](perf-{slug}.svg)", ""]
-    pre = [("eryth speculative exact", "eryth default W4")]
-    s += ["Plain decode (no drafting; 16-bit KV, full lm_head), decode tok/s:", "",
-          engine_table(rows, slug, PLAIN, "decode_tps"), "",
-          "Prefill tok/s, same cells (prefill and decode of a cell come from the same attempt):", "",
-          engine_table(rows, slug, PLAIN, "prefill_tps"), ""]
+    s += ["Plain decode, tok/s:", "", engine_table(rows, slug, PLAIN, "decode_tps"), "",
+          "Prefill of the same runs, tok/s:", "", engine_table(rows, slug, PLAIN, "prefill_tps"), "",
+          "Fastest decode with drafting, tok/s:", "", drafted_table(rows, slug), ""]
     if g4:
         p4 = pgain(rows, slug, "W4")
-        s += [f"At 4 bits eryth's default decodes {pct(g4)} faster than `--exact-plain` here ({g4[2]} lengths), with "
-              f"identical output; its prefill differs by {p4[0]:+.1%} to {p4[1]:+.1%}.", ""]
-    s += ["Fastest decode with drafting, decode tok/s. Per engine, each drafted configuration that is the engine's "
-          "fastest at one length or more, lossy or not:", "", drafted_table(rows, slug), ""]
-    w8 = [("eryth default", "eryth default W8"), ("eryth --exact-plain", "eryth --exact-plain W8")]
-    if any(cells(rows, slug, x) for _, x in w8):
-        s += ["8-bit weights (eryth only; no other engine was run at 8 bits), decode tok/s:", "",
-              table(rows, slug, w8, "decode_tps"), "", "Prefill tok/s:", "", table(rows, slug, w8, "prefill_tps"), ""]
+        s += [f"eryth's default decodes {pct(g4)} faster than `--exact-plain` at 4 bits ({g4[2]} lengths); its "
+              f"prefill differs by {p4[0]:+.1%} to {p4[1]:+.1%}.", ""]
+    w8 = eryth_w8_table(rows, slug)
+    if w8:
+        s += ["eryth with 8-bit weights (no other engine ran at 8 bits), tok/s:", "", w8, ""]
         if g8:
-            p8 = pgain(rows, slug, "W8")
-            s += [f"At 8 bits the default decodes {pct(g8)} faster than `--exact-plain` ({g8[2]} lengths); prefill "
-                  f"differs by {p8[0]:+.1%} to {p8[1]:+.1%}.", ""]
-    s += ["Lossy configurations (never equal to an exact number: 8-bit KV, approximate lm_head or ANE paths, or "
-          "drafting whose output differs from the engine's own greedy decoding). Per engine and length the fastest "
-          "lossy configuration measured, decode tok/s with the configuration in brackets:", "",
-          lossy_block(rows, slug), "",
-          "<details><summary>Rows behind each value</summary>", "", rows_block(rows, slug), "", "</details>", ""]
+            s += [f"At 8 bits the default decodes {pct(g8)} faster than `--exact-plain` ({g8[2]} lengths).", ""]
+    lp = drafted_table(rows, slug, lossy_plain=True)
+    if lp:
+        s += ["Fastest lossy decode without drafting, tok/s:", "", lp, ""]
     return "\n".join(s)
 
 
@@ -532,53 +497,32 @@ def readme_perf(rows):
         return "Results on the canonical prompt set are being measured."
     chip, name = ms[head]
     cols = PLAIN[:5]
-    g, vs, sp = gain(rows, head, "W4"), plain_vs_best(rows, head, cols), plain_spread(rows)
-    trs, _ = drafted(rows, head)
+    vs, sp = plain_vs_best(rows, head, cols), plain_spread(rows)
     lens = [L for L in LENGTHS if any(plain_cells(rows, head, s).get(L) for _, s in cols)]
-    lp = [r for r in rows if r["machine"] == head and r["class"] == "lossy" and r["policy"] == "plain"]
-    lp = max(lp, key=lambda r: r["decode_tps"]) if lp else None
-    cli = any(via(r) == "CLI" for _, _, c in trs for r in c.values() if r["engine"] != "eryth")
-    llama_d = sorted({r["weights"] for _, _, c in trs for r in c.values() if r["engine"] == "llama.cpp"})
     out = [f"![Decode and prefill tok/s on the {chip}, eryth vs mometal, filliptm and llama.cpp](docs/perf-{head}.svg)",
            "",
-           f"Decode tok/s, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, canonical prompts `eryth-prompts-v1` (the same "
-           f"token ids for every engine). {name}, 2026-12-17.", "",
-           "**Plain decode (no drafting).** 16-bit KV and full lm_head for every engine:", "",
+           f"Decode tok/s, {short_machine(name)}, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, the same prompt ids "
+           "(`eryth-prompts-v1`) for every engine.", "",
+           "**Plain decode** (no drafting; 16-bit KV, full lm_head):", "",
            engine_table(rows, head, cols, "decode_tps"), "",
-           "**Fastest decode with drafting.** Per engine, each drafted mode that is its fastest at some length, lossy "
-           "or not:", "",
+           "**Fastest decode with drafting** (each engine's fastest drafted mode, lossy or not):", "",
            drafted_table(rows, head, lens), ""]
     if sp:
-        out.append(f"- **One run per cell** (N=1), eryth after the other engines, not interleaved. Where another "
-                   f"engine ran two exact plain configurations at one length, decode differed by a median of "
-                   f"{sp[0]:.1%} and at most {sp[1]:.1%} ({sp[2]} pairs, all machines)."
-                   + (f" Plain vs plain, eryth is {vs[0]:+.1%} to {vs[1]:+.1%} from the fastest other engine: no "
-                      "clear winner." if vs else ""))
-    out += ["- **Exact** means the drafted output is token-identical to the same engine's plain greedy output, so its "
-            "speed can be compared without a quality test. A diverging stream is not necessarily worse, but it is a "
-            "different output. On M5, tensor-op prefill is exact only in a weaker sense: chunking does not change its "
-            "result, but it parts ways with `--no-nax` at the 10th generated token "
+        out.append(f"- **N=1:** one run per cell, not interleaved. Two exact plain configurations of one engine differed by a median "
+                   f"of {sp[0]:.1%} (max {sp[1]:.1%}, {sp[2]} pairs)"
+                   + (f"; plain eryth is {vs[0]:+.1%} to {vs[1]:+.1%} from the fastest other engine, a tie."
+                      if vs else "."))
+    out += ["- **Exact:** token-identical to the engine's own plain greedy output. M5 tensor-op prefill does not "
+            "depend on chunking but parts from `--no-nax` at the 10th generated token "
             "([correctness](docs/correctness.md#tensor-op-prefill)).",
-            "- **eryth speculative exact** is the default: it drafts and its output equals `--exact-plain`"
-            + (f", {pct(g)} faster here." if g else "."),
-            "- **CPU cost:** eryth's default keeps one CPU core polling while it waits for each decode pass (`QW_SPIN=1`); on "
-            "an M4 Max that took a 2K decode pass from 6.70 to 6.01 ms of GPU time. `QW_SPIN=0` sleeps "
-            "([design](docs/design.md)).",
-            "- **llama.cpp** runs the Q4_0 GGUF plain, closest in size to MLX 4-bit"
-            + (f"; its drafted modes ran on {' and '.join(llama_d)}." if llama_d else "."),
-            "- **Clocks:** eryth in the engine (CLI); mometal, filliptm and llama.cpp on the HTTP client"
-            + ("; their `CLI` rows in the engine" if cli else "") + "; mlx-vlm in Python."]
-    if lp:
-        out.append(f"- **Lossy plain:** {lp['engine']} with its lossy defaults "
-                   f"({', '.join(x.replace(' (FastLmHead)', '') for x in lossy_settings(lp))}) decodes "
-                   f"{lp['decode_tps']:,.1f} tok/s plain at {short_len(lp['prompt_length'])}. All lossy rows are in "
-                   "the [benchmarks](docs/benchmarks.md).")
+            "- **CPU:** eryth's default polls on one core while the GPU works (`QW_SPIN=1`: 6.01 vs 6.70 ms of GPU "
+            "time per 2K decode pass on an M4 Max); `QW_SPIN=0` sleeps.",
+            "- **Clocks:** eryth in the engine; mometal, filliptm and llama.cpp on the HTTP client; mlx-vlm in Python."]
     if "†" in engine_table(rows, head, cols, "decode_tps") + drafted_table(rows, head, lens):
         out.append("- † marks a cell with no uncontended attempt.")
-    others = [m for m in HEADLINE if m in ms and m != head]
-    out += ["", "Other machines (" + ", ".join(ms[m][0] for m in others) + "), every row, clock and the method: "
-            "[docs/benchmarks.md](docs/benchmarks.md)." if others else
-            "Every row, clock and the method: [docs/benchmarks.md](docs/benchmarks.md)."]
+    others = [ms[m][0] for m in HEADLINE if m in ms and m != head]
+    out += ["", (", ".join(others) + ", prefill, 8-bit weights, lossy modes: " if others else
+                 "Prefill, 8-bit weights, lossy modes: ") + "[benchmarks](docs/benchmarks.md)."]
     return "\n".join(out)
 
 
@@ -592,40 +536,13 @@ def readme_install(rows):
 
 def results_section(rows):
     ms = machines(rows)
-    out = ["All values are tok/s, 2026-12-17 (UTC-5), Qwen4-35B-A3B, greedy, 128 tokens, canonical prompts "
-           "`eryth-prompts-v1`. eryth is 0.2.2 (" + ", ".join(sorted({(r['eryth_commit'] or '')[:7] for r in rows
-                                                                       if r['engine'] == 'eryth'} - {''})) + "). "
-           "Every value is one row of [`bench/canon-2026-12-17.jsonl`](bench/canon-2026-12-17.jsonl) "
-           "(run id, config, clocks, attempts); `tools/canon_publish.py` makes the tables and charts from it.", "",
-           "How to read the tables:", "",
-           "- **Classes.** Exact: 16-bit KV (bf16 for mlx-vlm, f16 for llama.cpp), full lm_head, no approximate path, "
-           "no drafting. Measured lossless: an exact target plus a drafter, where every recorded stream of the "
-           "configuration (every length it ran, 128 tokens, and 256 tokens where run) is token-identical to the same engine's plain greedy stream. "
-           "Lossy: everything else, including drafted modes whose stream differs from their own greedy stream "
-           "anywhere. Classes follow measurement, not the vendor's claim.",
-           "- **Tables.** Two comparisons, never mixed. Plain decode: eryth `--exact-plain` and each other engine's "
-           "exact configurations with no drafting. Fastest decode with drafting: the eryth 0.2.2 default (drafts with "
-           "the drafter it picks: MTP at 4 bits, DFlash at 8 bits) and, per engine and length, the fastest drafted "
-           "configuration, lossy or not, with how its greedy stream compares to the same engine's plain greedy "
-           "stream. Each JSONL row is the last clean attempt of one configuration at one length (with †, the last "
-           "attempt); where several configurations fill one cell, the cell takes the clean one with the highest "
-           "decode. mometal d757431 and filliptm 76923b3 run through their HTTP servers (drafted rows also through "
-           "their bench CLIs); llama.cpp is llama-server on the canonical ids; mlx-vlm 0.8.5 is `generate_step` "
-           "(and its MTP drafter in the drafted table).",
-           "- **Clocks.** eryth: engine wall clock (prefill ends with the first token; decode is (N-1)/t after it). "
-           "mometal, filliptm and llama-server: client wall clock over the HTTP stream (prefill = prompt / time to "
-           "the first streamed token, so it includes HTTP; decode between the first and last streamed token). "
-           "mlx-vlm: Python wall clock around the generator. llama-bench (‡): its own internal rate on synthetic "
-           "tokens, separate runs. filliptm's bench CLI prints GPU time for prefill, so those values are marked "
-           "\"GPU time\" and are not wall clock.",
-           "- **Marks.** † = no attempt of the cell passed the contention check (foreign process by pid, foreign GPU "
-           "or disk work, or a start above nominal thermal pressure); the value is from the last attempt. Empty = "
-           "not measured (the competitors ran 2K-64K; their 128K and longer rows exist only where listed).",
-           "- **Weights.** eryth, mometal, filliptm and mlx-vlm read the same MLX 4-bit files. llama.cpp reads GGUF: "
-           "Q4_0 (32.17 GB, 4.56 bits/weight, the closest in size) and unsloth UD-Q4_K_M (35.18 GB, 4.99).", ""]
-    for slug in HEADLINE + sorted(set(ms) - set(HEADLINE)):
-        if slug in ms:
-            out.append(machine_section(rows, slug, *ms[slug]))
+    order = [m for m in HEADLINE if m in ms] + sorted(set(ms) - set(HEADLINE))
+    commits = ", ".join(sorted({(r["eryth_commit"] or "")[:7] for r in rows if r["engine"] == "eryth"} - {""}))
+    out = [f"All values: Qwen4-35B-A3B, greedy, 128 tokens, `eryth-prompts-v1`, eryth 0.2.2 ({commits}), measured "
+           "2026-12-17. Empty cells were not measured. † marks a cell with no uncontended attempt.", "",
+           machines_table(rows, order), ""]
+    for slug in order:
+        out.append(machine_section(rows, slug, *ms[slug]))
     return "\n".join(out)
 
 
