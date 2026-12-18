@@ -20,7 +20,6 @@ per model, one command buffer per token.
 - **Exact prompt cache.** Cached prompts give the same logits as a fresh prefill
   ([correctness](docs/correctness.md#prompt-caching)).
 - **8-bit KV cache.** `--kv 8` cuts cache memory 42%, for longer context on memory-constrained machines.
-- **Per-chip tuning.** `eryth tune` keeps only kernel settings that are exact and faster on your GPU.
 
 ## Performance
 
@@ -83,6 +82,21 @@ build/eryth tune --model <snapshot dir>      # per-chip tuning
 build/eryth serve --model <snapshot dir>     # engine protocol, JSON lines (docs/protocol.md)
 server/setup.sh                              # server tests, no GPU
 ```
+
+## Contribute a tuning profile for your Mac
+
+`eryth tune` searches the launch settings of the hot kernels on your GPU and keeps only those whose tokens and top-5
+logits are identical to the defaults and that are measurably faster. The result is a small JSON profile, and the
+engine applies it on every Mac with the same GPU. No profiles ship yet: if you have an Apple Silicon Mac, run it on an
+idle Mac on power, from a source checkout, and open a pull request with the file it writes to `tune/`:
+
+```
+./build.sh
+build/eryth chip                               # this GPU's key
+build/eryth tune --model <snapshot dir>        # writes tune/<gpu>-<cores>c-<arch>.json
+```
+
+How it measures, what counts as exact, and the profile format: [docs/design.md](docs/design.md#per-chip-tuning-eryth-tune).
 
 ## Limits
 
