@@ -76,6 +76,10 @@
   - `QW_MAXTG=1` (experiment, off): decode pipelines built on first use with `maxTotalThreadsPerThreadgroup` set to
     their dispatch size. Slightly faster on an M4 Max, exact, but only when built lazily (the same pipelines built at
     init gain nothing, for reasons not understood), and the first request would pay the builds.
+- **Model check at load.** The shapes are compile-time constants, so `config.json` must match them before any
+  weight is read: layers, hidden size, vocabulary, experts and experts per token, expert width, attention heads, head
+  size, and end-of-sequence ids. A tensor of a layer past the last stops the load too. Every tensor's shape, type and
+  bit width is checked as it is first used.
 - **GPU errors.** Every command buffer's completion status is checked; a failed one stops the engine (exit 1)
   before any state built from it is published, so a server never serves from a half-written state.
 - **Decode changes after the Correctness table below (2026-12-16 evening).** Attention splits the keys into
@@ -142,9 +146,10 @@ tapped target layers (19, 23, 27, 31, 35). It is greedy only; sampled requests d
   Everything runs in one command buffer per round (the drafts reach the verify pass's embedding on the GPU).
 - **Lossless.** The verify pass runs the decode kernels, whose per-row arithmetic does not depend on the pass width,
   so the output is the plain greedy output token for token, whatever the drafts are.
-- **Adaptive width** (default; `QW_DFADAPT=0` drafts K every round). A verify pass of 8 rows costs several times a
-  1-row pass, mostly in the MoE (more distinct experts per layer), so drafting 7 every round is slower than plain
-  decode on most text. Each round picks the number of drafts, 0 to K (`--df K`, default 3), that maximizes the
+- **Adaptive width** (default; `QW_DFADAPT=0` drafts K every round). A verify pass of 8 rows costs 3.75x a 1-row
+  pass (M5 Max, 4-bit, 2K, `--verify-bench`). About 37% of the added time is the MoE, where 8 rows reach 28.7 distinct
+  experts per layer instead of 8; the rest is the dense kernels, whose arithmetic is per row (`--profile`). So
+  drafting 7 every round is slower than plain decode on most text. Each round picks the number of drafts, 0 to K (`--df K`, default 3), that maximizes the
   expected tokens per millisecond. The expectation uses running acceptance rates per draft position
   (`QW_DFALPHA`, default 0.03) and the measured wall time of rounds of each width. Drafting continues while its
   estimate is within `QW_DFHYST` (0.9) of plain decode's, since a switch to plain decode lasts until the next probe.
@@ -163,8 +168,9 @@ tapped target layers (19, 23, 27, 31, 35). It is greedy only; sampled requests d
   hidden projection, a greedy walk as in SGLang's `CandidateSelector`). It helped only at width 7.
 - **Choosing between DFlash and MTP.** With both `--dflash DIR` and `--mtp-weights FILE` loaded and neither `--mtp K`
   nor `--df K` given, the engine uses a fixed rule: 8-bit main weights draft with DFlash (adaptive), 4-bit weights
-  with MTP, 1 draft per pass. On an M5 Max this was within 3% of the better of the two in 14 of 18 measured cells
-  (2 bit widths x code, prose and chat prompts x 2K, 16K and 64K). `--draft auto` instead probes both for 24 rounds (`QW_DFAUTOP`) and
+  with MTP (the chain lengths are in "The drafter rule" below). With 1 MTP draft per pass this was within 3% of the
+  better of the two in 14 of 18 measured cells on an M5 Max (2 bit widths x code, prose and chat prompts x 2K, 16K and
+  64K). `--draft auto` instead probes both for 24 rounds (`QW_DFAUTOP`) and
   continues with the faster one; it picked the better mode in 14 of 18 cells, but its probe costs a few percent, so the
   rule is the default. The CLI row records `draft_choice`.
 - **Other knobs** (environment): `QW_DFSPLIT=1` separate draft and verify command buffers (to time them apart);
@@ -221,7 +227,8 @@ drafting off; `--fast-exact`, the 0.2.1 flag, is accepted and changes nothing.
   but a seed can give different tokens than plain sampling with that seed.
 - Prompt lookup (`--spec K`) is not combined with the default drafting: with `--spec`, nothing is looked up. Neither
   do diagnostic runs (`--dump-logits`, `--dump-layers`, `--profile`, `--verify-bench`, `--tf`, `--probe`,
-  `--draft-test`, `--bw`): they measure or dump the plain pass.
+  `--draft-test`, `--bw`): they measure or dump the plain pass. A `--dump-logits` run decodes plainly even with
+  drafter weights given, and refuses `--mtp K`, `--df K` and `--draft auto`, whose loop writes no dump rows.
 
 Two of its levers are on by default in every mode since 0.2.2, because they change no arithmetic and plain 1-token
 decode stayed the same within noise:

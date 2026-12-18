@@ -134,10 +134,12 @@ inline float qdot16f(thread const float* wf, thread const float* xs) {
   for (int i = 0; i < 16; ++i) a = fma(xs[i], wf[i], a);
   return a;
 }
+// Quantized weights are 4-byte aligned only (mlx-community files place many tensors at 4 mod 8/16; Store::q), and
+// Metal specifies uint2/uint4 loads for 8/16-byte aligned addresses: the packed types need only the 4 of a uint.
 template <int BITS> inline void ldw(device const uint* p, thread uint* w) {
-  if (BITS == 4) { uint2 v = *(device const uint2*)p; w[0] = v.x; w[1] = v.y; }
+  if (BITS == 4) { packed_uint2 v = *(device const packed_uint2*)p; w[0] = v.x; w[1] = v.y; }
   else if (BITS == 2) w[0] = *p;
-  else { uint4 v = *(device const uint4*)p; w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w; }
+  else { packed_uint4 v = *(device const packed_uint4*)p; w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w; }
 }
 // dequantised 16 values (for kernels that keep weights in registers across many inputs)
 template <int BITS> inline void deq16(device const uint* p, float s, float b, thread float* w) {
@@ -223,7 +225,7 @@ inline void mv_tile(device const uint* W, device const bfloat* S, device const b
   auto qv = [&](uint2 w, int i) -> float {
     return BITS == 8 ? float((w[i / 4] >> (8 * (i % 4))) & 255u) : float((w.x >> (4 * i)) & 15u);
   };
-  auto ldq = [&](device const uint* w) -> uint2 { return BITS == 8 ? *(device const uint2*)w : uint2(*w, 0u); };
+  auto ldq = [&](device const uint* w) -> uint2 { return BITS == 8 ? uint2(*(device const packed_uint2*)w) : uint2(*w, 0u); };
   for (int tb = 0; tb < NT; tb += 8) {
     const bool live = tb + sm < min(n, NT);
     float y0 = 0.f, y1 = 0.f, z0 = 0.f, z1 = 0.f;
@@ -300,7 +302,7 @@ inline void mv_tilen(device const uint* W, device const bfloat* S, device const 
   auto qv = [&](uint2 w, int i) -> float {
     return BITS == 8 ? float((w[i / 4] >> (8 * (i % 4))) & 255u) : float((w.x >> (4 * i)) & 15u);
   };
-  auto ldq = [&](device const uint* w) -> uint2 { return BITS == 8 ? *(device const uint2*)w : uint2(*w, 0u); };
+  auto ldq = [&](device const uint* w) -> uint2 { return BITS == 8 ? uint2(*(device const packed_uint2*)w) : uint2(*w, 0u); };
   for (int tb = 0; tb < NT; tb += 8) {
     const bool live = tb + sm < min(n, NT);
     float y0[NB], y1[NB];

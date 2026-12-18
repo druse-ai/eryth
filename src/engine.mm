@@ -48,6 +48,8 @@ static const int NQH = 16, HD = 256, QPD = 8192, IHD = 128, CR = 4, BTOPK = 512;
 static const int NLAYER = 40, VOCAB = 248320, PLE_LAYER = 1;
 static const int ROUTE_STRIDE = 1024;  // bytes per layer of the route buffer (struct Route is 808); MTP block last
 static const int NTMAX = 8, NSLOT = NTMAX + 1;  // a smode-0 pass of NTMAX tokens writes NTMAX slots after cur
+// end-of-sequence ids the CLI stops at; the text model's own (text_config.eos_token_id) also pads the PLE n-gram hash
+static const int STOP_IDS[2] = {248046, 248044}, TEXT_EOS = 248044;
 
 struct StepP { int pos0, nt, cur, smode, nslot, chain, maxctx, write_logits, commit_m, ntmax; };
 struct MM4P { uint32_t rows[4]; uint32_t K; };
@@ -185,6 +187,51 @@ struct JP {
   JV doc() { JV v = val(); ws(); if (p != e) fail(); return v; }
 };
 
+// ------------------------------------------------------------------ the model's config.json
+// The engine is built for one model's shapes (the constants above). config.json is checked against them at load, so
+// another model, or another size of this one, stops with a clear message instead of loading as noise. "" if it matches.
+static std::string model_config_error(const std::string& dir) {
+  const std::string p = dir + "/config.json";
+  FILE* f = fopen(p.c_str(), "rb");
+  if (!f) return p + ": " + strerror(errno) + " (--model must be a model snapshot directory)";
+  std::string s;
+  char b[65536];
+  for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0 && s.size() < (16u << 20);) s.append(b, n);
+  fclose(f);
+  JP jp{s.data(), s.data() + s.size()};
+  JV c = jp.doc();
+  if (jp.bad || c.t != JV::OBJ) return p + ": not a JSON object";
+  const JV* tc = c.get("text_config");  // mlx-vlm layout; mlx-lm has the text model's fields at the top
+  const JV& m = tc && tc->t == JV::OBJ ? *tc : c;
+  struct Want { const char* k; int v; };
+  for (const Want& w : {Want{"num_hidden_layers", NLAYER}, Want{"hidden_size", HID}, Want{"vocab_size", VOCAB},
+                        Want{"num_experts", NE}, Want{"num_experts_per_tok", TOPK}, Want{"moe_intermediate_size", FFN},
+                        Want{"num_attention_heads", NQH}, Want{"head_dim", HD}}) {
+    const JV* v = m.get(w.k);
+    long long x;
+    if (!v) return p + ": no " + w.k + "; this engine runs Qwen4-35B-A3B only";
+    if (!v->is_int(INT32_MIN, INT32_MAX, &x) || x != w.v)
+      return p + ": " + w.k + " is " + (v->t == JV::NUM ? v->s : std::string("not an integer")) + ", but this engine is built for " +
+             std::to_string(w.v) + " (Qwen4-35B-A3B only)";
+  }
+  int listed = 0;
+  for (const JV* v : {c.get("eos_token_id"), tc ? tc->get("eos_token_id") : nullptr}) {
+    if (!v || v->t == JV::NUL) continue;
+    std::vector<const JV*> ids;
+    if (v->t == JV::ARR) for (auto& y : v->a) ids.push_back(&y);
+    else ids.push_back(v);
+    for (const JV* y : ids) {
+      long long x;
+      if (!y->is_int(0, VOCAB - 1, &x) || (x != STOP_IDS[0] && x != STOP_IDS[1]))
+        return p + ": eos_token_id " + (y->t == JV::NUM ? y->s : std::string("not an integer")) + " is not one of this engine's (" +
+               std::to_string(STOP_IDS[0]) + ", " + std::to_string(STOP_IDS[1]) + ")";
+      ++listed;
+    }
+  }
+  if (!listed) return p + ": no eos_token_id";
+  return "";
+}
+
 // ------------------------------------------------------------------ safetensors store
 struct Tensor { int file; size_t off; size_t nbytes; std::string dtype; std::vector<int64_t> shape; };
 // weight, scales and biases: in one file usually, but a shard boundary may separate them (mlx-vlm 8-bit)
@@ -197,7 +244,6 @@ struct Store {
   std::vector<bool> copied;
   std::vector<id<MTLBuffer>> bufs;
   std::map<std::string, Tensor> t;
-  mutable int underaligned = 0;  // quantized views whose weight offset is below the vector-load alignment
   void open(const std::string& dir, id<MTLDevice> dev) {
     DIR* d = opendir(dir.c_str());
     if (!d) die("cannot open %s", dir.c_str());
@@ -342,9 +388,8 @@ struct Store {
     m.bits = (int)(w.shape.back() * 32 / m.K);
     if (m.bits != 4 && m.bits != 8) die("%s: %d-bit weights (4 or 8 supported)", base.c_str(), m.bits);
     if (m.w % 4 || m.s % 2 || m.b % 2) die("misaligned tensor %s", base.c_str());
-    // the kernels load 16 4-bit values as uint2 and 16 8-bit values as uint4, which Metal specifies for 8/16-byte
-    // aligned addresses; mlx-community files place many tensors at 4 mod 8/16 (counted, reported at init)
-    if (m.w % (m.bits == 8 ? 16 : 8)) ++underaligned;
+    // 4 bytes is all the kernels need: they load 16 4-bit or 8-bit values as packed_uint2/packed_uint4 (ldw, ldq in
+    // kernels.metal), because mlx-community files place many tensors at 4 mod 8/16
     return m;
   }
   // q() of a matrix whose size the kernels fix
@@ -579,6 +624,7 @@ struct Engine {
     if (nsg_override < 0 || nsg_override > 8 || (nsg_override & (nsg_override - 1))) die("--nsg must be 1, 2, 4 or 8");
     NSPLIT = (2048 + CR + kspl - 1) / kspl;
     bkrow = bk8 ? IHD + IHD / 16 : IHD * 2;
+    if (const std::string err = model_config_error(dir); !err.empty()) die("%s", err.c_str());
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
     queue = [dev newCommandQueue];
@@ -603,6 +649,12 @@ struct Engine {
     if (nax && !getenv("QW_CMAX")) CMAX = 4096;  // tensor-op matmuls: 4096-token chunks prefill 3-4% faster (M5 Max)
     double t0 = now_s();
     st.open(dir, dev);
+    // tensors of a layer past the last one: a deeper model of the same width, which would load and run 40 layers
+    const std::string extra = (st.has("language_model.model.embed_tokens.weight") ? "language_model.model.layers." : "model.layers.") +
+                              std::to_string(NLAYER) + ".";
+    auto ex = st.t.lower_bound(extra);
+    if (ex != st.t.end() && ex->first.compare(0, extra.size(), extra) == 0)
+      die("%s: tensor %s, but this engine is built for %d layers", dir.c_str(), ex->first.c_str(), NLAYER);
     if (!mtp_path.empty()) st.add_file(mtp_path, dev);
     vlm = st.has("language_model.model.embed_tokens.weight");
     pre = vlm ? "language_model.model." : "model.";
@@ -611,9 +663,6 @@ struct Engine {
     fprintf(stderr, "[eryth] device %s, %s layout, %d-bit, nsg %d, %zu files\n", name.c_str(), vlm ? "mlx-vlm" : "mlx-lm",
             bits, nsg, st.maps.size());
     build_model();
-    if (st.underaligned)
-      fprintf(stderr, "[eryth] note: %d quantized weight views are 4-byte aligned only (vector loads want %d)\n", st.underaligned,
-              bits == 8 ? 16 : 8);
     compile();
     if (maxctx <= 0) {
       // auto: the native 1M context, capped by what fits in the GPU working set next to the weights
@@ -938,7 +987,7 @@ struct Engine {
       prime += 1; while (!is_prime(prime)) prime += 1;
       pleP.sizes[h] = prime; pleP.offs[h] = total; total += prime;
     }
-    pleP.eos = 248044;
+    pleP.eos = TEXT_EOS;
     std::string tb = pp + "ple_embedding.ngram_embedding.";
     std::vector<PleTab> tabs;
     int bits_ple = 0;
@@ -1695,16 +1744,17 @@ struct Engine {
         bind(fx, 0, 0); bind(fhW, 0, 1); bind(fhS, 0, 2); bind(fhB, 0, 3); bind(part, 0, 4);
         bind(fhAlog, 0, 5); bytes(&s2, sizeof(s2), 6); bytes(&voc, 4, 7);
         go("lm_headq" + sfx(), lm_ntg, 32 * nsg);
-        uint32_t ntg = lm_ntg; float dl = (float)fh_delta;
-        bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4); bind(fhAlog, 0, 5); bind(logits, 0, 6); step_bytes(7);
-        bytes(&ntg, 4, 8); bytes(&dl, 4, 9); bind(amax, out_slot * 32, 10); bind(fhStats, 0, 11); bytes(&voc, 4, 12);
-        if (fhead == 2) {  // certified candidates (exact)
+        if (fhead == 2) {  // certified candidates (exact; ERYTH_TILE builds)
           bind(fx, 0, 0); setq(lmhead, 1); bind(fhAlog, 0, 4); bind(logits, 0, 5); step_bytes(6);
           bind(amax, out_slot * 32, 7); bind(fhStats, 0, 8); bytes(&voc, 4, 9); bind(fhCerr, 0, 10);
           bind(fhCand, 0, 11); bind(fhCval, 0, 12);
           go("head_cert", nt, 1024);
-        } else
-        go("head_rescore", nt, 1024);
+        } else {  // candidates within fh_delta of the approximate maximum
+          uint32_t ntg = lm_ntg; float dl = (float)fh_delta;
+          bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4); bind(fhAlog, 0, 5); bind(logits, 0, 6); step_bytes(7);
+          bytes(&ntg, 4, 8); bytes(&dl, 4, 9); bind(amax, out_slot * 32, 10); bind(fhStats, 0, 11); bytes(&voc, 4, 12);
+          go("head_rescore", nt, 1024);
+        }
       } else {
       bind(fx, 0, 0); setq(lmhead, 1); bind(part, 0, 4);
       bind(logits, 0, 5); step_bytes(6); bytes(&voc, 4, 7);
@@ -2196,8 +2246,10 @@ struct Engine {
   }
   // ------------------------------------------------------------ fast mode (--fast; lossy, off by default)
   // Fast verify (QW_FASTVP=1): a DFlash verify pass of C = 1 + drafts rows (C <= NTMAX) through the batched prefill
-  // kernels, whose matmuls read each weight once for all rows (the decode kernels' per-row arithmetic is what makes
-  // an exact 8-row pass cost 3.6-4.5x a 1-row pass). Rollback works as after a decode verify pass: the delta state
+  // kernels, whose matmuls read each weight once for all rows. An exact pass through the decode kernels costs 3.75x
+  // a 1-row pass at 8 rows (M5 Max, 4-bit, 2K, --verify-bench): about 37% of the added time is the MoE (8 rows reach
+  // 28.7 distinct experts per layer instead of 8), the rest the dense kernels' per-row arithmetic (--profile;
+  // docs/design.md, adaptive width). Rollback works as after a decode verify pass: the delta state
   // is written to one slot per row (smode 0), the conv and PLE rows stay pending in dpend/ppend for the next pass's
   // commit, KV is overwritten by position. The head runs on every row (logits + argmax into amax[out_slot]).
   // The prefill matmuls sum in a different order than the decode matvecs, so a verified row is not bit-identical
@@ -3451,6 +3503,115 @@ static int open_dump_dir(const std::string& dir) {
 
 #include "presets.h"  // --preset, `presets` (after drafters.inc: drafter_cache())
 
+// One request line of `eryth serve` (docs/protocol.md). Fields are read by type: absent or null gives the default,
+// a field of another type is the request's error (the first one found), never a silent default.
+struct ServeReq {
+  JV r;
+  std::string bad;
+  explicit ServeReq(const std::string& line) {
+    JP jp{line.data(), line.data() + line.size()};
+    r = jp.doc();
+    if (jp.bad || r.t != JV::OBJ) bad = "malformed JSON request";
+  }
+  void fail(const std::string& m) { if (bad.empty()) bad = m; }
+  const JV* field(const char* k) const { const JV* v = r.get(k); return v && v->t != JV::NUL ? v : nullptr; }
+  double fnum(const char* k, double d) {
+    const JV* v = field(k);
+    if (!v) return d;
+    if (v->t == JV::NUM) return v->n;
+    fail(std::string(k) + " must be a number");
+    return d;
+  }
+  // an integer field in [lo, hi]
+  long long inum(const char* k, long long d, long long lo, long long hi) {
+    const JV* v = field(k);
+    long long x;
+    if (!v) return d;
+    if (v->is_int(lo, hi, &x)) return x;
+    fail(std::string(k) + " must be an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+    return d;
+  }
+  bool flag(const char* k) {
+    const JV* v = field(k);
+    if (!v) return false;
+    if (v->t == JV::BOOL) return v->n != 0;
+    fail(std::string(k) + " must be true or false");
+    return false;
+  }
+  std::vector<int> ints(const char* k) {
+    std::vector<int> v;
+    const JV* a = field(k);
+    if (!a) return v;
+    long long x;
+    if (a->t == JV::ARR)
+      for (auto& y : a->a) {
+        if (!y.is_int(INT32_MIN, INT32_MAX, &x)) break;
+        v.push_back((int)x);
+      }
+    if (a->t != JV::ARR || v.size() != a->a.size()) {
+      fail(std::string(k) + " must be an array of integers");
+      v.clear();
+    }
+    return v;
+  }
+  std::string str(const char* k) const { const JV* v = field(k); return v && v->t == JV::STR ? v->s : std::string(); }
+};
+
+// the fields of a `generate` request; errors go to q.bad
+struct GenReq {
+  Engine::SampleP p;
+  long long seed = -1;  // -1: random
+  int maxn = 256, spec = 0, mtp = -1, df = -1;  // mtp, dflash -1: not asked (the defaults)
+  std::string draft;  // "", "preset" or "none"
+  bool stream = false;
+  std::vector<int> stop_ids;
+};
+static GenReq gen_req(ServeReq& q) {
+  GenReq g;
+  g.p.temperature = (float)q.fnum("temperature", 0);
+  g.p.top_p = (float)q.fnum("top_p", 1);
+  g.p.min_p = (float)q.fnum("min_p", 0);
+  g.stream = q.flag("stream");
+  g.seed = q.inum("seed", -1, 0, INT64_MAX);
+  g.maxn = (int)q.inum("max_tokens", 256, 0, INT32_MAX);
+  g.spec = (int)q.inum("spec", 0, 0, 3);
+  g.mtp = (int)q.inum("mtp", -1, 0, 3);
+  g.df = (int)q.inum("dflash", -1, 0, NTMAX - 1);
+  if (const JV* v = q.field("draft"); v && (v->t != JV::STR || (v->s != "preset" && v->s != "none")))
+    q.fail("draft must be \"preset\" or \"none\"");
+  else g.draft = q.str("draft");
+  g.p.top_k = (int)q.inum("top_k", 0, 0, INT32_MAX);
+  g.stop_ids = q.ints("stop_ids");
+  if (!(g.p.temperature >= 0.f && g.p.temperature <= FLT_MAX) || !(g.p.top_p > 0.f && g.p.top_p <= 1.f) ||
+      !(g.p.min_p >= 0.f && g.p.min_p <= 1.f))
+    q.fail("temperature must be >= 0 and finite, top_p in (0, 1], min_p in [0, 1]");
+  return g;
+}
+
+// the `info` reply
+struct ServeInfo {
+  std::string model;
+  int bits = 0, ctx = 0, n_tokens = 0, kv_bits = 0, bk_bits = 0, mtp_default = 0, dflash_default = 0, mtp_default_sampled = 0;
+  size_t kv_bytes_per_token = 0, gpu_alloc = 0, snap_budget = 0;
+  bool nax = false, mtp = false, dflash = false;
+  std::string preset, settings = "null";  // settings: preset_json()
+  std::vector<std::string> snaps;
+};
+static std::string info_json(const ServeInfo& i) {
+  auto n = [](auto x) { return std::to_string(x); };
+  std::string sn = "[";
+  for (size_t k = 0; k < i.snaps.size(); ++k) sn += (k ? "," : "") + jstr(i.snaps[k]);
+  return "{\"ok\": true, \"model\": " + jstr(i.model) + ", \"bits\": " + n(i.bits) + ", \"vocab\": " + n(VOCAB) +
+         ", \"ctx\": " + n(i.ctx) + ", \"n_tokens\": " + n(i.n_tokens) + ", \"kv_bits\": " + n(i.kv_bits) +
+         ", \"bk_bits\": " + n(i.bk_bits) + ", \"kv_bytes_per_token\": " + n(i.kv_bytes_per_token) +
+         ", \"nax\": " + (i.nax ? "true" : "false") + ", \"mtp\": " + (i.mtp ? "true" : "false") +
+         ", \"mtp_default\": " + n(i.mtp_default) + ", \"protocol\": 1, \"stream\": true, \"gpu_alloc_bytes\": " +
+         n(i.gpu_alloc) + ", \"snapshot_budget_bytes\": " + n(i.snap_budget) + ", \"snapshots\": " + sn + "]" +
+         ", \"dflash\": " + (i.dflash ? "true" : "false") + ", \"dflash_default\": " + n(i.dflash_default) +
+         ", \"mtp_default_sampled\": " + n(i.mtp_default_sampled) + ", \"preset\": " + jstr(i.preset) +
+         ", \"settings\": " + i.settings + "}";
+}
+
 static int serve_main(int argc, char** argv) {
   std::string model, tune;
   PresetReq rq;  // --preset and the flags that override it (presets.h)
@@ -3543,54 +3704,26 @@ static int serve_main(int argc, char** argv) {
     std::string reply, cmd_done;
     double t0 = now_s();
     @autoreleasepool {
-      JP jp{line.data(), line.data() + line.size()};
-      JV r = jp.doc();
-      std::string bad = jp.bad || r.t != JV::OBJ ? "malformed JSON request" : "";  // first request error
+      ServeReq q(line);
       e.evicted.clear();
-      const JV* cmdv = r.get("cmd");
-      std::string cmd = bad.empty() && cmdv && cmdv->t == JV::STR ? cmdv->s : "";
-      auto num = [&](const char* k, double d) { const JV* v = r.get(k); return v && v->t == JV::NUM ? v->n : d; };
-      // an integer field in [lo, hi] (absent or null: d); anything else is a request error
-      auto inum = [&](const char* k, long long d, long long lo, long long hi) {
-        const JV* v = r.get(k);
-        long long x;
-        if (!v || v->t == JV::NUL) return d;
-        if (v->is_int(lo, hi, &x)) return x;
-        if (bad.empty()) bad = std::string(k) + " must be an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]";
-        return d;
-      };
-      auto ints = [&](const char* k) {
-        std::vector<int> v;
-        const JV* a = r.get(k);
-        if (!a || a->t == JV::NUL) return v;
-        long long x;
-        if (a->t == JV::ARR)
-          for (auto& y : a->a) {
-            if (!y.is_int(INT32_MIN, INT32_MAX, &x)) break;
-            v.push_back((int)x);
-          }
-        if (a->t != JV::ARR || v.size() != a->a.size()) {
-          if (bad.empty()) bad = std::string(k) + " must be an array of integers";
-          v.clear();
-        }
-        return v;
-      };
-      auto str = [&](const char* k) { const JV* v = r.get(k); return v && v->t == JV::STR ? v->s : std::string(); };
+      const std::string cmd = q.str("cmd");
+      auto inum = [&](const char* k, long long d, long long lo, long long hi) { return q.inum(k, d, lo, hi); };
+      auto ints = [&](const char* k) { return q.ints(k); };
+      auto str = [&](const char* k) { return q.str(k); };
+      std::string& bad = q.bad;
+      const JV& r = q.r;
       char buf[512];
       if (!bad.empty()) {
         reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
       } else if (cmd == "info") {
-        std::string sn = "[";
-        for (size_t i = 0; i < e.snaps.size(); ++i) { if (i) sn += ","; sn += jstr(e.snaps[i].name); }
-        sn += "]";
-        snprintf(buf, sizeof(buf), "{\"ok\": true, \"model\": %s, \"bits\": %d, \"vocab\": %d, \"ctx\": %d, \"n_tokens\": %d, "
-                 "\"kv_bits\": %d, \"bk_bits\": %d, \"kv_bytes_per_token\": %zu, \"nax\": %s, \"mtp\": %s, \"mtp_default\": %d, "
-                 "\"protocol\": 1, \"stream\": true, \"gpu_alloc_bytes\": %zu, \"snapshot_budget_bytes\": %zu, \"snapshots\": ",
-                 jstr(mname).c_str(), e.bits, VOCAB, e.maxctx, e.n_tokens, e.kvbits, e.bk8 ? 8 : 16, e.kv_bytes_per_token(),
-                 e.nax ? "true" : "false", e.has_mtp ? "true" : "false", mtp_g, (size_t)e.dev.currentAllocatedSize, e.snap_budget());
-        reply = buf + sn + ", \"dflash\": " + (e.has_df ? "true" : "false") + ", \"dflash_default\": " + std::to_string(df_g) +
-                ", \"mtp_default_sampled\": " + std::to_string(mtp_s) + ", \"preset\": " + jstr(ps.name) +
-                ", \"settings\": " + preset_json(ps, e.maxctx) + "}";
+        ServeInfo in;
+        in.model = mname; in.bits = e.bits; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = e.kvbits;
+        in.bk_bits = e.bk8 ? 8 : 16; in.kv_bytes_per_token = e.kv_bytes_per_token(); in.nax = e.nax; in.mtp = e.has_mtp;
+        in.mtp_default = mtp_g; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize; in.snap_budget = e.snap_budget();
+        for (auto& sn : e.snaps) in.snaps.push_back(sn.name);
+        in.dflash = e.has_df; in.dflash_default = df_g; in.mtp_default_sampled = mtp_s;
+        in.preset = ps.name; in.settings = preset_json(ps, e.maxctx);
+        reply = info_json(in);
       } else if (cmd == "reset") {
         e.flush_commit();
         e.reset();
@@ -3620,16 +3753,15 @@ static int serve_main(int argc, char** argv) {
       } else if (cmd == "generate") {
         if (e.n_tokens == 0) reply = "{\"ok\": false, \"error\": \"empty state: prefill first\"}";
         else {
-          Engine::SampleP p;
-          p.temperature = (float)num("temperature", 0); p.top_p = (float)num("top_p", 1);
-          p.min_p = (float)num("min_p", 0);
+          GenReq gr = gen_req(q);
+          Engine::SampleP p = gr.p;
           // "stream": true -> one {"event": "token", "ids": [...]} line per batch of decoded tokens (docs/protocol.md). A line
           // arriving on stdin meanwhile (the server's cancel) stops generation at the next token; it is then read and
           // answered as a command of its own.
           e.streamed = 0;
           e.on_tokens = nullptr;
           stopped = false;
-          if (const JV* stv = r.get("stream"); stv && stv->t == JV::BOOL && stv->n != 0)
+          if (gr.stream)
             e.on_tokens = [&stopped](const int* ids, int n) {
               std::string ev = "{\"event\": \"token\", \"ids\": " + jints(std::vector<int>(ids, ids + n)) + "}\n";
               fputs(ev.c_str(), stdout);
@@ -3637,27 +3769,20 @@ static int serve_main(int argc, char** argv) {
               struct pollfd pfd = {0, POLLIN, 0};
               return stopped = poll(&pfd, 1, 0) > 0;
             };
-          // seed: an exact integer (absent or null: random)
-          const long long sd = inum("seed", -1, 0, INT64_MAX);
-          p.seed = sd >= 0 ? (uint64_t)sd : (uint64_t)std::random_device{}();
-          int maxn = (int)inum("max_tokens", 256, 0, INT32_MAX);
+          p.seed = gr.seed >= 0 ? (uint64_t)gr.seed : (uint64_t)std::random_device{}();  // absent or null: random
+          const int maxn = gr.maxn, spec = gr.spec;
+          int mtp = gr.mtp;
+          const std::vector<int>& stop_ids = gr.stop_ids;
           bool hit = false;
-          int spec = (int)inum("spec", 0, 0, 3), mtp = (int)inum("mtp", -1, 0, 3), df = (int)inum("dflash", -1, 0, NTMAX - 1);
+          int df = gr.df;
           // a request that names no drafter (spec > 0, mtp or dflash) gets the default drafts above; "draft": "none"
           // decodes plainly, "draft": "preset" is the default
-          const std::string draft = str("draft");
-          if (!draft.empty() && draft != "preset" && draft != "none" && bad.empty()) bad = "draft must be \"preset\" or \"none\"";
-          if (!(spec > 0 || mtp >= 0 || df >= 0) && draft != "none") {
+          if (!(spec > 0 || mtp >= 0 || df >= 0) && gr.draft != "none") {
             if (p.temperature > 0.f) mtp = mtp_s;
             else { mtp = mtp_g; df = df_g; }
           }
           mtp = std::max(mtp, 0); df = std::max(df, 0);
           e.df_k = e.has_df ? std::min(df, e.df_B - 1) : 0;
-          p.top_k = (int)inum("top_k", 0, 0, INT32_MAX);
-          std::vector<int> stop_ids = ints("stop_ids");
-          if (!(p.temperature >= 0.f && p.temperature <= FLT_MAX) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p >= 0.f && p.min_p <= 1.f)) {
-            if (bad.empty()) bad = "temperature must be >= 0 and finite, top_p in (0, 1], min_p in [0, 1]";
-          }
           if (!bad.empty()) {
             e.on_tokens = nullptr;
             reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
@@ -4119,6 +4244,25 @@ int main(int argc, char** argv) {
     printf("ok\n");
     return 0;
   }
+  if (argc == 4 && std::string(argv[1]) == "selftest-serve") {  // serve's request reader and info reply, no model
+    const std::string what = argv[2];
+    if (what == "info") {  // NAME: the info reply for a model of that name
+      ServeInfo in;
+      in.model = argv[3];
+      in.snaps = {"a", argv[3]};
+      printf("%s\n", info_json(in).c_str());
+      return 0;
+    }
+    if (what != "generate") die("selftest-serve info NAME | generate LINE");
+    ServeReq q(argv[3]);  // LINE: the fields a generate request carries, or the request's error
+    GenReq g = gen_req(q);
+    if (!q.bad.empty()) { printf("{\"ok\": false, \"error\": %s}\n", jstr(q.bad).c_str()); return 1; }
+    printf("{\"ok\": true, \"temperature\": %.9g, \"top_p\": %.9g, \"min_p\": %.9g, \"top_k\": %d, \"seed\": %lld, "
+           "\"max_tokens\": %d, \"spec\": %d, \"mtp\": %d, \"dflash\": %d, \"draft\": %s, \"stream\": %s, \"stop_ids\": %s}\n",
+           g.p.temperature, g.p.top_p, g.p.min_p, g.p.top_k, g.seed, g.maxn, g.spec, g.mtp, g.df, jstr(g.draft).c_str(),
+           g.stream ? "true" : "false", jints(g.stop_ids).c_str());
+    return 0;
+  }
   if (argc == 4 && std::string(argv[1]) == "selftest-dump") {  // DIR NAME: the serve `logits` dump, no model
     const std::string err = write_dump(open_dump_dir(argv[2]), argv[3], "eryth", 5);
     printf("%s\n", err.empty() ? "ok" : err.c_str());
@@ -4218,6 +4362,12 @@ int main(int argc, char** argv) {
     if (mtpk > 0 && spec > 0) die("--mtp and --spec are exclusive");
     if (gen < 1) die("--gen must be >= 1 (it counts the first token, which comes from the prefill)");
     if (spec < 0 || mtpk < 0) die("--spec and --mtp must be >= 0");
+    // the logit dump has one row per emitted token, written by the plain and prompt-lookup loops only: a mode that
+    // writes fewer rows is refused, never a short file (drafter weights alone are fine: the run then decodes plainly)
+    if (!dump_logits.empty() && (mtpk > 0 || dfk > 0 || dfauto))
+      die("--dump-logits records plain decoding only: drop --mtp K, --df K and --draft auto (drafter weights may stay)");
+    if (!dump_logits.empty() && (prof || vbench > 0 || !tf_path.empty()))
+      die("--dump-logits records a decode run: not with --profile, --verify-bench or --tf");
     apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
     Engine e;
     e.kvbits = kv;
@@ -4270,9 +4420,10 @@ int main(int argc, char** argv) {
     std::vector<int> prompt = read_ids(ids_path);
     if ((long)prompt.size() + gen + 8 > e.maxctx) die("prompt %zu + gen %d exceeds the context %d", prompt.size(), gen, e.maxctx);
     if (spec > 3) die("--spec max 3 (verify passes of up to 4 tokens)");
-    const std::vector<int> eos = {248046, 248044};
+    const std::vector<int> eos(STOP_IDS, STOP_IDS + 2);
     auto is_eos = [&](int t) { return std::find(eos.begin(), eos.end(), t) != eos.end(); };
     FILE* fl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "w");
+    if (!dump_logits.empty() && !fl) die("--dump-logits %s: %s", dump_logits.c_str(), strerror(errno));
     auto log_top = [&](int step, int t) {
       if (!fl) return;
       const float* lg = (const float*)e.logits.contents + (size_t)t * VOCAB;
@@ -4319,14 +4470,18 @@ int main(int argc, char** argv) {
     // which was faster (M4 Max, canon 2K: 165 vs 150 tok/s with DFlash; presets record)
     if (df_found && dfk < 0 && e.bits < 8 && !e.nax && !e.has_mtp) e.df_k = 0;
     if (e.has_df && dfk < 0 && (fast || e.fast_vp)) e.df_k = std::max(0, std::min(getenv("QW_FASTK") ? atoi(getenv("QW_FASTK")) : (e.fast_vp ? 7 : 3), e.df_B - 1));
+    if (fl) e.df_k = 0;  // a logit dump decodes plainly (docs/design.md): the drafter rule below does not apply
     if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet && (!ps.on() || !ps.found)) drafter_hint();
     if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
     e.df_auto = dfauto;
-    // Both drafters loaded, no width or mode asked for: 8-bit drafts with DFlash (adaptive), 4-bit with MTP, 1 token.
-    // On M5 Max that rule was within 3% of the better of the two in 14 of 18 cells and above --draft auto's probe
-    // (geomean 137.7 vs 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4; docs/design.md).
+    // The drafter rule (docs/design.md, fast exact decoding), when no width or mode is asked for: with both drafters,
+    // DFlash (adaptive) at 8 bits and MTP at 4 bits, a chain of 2 on GPUs with tensor ops and 1 elsewhere; with one
+    // drafter, that one (MTP with the same chain lengths). DFlash at 8 bits and MTP at 4 were picked on an M5 Max, where
+    // they came within 3% of the better drafter in 14 of 18 cells and beat --draft auto's probe (geomean 137.7 vs
+    // 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4, with 1 MTP draft); the chain of 2 came later (below).
     const char* draft_choice = dfauto ? "auto" : ps.on() && ps.draft != "none" && ps.why_draft != "set on the command line" ? "preset" : "explicit";
-    if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
+    if (fl) {  // a logit dump: plain decoding, whatever drafters are loaded
+    } else if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
       // --fast / --fast-exact at 4 bits on M5 (tensor ops): a chain of 2 MTP drafts (cheaper verify rows made 2 pay:
       // 228 vs 221 tok/s for 1, 204 for 3, M5 Max canon 2K); on M4 Pro a chain of 2 lost (106 vs 116 tok/s, 2K)
       // (docs/design.md, fast exact mode)

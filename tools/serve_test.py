@@ -17,11 +17,14 @@ Checks (all greedy unless noted):
   7. with --mtp-weights: greedy MTP drafts (mtp=1..3, and the default with no mtp field) give the plain greedy
      tokens, also after a restore, a split prefill, a plain/MTP mix and a stop; sampled MTP is seed-reproducible
      and its speculative token follows the model's distribution (TV against the exact probabilities, next to plain
-     sampling's TV); streamed MTP (mtp=1) sends the same ids as the non-streamed reply
+     sampling's TV); streamed MTP (mtp=1) sends the same ids as the non-streamed reply; after branching from a
+     snapshot and restoring a longer one, MTP drafting (mtp=2, greedy and three seeds) accepts the same drafts in
+     every round as a run that never branched (copy-on-write of the MTP layer's entry)
   8. presets: info names the preset and its settings; with a drafter loaded, "draft": "preset" gives the plain greedy
      tokens (also across a restore, a stop and a plain/drafted mix), and sampled requests stay seed-reproducible;
      with a DFlash drafter loaded the same for "dflash": 3. Plain vs drafted speed over --stream-gen tokens, greedy
      and sampled
+  9. a generate field of the wrong type is refused; info with a model directory name of 250 characters is valid JSON
 The engine starts with --preset none unless --preset names one (the MTP checks then run if the preset found a head).
 Prints one JSON row at the end (speed + results) for tools/bench.sh.
 """
@@ -183,6 +186,55 @@ def mtp_checks(e, A, B, G, g1, h1, stop, j, tmp, res, check, dist_n):
     res["mtp"]["default"] = sums([r])
     check("mtp_default_same_greedy", r["ids"] == g1["ids"] and r["spec_drafted"] > 0,
           f"accepted {r['spec_accepted']}/{r['spec_drafted']}")
+    for n in (16, 64, len(A)):
+        mtp_branch_check(e, A[:n], B, G, res, check)
+
+
+def mtp_branch_check(e, P, B, G, res, check):
+    """Copy-on-write with the MTP head: snapshot s1 after P, branch X, snapshot s2, restore s1, branch Y over the same
+    positions, restore s2, then draft with mtp=2. Every round (drafts accepted, in stream event sizes), the counts and
+    the tokens equal a run that reached s2's state without the detour. The MTP layer's entry at len(P) - 1 waits for
+    the token at len(P), so Y rewrites it: s2 must keep its own copy. Greedy, and sampled with three seeds (sampled
+    acceptance depends on the draft probabilities, so it shows a changed entry more often than greedy drafts do)."""
+    gx = 8
+    arms = {"greedy": dict(temperature=0)}
+    for sd in (7, 8, 9):
+        arms[f"sampled{sd}"] = dict(temperature=0.8, top_p=0.95, top_k=40, seed=sd)
+    keys = ("ids", "spec_drafted", "spec_accepted", "passes", "drafted_at", "accepted_at")
+
+    def tail(kw):
+        r = e.stream(max_tokens=G, mtp=2, **kw)
+        return {**{k: r[k] for k in keys}, "rounds": [len(ev) for ev in r["_events"]]}
+
+    want, got, X = {}, {}, None
+    for arm, kw in arms.items():  # P, then X, then the drafted tail: no detour
+        e(cmd="reset")
+        e(cmd="prefill", ids=P)
+        X = e(cmd="generate", max_tokens=gx, temperature=0)["ids"]
+        want[arm] = tail(kw)
+    Y = list(reversed(B))[:32]
+    if Y[0] == X[0]:
+        Y = Y[1:]
+    for arm, kw in arms.items():
+        e(cmd="reset")
+        e(cmd="prefill", ids=P)
+        e(cmd="snapshot", name="s1")
+        x = e(cmd="generate", max_tokens=gx, temperature=0)["ids"]
+        e(cmd="snapshot", name="s2")
+        e(cmd="restore", name="s1")
+        e(cmd="prefill", ids=Y)
+        e(cmd="generate", max_tokens=8, temperature=0)
+        e(cmd="restore", name="s2")
+        got[arm] = {**tail(kw), "x": x}
+        e(cmd="drop", name="s1")
+        e(cmd="drop", name="s2")
+    res["mtp"][f"branch_{len(P)}"] = {"want": want, "got": got}
+    for arm in arms:
+        g, w = got[arm], want[arm]
+        same = g["x"] == X and all(g[k] == w[k] for k in (*keys, "rounds"))
+        check(f"mtp_branch_restore_{arm}_{len(P)}", same,
+              f"accepted {g['spec_accepted']}/{g['spec_drafted']} vs fresh {w['spec_accepted']}/{w['spec_drafted']}, "
+              f"rounds equal {g['rounds'] == w['rounds']}")
 
 
 def preset_checks(e, A, G, SG, g1, stop, j, info, res, check, preset):
@@ -435,7 +487,24 @@ def main():
     e(cmd="drop", name="A")
     info = e(cmd="info")
     check("drop", info["snapshots"] == ["AB"], str(info["snapshots"]))
+    # a field of the wrong type is an error that leaves the state as it was, never a silent default
+    wt = [e(cmd="generate", max_tokens=4, _expect_fail=True, **{k: v})
+          for k, v in (("temperature", "x"), ("top_p", "1"), ("min_p", [0]), ("stream", "yes"))]
+    check("generate_wrong_types_refused", all(not w["ok"] for w in wt) and e(cmd="info")["n_tokens"] == info["n_tokens"],
+          "; ".join(w.get("error", "") for w in wt))
     e.close()
+    # info with a long model name (the directory's name): one valid JSON line
+    long_dir = os.path.join(tmp, "m" * 250)
+    os.symlink(os.path.abspath(a.model), long_dir)
+    e2 = Engine(a.exe, long_dir, a.ctx, ["--exact-plain", "--quiet"])
+    try:
+        li = e2(cmd="info")
+        check("info_long_model_name", li.get("model") == "m" * 250, f"model name of {len(li.get('model', ''))} chars")
+    except json.JSONDecodeError as x:
+        check("info_long_model_name", False, f"not JSON: {x}")
+    e2.p.kill()
+    e2.p.wait()
+    os.remove(long_dir)
     for f in (f1, f2):
         os.remove(f)
     os.rmdir(tmp)
