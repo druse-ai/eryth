@@ -132,6 +132,7 @@ def main():
     base = f"http://127.0.0.1:{a.port}"
     extra = json.loads(a.extra_body)
     try:
+        probe = "no probe yet"
         while True:
             if srv.poll() is not None:
                 sys.exit(f"server exited with {srv.returncode}; see {a.log}")
@@ -139,10 +140,11 @@ def main():
                 with urllib.request.urlopen(base + a.health, timeout=2) as r:
                     if r.status == 200:
                         break
-            except Exception:
-                pass
+                    probe = f"status {r.status}"
+            except Exception as e:
+                probe = repr(e)
             if time.time() - t_launch > a.load_timeout:
-                sys.exit("server did not come up")
+                sys.exit(f"server did not come up in {a.load_timeout} s; last {base + a.health}: {probe}; see {a.log}")
             time.sleep(1)
         load_s = time.time() - t_launch
         url = base + "/v1/completions"

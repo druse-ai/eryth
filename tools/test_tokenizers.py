@@ -146,7 +146,9 @@ class H(BaseHTTPRequestHandler):
         for i in range(0, len(TEXT), 5):
             self.wfile.write(b"data: " + json.dumps({"choices": [{"text": TEXT[i:i + 5]}]}).encode() + b"\\n\\n")
         self.wfile.write(b"data: [DONE]\\n\\n")
-ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H)
+print(f"fake server: listening on {srv.server_address}", file=sys.stderr, flush=True)
+srv.serve_forever()
 """
 
 FIXTURE_TEXTS = [
@@ -194,7 +196,7 @@ class Tokenizers(unittest.TestCase):
             for cmd in ([cls.uv, "venv", "-q", "--python", "3.12", venv],
                         [cls.uv, "pip", "install", "-q", "--python", os.path.join(venv, "bin", "python"),
                          "--require-hashes", "-r", os.path.join(ROOT, req)]):
-                r = subprocess.run(cmd, capture_output=True, text=True)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
                 if r.returncode:
                     raise AssertionError(f"tokenizers {v}: {' '.join(cmd)}\n{r.stdout}{r.stderr}")
             cls.python[v] = os.path.join(venv, "bin", "python")
@@ -207,10 +209,18 @@ class Tokenizers(unittest.TestCase):
         with open(cls.src, "w") as f:
             f.write(SRC * 40)
 
-    def py(self, version, *args):
-        r = subprocess.run([self.python[version], *args], cwd=ROOT, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, f"tokenizers {version}: {' '.join(args)[:200]}\n{r.stdout}{r.stderr}")
-        return r.stdout
+    def py(self, version, *args, log=None):
+        """Runs a tool under one tokenizers version; on failure shows its output and, if given, the log it wrote."""
+        try:
+            r = subprocess.run([self.python[version], *args], cwd=ROOT, capture_output=True, text=True, timeout=300)
+            code, out, err = r.returncode, r.stdout, r.stderr
+        except subprocess.TimeoutExpired as e:
+            text = lambda x: x.decode(errors="replace") if isinstance(x, bytes) else x or ""   # bytes despite text=True
+            code, out, err = "timeout after 300 s", text(e.stdout), text(e.stderr)
+        if code != 0:
+            shown = f"\n--- {log}:\n{read(log) if os.path.exists(log) else '(not written)'}" if log else ""
+            self.fail(f"tokenizers {version}: exit {code}: {' '.join(args)[:200]}\n{out}{err}{shown}")
+        return out
 
     def encode(self, tokenizer, texts):
         """{version: [{ids, text, last}, ...]}, checked equal across versions."""
@@ -297,7 +307,8 @@ class Tokenizers(unittest.TestCase):
             cmd = f"{shlex.quote(self.python[v])} {shlex.quote(p('server.py'))} {{port}} {shlex.quote(p('text.json'))}"
             out = self.py(v, "tools/bench/race_client.py", "--engine", "fake", "--server-cmd", cmd,
                           "--port", str(port), "--load-timeout", "30", "--ids", p("prompt.ids"), "--gen", "16",
-                          "--tokenizer", self.tok, "--ref", p("ref.ids"), "--ref2", p("ref2.ids"))
+                          "--tokenizer", self.tok, "--ref", p("ref.ids"), "--ref2", p("ref2.ids"),
+                          "--log", p(f"server-{v}.log"), log=p(f"server-{v}.log"))
             row = json.loads(out.strip().splitlines()[-1])
             self.assertEqual((row["gen"], row["gen_tokens_from"]), (len(ids), "re-encoded text"), v)
             self.assertEqual((row["tokens_matched_vs_mlxvlm"], row["tokens_matched_vs_eryth"]), (k, len(ids)), v)
