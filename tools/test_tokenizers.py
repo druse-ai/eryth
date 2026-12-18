@@ -2,23 +2,38 @@
 """The tools that use the Python `tokenizers` package work with both its 0.x API (Tokenizer.encode) and 1.x (no
 Tokenizer.encode; Tokenizer.compile() returns the object that encodes), and give the same ids with each.
 
-  python3 tools/test_tokenizers.py        (needs uv: each version runs in `uv run --with tokenizers==V`)
+  python3 tools/test_tokenizers.py        (needs uv; QWEN_TOKENIZER=require turns the Qwen skip into a failure)
 
-Runs tools/mkids.py, tools/tok_agree.py, tools/bench/race_client.py's tokenizer helpers and the re-encode snippet of
-tools/bench/{comp,fair}_driver.sh on a small byte-level BPE tokenizer.json written here, so no model files are needed.
+Each version is installed with hashes (`uv pip install --require-hashes`) into its own venv: 0.23.3 from
+server/requirements.txt, 1.0.0 from tools/ci/tokenizers-1.txt. `uv run --with-requirements` does not check hashes.
+
+Runs tools/mkids.py, tools/tok_agree.py, tools/bench/race_client.py (its main(), against a fake streaming server), the
+prompt-id script in tools/mode_sweep.sh and the re-encode snippet of tools/bench/{comp,fair}_driver.sh on a made-up
+tokenizer.json written here: byte-level BPE with trained merges, Qwen's split regex, an NFC normalizer and added
+tokens, so no model files are needed. When server/setup.sh has fetched the real Qwen tokenizer.json into
+server/.scratch/model, ids on it are compared too.
 """
+import collections
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSIONS = ["0.23.3", "1.0.0"]   # 0.23.3 = server/requirements.txt; 1.0.0 = the first release without encode
-IM_START, IM_END = 256, 257
+# version -> its hashed requirements file. 0.23.3 = server/requirements.txt; 1.0.0 = the first release without encode.
+VERSIONS = {"0.23.3": "server/requirements.txt", "1.0.0": "tools/ci/tokenizers-1.txt"}
+QWEN = os.path.join(ROOT, "server", ".scratch", "model", "tokenizer.json")
+QWEN_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+              r"|\s*[\r\n]+|\s+(?!\S)|\s+")   # Qwen4's pre-tokenizer split, as in its tokenizer.json
+SRC = "def f(x):\n    return x * 2  # double it, ünïcödé too\n"
+CORPUS = SRC * 4 + ("The tokenizer reads the text and returns the token ids. Don't return the wrong ids; "
+                    "it's the reference that they'll compare against.\n") * 3
 
 
 def read(path, mode="r"):
@@ -38,15 +53,120 @@ def byte_chars():
     return [chr(c) for _, c in sorted(zip(bs, cs))]
 
 
+def train_merges(corpus, n):
+    """Plain BPE training on CORPUS split roughly like QWEN_SPLIT (Python's re has no \\p{L}). The first merge is
+    "1"+"2", which the split must keep from applying: it isolates every digit."""
+    bc = byte_chars()
+    words = re.findall(r"'(?:s|t|re|ve|m|ll|d)|[^\r\n\w]?[^\W\d_]+|\d| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                       corpus)
+    seqs = collections.Counter(tuple(bc[b] for b in w.encode("utf-8")) for w in words)
+    merges = [("1", "2")]
+    while len(merges) < n:
+        pairs = collections.Counter()
+        for s, c in seqs.items():
+            for p in zip(s, s[1:]):
+                pairs[p] += c
+        if not pairs:
+            break
+        (a, b), c = max(pairs.items(), key=lambda kv: (kv[1], kv[0]))
+        if c < 2:
+            break
+        merges.append((a, b))
+        merged = collections.Counter()
+        for s, c in seqs.items():
+            out, i = [], 0
+            while i < len(s):
+                if i + 1 < len(s) and s[i] == a and s[i + 1] == b:
+                    out.append(a + b)
+                    i += 2
+                else:
+                    out.append(s[i])
+                    i += 1
+            merged[tuple(out)] += c
+        seqs = merged
+    return merges
+
+
 def tokenizer_json():
-    special = [{"id": i, "content": s, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False,
-                "special": True} for i, s in ((IM_START, "<|im_start|>"), (IM_END, "<|im_end|>"))]
-    bl = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": True}
-    return {"version": "1.0", "truncation": None, "padding": None, "added_tokens": special, "normalizer": None,
-            "pre_tokenizer": bl, "post_processor": None, "decoder": bl,
-            "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
-                      "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
-                      "vocab": {c: i for i, c in enumerate(byte_chars())}, "merges": []}}
+    """A small tokenizer.json shaped like Qwen4's (BPE with ignore_merges, split regex then ByteLevel), plus an NFC
+    normalizer, which Qwen4 has none of."""
+    vocab = {c: i for i, c in enumerate(byte_chars())}
+    merges = train_merges(CORPUS, 160)
+    for a, b in merges:
+        vocab.setdefault(a + b, len(vocab))
+    added = [{"id": len(vocab) + k, "content": s, "single_word": False, "lstrip": False, "rstrip": False,
+              "normalized": False, "special": special}
+             for k, (s, special) in enumerate((("<|im_start|>", True), ("<|im_end|>", True),
+                                               ("<think>", False), ("</think>", False)))]
+    bl = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+    return {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}, "behavior": "Isolated", "invert": False}, bl]},
+            "post_processor": bl, "decoder": bl,
+            "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
+                      "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": True,
+                      "vocab": vocab, "merges": [f"{a} {b}" for a, b in merges]}}
+
+
+FIXTURE = tokenizer_json()
+N_MODEL = len(FIXTURE["model"]["vocab"])
+IM_START, IM_END, THINK, THINK_END = (t["id"] for t in FIXTURE["added_tokens"])
+
+# Encodes each text of a JSON list through race_client.load_tokenizer, the same shim the other tools inline.
+ENCODE = """import json, sys
+sys.path.insert(0, "tools/bench")
+import race_client
+t = race_client.load_tokenizer(sys.argv[1])
+rows = []
+for s in json.load(open(sys.argv[2])):
+    ids = t.encode(s, add_special_tokens=False).ids
+    rows.append({"ids": ids, "text": t.decode(ids, skip_special_tokens=False),
+                 "last": t.decode(ids[-1:], skip_special_tokens=False)})
+print(json.dumps(rows))
+"""
+
+# An OpenAI /v1/completions stand-in for race_client.py: answers /health, streams a fixed text with no usage block,
+# so race_client re-encodes the text to count tokens and decodes the reference ids to match them.
+FAKE_SERVER = """import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+TEXT = json.load(open(sys.argv[2]))
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        self.send_response(200 if self.path == "/health" else 404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for i in range(0, len(TEXT), 5):
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"text": TEXT[i:i + 5]}]}).encode() + b"\\n\\n")
+        self.wfile.write(b"data: [DONE]\\n\\n")
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"""
+
+FIXTURE_TEXTS = [
+    "def f(x):\n    return x * 2",        # 0: merges
+    "caf\u00e9 na\u00efve", "cafe\u0301 nai\u0308ve",   # 1, 2: NFC and NFD spellings, one id sequence
+    "1212",                               # 3: digits split one by one although "12" is a merge
+    "x<think>y</think>z",                 # 4: added tokens next to text, no spaces
+    "x", "y", "z",                        # 5-7
+    "<|im_start|>user\nDon't stop<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "it's  two   spaces\n\n\ttab and trailing   ",
+    "emoji 🙂 and 中文 and ünïcödé",
+]
+QWEN_TEXTS = [
+    "<|im_start|>user\nExplain this function.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "def f(x):\n    return x * 2  # double it\n",
+    "Numbers 1234567 and 3.14159, contractions they'll and it's.",
+    "emoji 🙂, 中文分词, ünïcödé, Ελληνικά",
+    "   leading spaces, a\ttab\r\nCRLF and trailing   ",
+    "x<think>y</think>z<|im_end|>",
+]
 
 
 def driver_snippets():
@@ -67,27 +187,67 @@ class Tokenizers(unittest.TestCase):
         if not cls.uv:
             raise AssertionError("tools/test_tokenizers.py needs uv on PATH")   # fail, never skip
         cls.tmp = tempfile.mkdtemp(prefix="tokenizers-test-")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)   # also when setUpClass fails
+        cls.python = {}
+        for v, req in VERSIONS.items():
+            venv = os.path.join(cls.tmp, f"venv-{v}")
+            for cmd in ([cls.uv, "venv", "-q", "--python", "3.12", venv],
+                        [cls.uv, "pip", "install", "-q", "--python", os.path.join(venv, "bin", "python"),
+                         "--require-hashes", "-r", os.path.join(ROOT, req)]):
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode:
+                    raise AssertionError(f"tokenizers {v}: {' '.join(cmd)}\n{r.stdout}{r.stderr}")
+            cls.python[v] = os.path.join(venv, "bin", "python")
         cls.model = os.path.join(cls.tmp, "model")
         os.makedirs(cls.model)
-        with open(os.path.join(cls.model, "tokenizer.json"), "w") as f:
-            json.dump(tokenizer_json(), f)
+        cls.tok = os.path.join(cls.model, "tokenizer.json")
+        with open(cls.tok, "w") as f:
+            json.dump(FIXTURE, f)
         cls.src = os.path.join(cls.tmp, "src.txt")
         with open(cls.src, "w") as f:
-            f.write("def f(x):\n    return x * 2  # double it, ünïcödé too\n" * 40)
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, True)
+            f.write(SRC * 40)
 
     def py(self, version, *args):
-        r = subprocess.run([self.uv, "run", "-q", "--no-project", "--with", f"tokenizers=={version}", "python", *args],
-                           cwd=ROOT, capture_output=True, text=True)
+        r = subprocess.run([self.python[version], *args], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, f"tokenizers {version}: {' '.join(args)[:200]}\n{r.stdout}{r.stderr}")
         return r.stdout
+
+    def encode(self, tokenizer, texts):
+        """{version: [{ids, text, last}, ...]}, checked equal across versions."""
+        path = os.path.join(self.tmp, "texts.json")
+        with open(path, "w") as f:
+            json.dump(texts, f)
+        got = {v: json.loads(self.py(v, "-c", ENCODE, tokenizer, path)) for v in VERSIONS}
+        first, *rest = VERSIONS
+        for v in rest:
+            for i, s in enumerate(texts):
+                self.assertEqual(got[v][i], got[first][i], f"{s!r}: tokenizers {v} vs {first}")
+        return got[first]
 
     def test_version(self):
         for v in VERSIONS:
             self.assertEqual(self.py(v, "-c", "import tokenizers; print(tokenizers.__version__)").strip(), v)
+
+    def test_fixture_exercises_the_tokenizer(self):
+        """The made-up tokenizer.json uses merges, the split regex, the normalizer and added tokens, so a difference
+        in any of them between versions shows up as different ids."""
+        e = [r["ids"] for r in self.encode(self.tok, FIXTURE_TEXTS)]
+        self.assertTrue(any(256 <= i < N_MODEL for i in e[0]), f"no merged token in {e[0]}")
+        self.assertLess(len(e[0]), len(FIXTURE_TEXTS[0].encode()))
+        self.assertEqual(e[1], e[2], "NFC and NFD spellings must normalize to the same ids")
+        self.assertEqual(len(e[3]), 4, f"the split regex must isolate each digit: {e[3]}")
+        self.assertEqual(e[4], e[5] + [THINK] + e[6] + [THINK_END] + e[7])
+        self.assertEqual((e[8][0], e[8].count(IM_START), e[8].count(IM_END), e[8][-2]), (IM_START, 2, 1, THINK))
+
+    def test_qwen_tokenizer(self):
+        if not os.path.exists(QWEN):
+            if os.environ.get("QWEN_TOKENIZER") == "require":
+                self.fail(f"{QWEN} missing; run server/setup.sh --no-test")
+            self.skipTest(f"{os.path.relpath(QWEN, ROOT)} absent (server/setup.sh --no-test fetches it): "
+                          "ids on the real Qwen tokenizer not compared")
+        for s, r in zip(QWEN_TEXTS, self.encode(QWEN, QWEN_TEXTS)):
+            self.assertEqual(r["text"], s, "decode(encode(s)) == s")
+            self.assertLess(len(r["ids"]), len(s.encode()), s)
 
     def test_mkids(self):
         got = {}
@@ -100,38 +260,69 @@ class Tokenizers(unittest.TestCase):
             self.assertLessEqual(len(ids), 200, v)
             self.assertGreater(len(ids), 200 - 24, v)   # the binary search stops within 16 characters
             self.assertIn(IM_END, ids, v)
-        self.assertEqual(got[VERSIONS[0]], got[VERSIONS[1]])
+            self.assertEqual(ids[-1], THINK, v)   # the prompt ends with the added token <think>
+        self.assertEqual(*got.values())
 
     def test_tok_agree(self):
-        text = read(self.src)[:300]
+        text = SRC * 3
         cand = os.path.join(self.tmp, "cand.text")
         with open(cand, "w") as f:
             f.write(text)
+        enc = self.encode(self.tok, [text])[0]
+        ids = enc["ids"]
         ref = os.path.join(self.tmp, "ref.ids")
-        with open(ref, "w") as f:   # byte-level, no merges: one id per byte, but the last one differs
-            ids = list(text.encode("utf-8"))
-            f.write(" ".join(map(str, ids[:-1] + [ids[-1] ^ 1])) + "\n")
+        with open(ref, "w") as f:   # the text's own ids, but the last one differs
+            f.write(" ".join(map(str, ids[:-1] + [IM_END])) + "\n")
         for v in VERSIONS:
-            row = json.loads(self.py(v, "tools/tok_agree.py", ref, cand, "--n", "1000",
-                                     "--tokenizer", os.path.join(self.model, "tokenizer.json")))
+            row = json.loads(self.py(v, "tools/tok_agree.py", ref, cand, "--n", "1000", "--tokenizer", self.tok))
             self.assertEqual(row["identical_prefix"], len(ids) - 1, v)
-            self.assertEqual(row["at_divergence"]["cand_text"], text[-1], v)
+            self.assertEqual(row["at_divergence"]["cand_text"], enc["last"], v)
 
     def test_race_client(self):
-        code = ("import sys; sys.path.insert(0, 'tools/bench'); import race_client as r; "
-                "t = r.load_tokenizer(sys.argv[1]); s = 'hello <|im_end|> there'; "
-                "ids = t.encode(s, add_special_tokens=False).ids; print(len(ids), r.matched_prefix(t, ids, s), r.matched_prefix(t, ids, 'help'))")
+        """race_client.py's main() as comp_driver.sh runs it, against a fake server that sends no usage: the token
+        count comes from re-encoding the text, and the reference match from decoding the reference ids."""
+        text = "def f(x):\n    return x * 2  # double it, ünïcödé too\n<think>\n"
+        ids = self.encode(self.tok, [text])[0]["ids"]
+        k = len(ids) // 2
+        files = {"server.py": FAKE_SERVER, "text.json": json.dumps(text), "prompt.ids": "1 2 3 4 5 6 7 8\n",
+                 "ref.ids": " ".join(map(str, ids[:k] + [IM_END])) + "\n", "ref2.ids": " ".join(map(str, ids)) + "\n"}
+        for name, body in files.items():
+            with open(os.path.join(self.tmp, name), "w") as f:
+                f.write(body)
+        p = lambda name: os.path.join(self.tmp, name)
         for v in VERSIONS:
-            n, full, part = map(int, self.py(v, "-c", code, os.path.join(self.model, "tokenizer.json")).split())
-            self.assertEqual((n, full, part), (len("hello  there") + 1, n, 3), v)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            cmd = f"{shlex.quote(self.python[v])} {shlex.quote(p('server.py'))} {{port}} {shlex.quote(p('text.json'))}"
+            out = self.py(v, "tools/bench/race_client.py", "--engine", "fake", "--server-cmd", cmd,
+                          "--port", str(port), "--load-timeout", "30", "--ids", p("prompt.ids"), "--gen", "16",
+                          "--tokenizer", self.tok, "--ref", p("ref.ids"), "--ref2", p("ref2.ids"))
+            row = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual((row["gen"], row["gen_tokens_from"]), (len(ids), "re-encoded text"), v)
+            self.assertEqual((row["tokens_matched_vs_mlxvlm"], row["tokens_matched_vs_eryth"]), (k, len(ids)), v)
+
+    def test_mode_sweep_snippet(self):
+        """The prompt-id script tools/mode_sweep.sh writes to mk.py and runs with whatever tokenizers is installed."""
+        src = read(os.path.join(ROOT, "tools", "mode_sweep.sh"))
+        m = re.search(r"cat > \"\$W/mk.py\" <<'EOF'\n(.*?)\nEOF\n", src, re.S)
+        self.assertIsNotNone(m, "tools/mode_sweep.sh: no mk.py heredoc found")
+        got = {}
+        for v in VERSIONS:
+            out = os.path.join(self.tmp, "sweep.ids")
+            self.py(v, "-c", m.group(1), self.model, out)
+            got[v] = [int(x) for x in read(out).split()]
+            self.assertEqual((got[v][0], got[v][-2]), (IM_START, THINK), v)
+        self.assertEqual(*got.values())
 
     def test_driver_snippets(self):
+        want = len(self.encode(self.tok, [read(self.src)])[0]["ids"])
         for name, snip in driver_snippets():
             for v in VERSIONS:
                 out = os.path.join(self.tmp, "x.ids")
-                printed = self.py(v, "-c", snip, os.path.join(self.model, "tokenizer.json"), self.src, out)
+                printed = self.py(v, "-c", snip, self.tok, self.src, out)
                 self.assertIn("roundtrip ok", printed, f"{name}, tokenizers {v}")
-                self.assertEqual(len(read(out).split()), len(read(self.src, "rb")), f"{name}, tokenizers {v}")
+                self.assertEqual(len(read(out).split()), want, f"{name}, tokenizers {v}")
 
 
 if __name__ == "__main__":

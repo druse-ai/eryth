@@ -27,14 +27,16 @@ ask = ("Write a Python module that parses a CSV file of orders (id, customer, am
        "Include type hints, docstrings and unit tests.")
 # The chat template with thinking on, as tools/mkids.py builds it.
 text = "<|im_start|>user\n" + ask + "<|im_end|>\n<|im_start|>assistant\n<think>\n"
-ids = Tokenizer.from_file(m + "/tokenizer.json").encode(text).ids
+tok = Tokenizer.from_file(m + "/tokenizer.json")
+tok = tok if hasattr(tok, "encode") else tok.compile()  # tokenizers 1.x encodes with compile()
+ids = tok.encode(text).ids
 open(out, "w").write(" ".join(map(str, ids)) + "\n")
 EOF
-  # tokenizers 1.0 dropped Tokenizer.encode, so use a 0.x release.
-  if python3 -c "import tokenizers; assert hasattr(tokenizers.Tokenizer, 'encode')" 2>/dev/null; then
+  # mk.py works with tokenizers 0.x and 1.x (tools/test_tokenizers.py checks the same shim in the other tools).
+  if python3 -c "import tokenizers" 2>/dev/null; then
     python3 "$W/mk.py" "$M" "$IDS"
-  elif command -v uv >/dev/null; then uv run -q --with "tokenizers<1" python "$W/mk.py" "$M" "$IDS"
-  else echo "needs tokenizers 0.x: python3 -m pip install --user 'tokenizers<1' (or install uv)"; exit 1; fi
+  elif command -v uv >/dev/null; then uv run -q --no-project --with "tokenizers>=0.21,<2" python "$W/mk.py" "$M" "$IDS"
+  else echo "needs the Python tokenizers package: python3 -m pip install --user tokenizers (or install uv)"; exit 1; fi
 fi
 
 echo "eryth: $(eryth --version 2>&1 | head -1)"

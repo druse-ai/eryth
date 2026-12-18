@@ -1,0 +1,3 @@
+# tokenizers 1.x for tools/test_tokenizers.py, which runs the tools under 0.x (server/requirements.txt) and 1.x.
+# tokenizers-1.txt is generated from this file by the command in its header (run in tools/ci/); never edit it.
+tokenizers==1.0.0  # the first release without Tokenizer.encode

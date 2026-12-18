@@ -7,7 +7,8 @@
 #     and argument errors;
 #   - runs the server tests (server/tests, every test_*.py) against build/eryth-asan with server/mock_engine.py as
 #     the engine: no GPU, no weights. server/setup.sh fetches the tokenizer and template files (~13 MB);
-#   - runs tools/test_tokenizers.py: the tools that use the Python `tokenizers` package, under 0.x and 1.x.
+#   - runs tools/test_tokenizers.py: the tools that use the Python `tokenizers` package, under 0.x and 1.x (each
+#     installed with hashes), on a made-up tokenizer and on the real one server/setup.sh fetched.
 # GPU tests and the exactness checks on real weights run on our own Macs before a release (AGENTS.md).
 #   tools/ci/native.sh
 set -euo pipefail
@@ -55,5 +56,5 @@ ERYTH_BIN="$bin" ../.venv/bin/python -m unittest discover -q -p 'test_*.py'
 cd ../..
 
 step "tools with tokenizers 0.x and 1.x"
-python3 tools/test_tokenizers.py
+QWEN_TOKENIZER=require python3 tools/test_tokenizers.py
 echo "native checks passed"
