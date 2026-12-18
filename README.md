@@ -19,7 +19,7 @@ per model, one command buffer per token.
 - **M5 neural accelerators.** Prefill runs on Metal 4 tensor ops (M5+, macOS 26.2+); `--no-nax` turns them off.
 - **Exact prompt cache.** Cached prompts give the same logits as a fresh prefill
   ([correctness](docs/correctness.md#prompt-caching)).
-- **8-bit KV cache.** `--kv 8` cuts cache memory 42%, for longer context.
+- **8-bit KV cache.** `--kv 8` cuts cache memory 42%, for longer context on memory-constrained machines.
 - **Per-chip tuning.** `eryth tune` keeps only kernel settings that are exact and faster on your GPU.
 
 ## Performance
