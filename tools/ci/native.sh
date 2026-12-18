@@ -35,7 +35,7 @@ expect_exit 1 '^usage: eryth --model' build/eryth --gen 1
 step "engine with -Wall -Wextra -Werror and ASan/UBSan"
 clang++ -std=c++17 -O1 -g -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function \
   -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-  -Ibuild src/engine.mm "$lib" -mmacosx-version-min=15.0 \
+  -Ibuild src/*.mm "$lib" -mmacosx-version-min=15.0 \
   -framework Metal -framework Foundation -framework IOKit -o build/eryth-asan
 export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 bin=$PWD/build/eryth-asan

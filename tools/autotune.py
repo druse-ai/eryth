@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """eryth per-chip kernel autotuning: find the fastest exact launch geometry for this GPU and save it as a profile
-that eryth loads at start (see `apply_tune` in src/engine.mm and docs/design.md "Per-chip tuning").
+that eryth loads at start (see `apply_tune` in src/tune.mm and docs/design.md "Per-chip tuning").
 
   eryth tune --model DIR [--lock FILE] [--mlx-python PY] [--budget-min 20]      # same as:
   tools/autotune.py --exe build/eryth --model DIR ...

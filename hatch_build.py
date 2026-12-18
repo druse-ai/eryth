@@ -7,7 +7,7 @@ from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
-MACOS_MIN = "15.0"  # MTLLanguageVersion3_2 (src/engine.mm) needs macOS 15
+MACOS_MIN = "15.0"  # MTLLanguageVersion3_2 (src/engine_load.mm) needs macOS 15
 
 
 class CustomBuildHook(BuildHookInterface):

@@ -2,7 +2,7 @@
 
 `--preset NAME` (CLI, `eryth serve`, `eryth server`; default `balanced`, or `$QW_PRESET`) fills in what the command
 line leaves open: the KV cache width, the context, the drafter and its weights. The rules are one pure function,
-`preset_resolve` in `src/presets.h`; `eryth selftest-presets` checks them for other Macs. `eryth presets [--model DIR]
+`preset_resolve` in `src/presets.mm`; `eryth selftest-presets` checks them for other Macs. `eryth presets [--model DIR]
 [--json]` prints what each preset resolves to on this Mac, and why, without loading weights.
 
 | `--preset` | drafts | KV cache | greedy output |

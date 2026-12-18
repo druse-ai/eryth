@@ -129,11 +129,20 @@ class TestSafetensors(unittest.TestCase):
         self.bad(quantized(w=(1, 1), s=(1, n)), "bad row width")
 
 
-# config.json of Qwen4-35B-A3B (mlx-community 4- and 8-bit), the fields the engine checks at load
-TEXT_CONFIG = {"num_hidden_layers": 40, "hidden_size": 2048, "vocab_size": 248320, "num_experts": 256,
-               "num_experts_per_tok": 8, "moe_intermediate_size": 512, "num_attention_heads": 16, "head_dim": 256,
+# config.json of Qwen4-35B-A3B (mlx-community 4- and 8-bit): the fields the engine reads its shapes from at load
+TEXT_CONFIG = {"num_hidden_layers": 40, "hidden_size": 2048, "vocab_size": 248320, "hc_count": 4, "hc_lowrank": 256,
+               "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
+               "shared_expert_intermediate_size": 512, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+               "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+               "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256, "indexer_n_heads": 4,
+               "indexer_head_dim": 128, "indexer_compress_ratio": 4, "indexer_budget": 2048, "indexer_kv_heads": 1,
+               "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}, "rms_norm_eps": 1e-06,
+               "ple_layer_ids": [2], "ngram_size": 3, "heads_per_ngram": 8, "ple_conv_kernel_size": 4,
+               "ngram_vocab_size_base": 10000000, "output_gate_type": "sigmoid",
+               "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)],
                "eos_token_id": 248044}
 CONFIG = {"model_type": "qwen4_moe", "eos_token_id": [248046, 248044], "text_config": TEXT_CONFIG}
+PUBLISHED = Path(__file__).resolve().parent.parent / ".scratch" / "model" / "config.json"  # from setup.sh
 
 
 def model_dir(d, config=CONFIG):
@@ -142,8 +151,15 @@ def model_dir(d, config=CONFIG):
     return d
 
 
+def text(**kw):
+    """CONFIG with these text_config fields changed (None: removed)."""
+    tc = {k: v for k, v in {**TEXT_CONFIG, **kw}.items() if v is not None}
+    return {**CONFIG, "text_config": tc}
+
+
 class TestModelConfig(unittest.TestCase):
-    """config.json is checked against the shapes the engine is built for, before any weight is read."""
+    """The engine reads its shapes from config.json before any weight is read, and refuses the ones its kernels do not
+    support with a clear message."""
 
     def load(self, config, files=None):
         with tempfile.TemporaryDirectory() as d:
@@ -158,20 +174,35 @@ class TestModelConfig(unittest.TestCase):
         self.assertIn("config.json", r.stderr)
         self.assertIn(message, r.stderr)
 
-    def test_other_models_are_refused(self):
-        for k, v in (("num_hidden_layers", 48), ("hidden_size", 4096), ("vocab_size", 151936), ("num_experts", 128),
-                     ("num_experts_per_tok", 10), ("moe_intermediate_size", 768), ("num_attention_heads", 32),
-                     ("head_dim", 128), ("num_hidden_layers", "40"), ("num_hidden_layers", 40.5)):
-            self.refused({**CONFIG, "text_config": {**TEXT_CONFIG, k: v}}, k)
-        missing = dict(TEXT_CONFIG)
-        del missing["num_experts"]
-        self.refused({**CONFIG, "text_config": missing}, "no num_experts")
+    def goes_on(self, config):
+        r = self.load(config)
+        self.assertEqual(r.returncode, 1, r)
+        self.assertNotIn("config.json", r.stderr)
+        self.assertTrue("no safetensors" in r.stderr or "no Metal device" in r.stderr, r.stderr)
 
-    def test_other_eos_ids_are_refused(self):
-        self.refused({**CONFIG, "eos_token_id": [151645, 248044]}, "eos_token_id 151645")
-        self.refused({**CONFIG, "text_config": {**TEXT_CONFIG, "eos_token_id": 2}}, "eos_token_id 2")
-        no_eos = {k: v for k, v in TEXT_CONFIG.items() if k != "eos_token_id"}
-        self.refused({"text_config": no_eos}, "no eos_token_id")
+    def test_shapes_the_kernels_do_not_support_are_refused(self):
+        for k, v in (("hidden_size", 4096), ("num_experts", 512), ("num_experts_per_tok", 10),
+                     ("moe_intermediate_size", 768), ("num_attention_heads", 32), ("head_dim", 128),
+                     ("hc_lowrank", 320), ("linear_conv_kernel_dim", 2), ("indexer_head_dim", 64),
+                     ("ngram_size", 2), ("rms_norm_eps", 1e-5)):
+            self.refused(text(**{k: v}), "the kernels need")
+        self.refused(text(rope_parameters={"rope_theta": 1e7, "partial_rotary_factor": 0.5}), "64 rotary dimensions")
+
+    def test_malformed_fields_are_refused(self):
+        self.refused(text(num_hidden_layers="40"), "num_hidden_layers is 40")
+        self.refused(text(num_hidden_layers=40.5), "num_hidden_layers is 40.5")
+        self.refused(text(num_experts=None), "no num_experts")
+        self.refused(text(shared_expert_intermediate_size=768), "shared_expert_intermediate_size differs")
+        self.refused(text(ple_layer_ids=[2, 3]), "ple_layer_ids must list exactly one layer")
+        self.refused(text(layer_types=["linear_attention"] * 39), "layer_types must have num_hidden_layers entries")
+        self.refused(text(layer_types=["sliding_attention"] * 40), "layer_types[0] is sliding_attention")
+        self.refused(text(output_gate_type="silu"), "output_gate_type silu")
+        self.refused(text(indexer_budget=2046), "indexer_budget is not a multiple")
+
+    def test_eos_ids_must_be_token_ids(self):
+        self.refused({**CONFIG, "eos_token_id": [248320, 248044]}, "eos_token_id 248320 is not a token id")
+        self.refused(text(eos_token_id=-1), "eos_token_id -1 is not a token id")
+        self.refused({"text_config": {k: v for k, v in TEXT_CONFIG.items() if k != "eos_token_id"}}, "no eos_token_id")
 
     def test_missing_or_broken_file(self):
         self.refused(None, "config.json: No such file")
@@ -181,10 +212,31 @@ class TestModelConfig(unittest.TestCase):
     def test_matching_config_goes_on_to_the_weights(self):
         flat = {**TEXT_CONFIG, "eos_token_id": [248046, 248044]}  # the mlx-lm layout: no text_config
         for config in (CONFIG, flat):
-            r = self.load(config)
+            self.goes_on(config)
+        if PUBLISHED.exists():
+            self.goes_on(PUBLISHED.read_text())
+
+    def test_shapes_read_from_the_config_go_on_to_the_weights(self):
+        """The layer count and kinds, the vocabulary, the n-gram layer and the end-of-sequence ids come from the
+        config, not from the engine: another value goes on to the weights."""
+        self.goes_on(text(num_hidden_layers=48, layer_types=["linear_attention", "full_attention"] * 24))
+        self.goes_on({**text(vocab_size=151936, eos_token_id=151645), "eos_token_id": [151643, 151645]})
+        self.goes_on(text(ple_layer_ids=[5], layer_types=None, full_attention_interval=4))
+
+    def test_shape_macros(self):
+        """`eryth shape-macros [DIR]`: the kernels' shape macros, for a compile without the engine (build.sh)."""
+        builtin = run("shape-macros")
+        self.assertEqual(builtin.returncode, 0, builtin)
+        for m in ("-DHID=2048", "-DHCD=8192", "-DNVH=32", "-DCONVD=8192", "-DBTOPK=512"):
+            self.assertIn(m, builtin.stdout.split())
+        with tempfile.TemporaryDirectory() as d:
+            model_dir(d)
+            r = run("shape-macros", d)
+            self.assertEqual((r.returncode, r.stdout), (0, builtin.stdout))
+            model_dir(d, text(hidden_size=4096))
+            r = run("shape-macros", d)
             self.assertEqual(r.returncode, 1, r)
-            self.assertNotIn("config.json", r.stderr)
-            self.assertTrue("no safetensors" in r.stderr or "no Metal device" in r.stderr, r.stderr)
+            self.assertIn("the kernels need", r.stderr)
 
     def test_a_layer_past_the_last_is_refused(self):
         r = self.load(CONFIG, {"model.safetensors": safetensors({"model.layers.40.mlp.gate.weight": ("U8", [4], 0, 4)},

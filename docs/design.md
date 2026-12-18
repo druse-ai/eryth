@@ -1,7 +1,7 @@
 # Design
 
 eryth runs Qwen4-35B-A3B with Metal kernels written for its layers (hyper-connections, gated delta net, QSA sparse
-attention, PLE n-gram embedding, MoE): host code in `src/engine.mm`, kernels in `src/kernels.metal`. What "exact"
+attention, PLE n-gram embedding, MoE): host code in `src/*.mm`, kernels in `src/kernels.metal`. What "exact"
 means and how it is checked: [correctness](correctness.md).
 
 ## Decode pass
@@ -14,8 +14,8 @@ means and how it is checked: [correctness](correctness.md).
   clocks): on an M4 Max a 2K decode pass took 6.70 ms of GPU time asleep, 6.01 ms polling. It costs one CPU core. `QW_SPIN=0` sleeps; waits over 50 ms (prefill chunks) sleep after the
   first 50 ms; `QW_SPIN=2` spins without that cap.
 - **GPU errors.** A failed command buffer stops the engine (exit 1) before any state built from it is published.
-- **Model check at load.** `config.json` must match the compiled shapes and EOS ids before any weight is read; a
-  tensor of a layer past the last stops the load too.
+- **Model check at load.** Shapes and EOS ids come from `config.json`; a value the kernels don't support stops the
+  load before weights are read, as does a tensor of a layer past the last.
 - **Per machine.** The GPU name picks the defaults: NSG 2, or 4 on Max and Ultra chips (`--nsg` overrides). A
   matching tune profile overrides them (below).
 
