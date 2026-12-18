@@ -7,8 +7,11 @@
 # The output is meant to be pasted into a public issue: it names no hostname, user or home path.
 set -euo pipefail
 
+# Shorten the home dir to ~ and hide any other /Users/<name> in a line that will be printed.
+scrub() { local l=${1//"$HOME"/\~}; printf '%s' "$l" | sed -E 's#/Users/[^/ ]+#/Users/<user>#g'; }
+
 command -v eryth >/dev/null || { echo "eryth is not on PATH"; exit 1; }
-M=${1:-$(ls -dt ~/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-4bit/snapshots/*/ 2>/dev/null | head -1)}
+M=${1:-$(ls -dt ~/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-4bit/snapshots/*/ 2>/dev/null | head -1 || true)}
 [ -d "$M" ] || { echo "no Qwen4-35B-A3B 4-bit snapshot in the HF cache; pass the model dir as the first argument"; exit 1; }
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
@@ -42,30 +45,38 @@ echo "machine: $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string), CPU
 wl=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 0); [ "$wl" = 0 ] && wl="default" || wl="$wl MB"
 echo "wired limit: $wl, power: $(pmset -g batt 2>/dev/null | grep -o "'.*'" | tr -d "'" || echo ?), thermal: $(pmset -g therm 2>/dev/null | grep -o 'CPU_Speed_Limit.*' || echo n/a)"
 md=${M%/}
-echo "model: $(basename "$(dirname "$(dirname "$md")")" | sed 's/^models--//; s/--/\//') (snapshot $(basename "$md" | cut -c1-12))"
+case "$md" in
+  */models--*/snapshots/*) echo "model: $(basename "$(dirname "$(dirname "$md")")" | sed 's/^models--//; s/--/\//') (snapshot $(basename "$md" | cut -c1-12))";;
+  *) echo "model: $(basename "$md") (local dir)";;
+esac
 echo
 
-# eryth <= 0.2.3 finds the MTP head by itself for the default but needs --mtp-weights for an explicit --mtp K.
-bits=$(grep -o '"bits": *[0-9]*' "$M/config.json" 2>/dev/null | head -1 | grep -o '[0-9]*$' || true)
-MTPW=$(find "$M" "${ERYTH_CACHE:-$HOME/.cache/eryth}" -name "*mtp*${bits:-4}bit*.safetensors" 2>/dev/null | head -1 || true)
-[ -n "$MTPW" ] && echo "MTP head: found" || echo "MTP head: not found (run: eryth drafters --model DIR)"
+# eryth <= 0.2.3 finds the MTP head by itself for the default but needs --mtp-weights for an explicit --mtp K,
+# so ask eryth where it finds the head (its own lookup) and pass that.
+MTPW=$(eryth drafters --model "$M" --list 2>/dev/null | sed -n 's/^mtp: //p' || true)
+[ "$MTPW" = none ] && MTPW=""
+DFL=$(eryth drafters --model "$M" --list 2>/dev/null | sed -n 's/^dflash: //p' || true)
+echo "drafters: MTP head $([ -n "$MTPW" ] && echo found || echo none), DFlash $([ -n "$DFL" ] && [ "$DFL" != none ] && echo found || echo none)"
 
 MODES=("--exact-plain" "default" "--mtp 1" "--mtp 2" "--mtp 3")
 tagof() { echo "$1" | tr -d ' -'; }
 for round in 1 2 3; do
   for mode in "${MODES[@]}"; do
-    flag=$mode; [ "$mode" = default ] && flag=""
-    case "$mode" in --mtp*) [ -n "$MTPW" ] && flag="$flag --mtp-weights $MTPW";; esac
+    args=()
+    case "$mode" in
+      default) ;;
+      --mtp*) args=(--mtp "${mode#--mtp }"); [ -n "$MTPW" ] && args+=(--mtp-weights "$MTPW");;
+      *) args=("$mode");;
+    esac
     tag=$(tagof "$mode"); log=$W/$tag-$round.log
-    # shellcheck disable=SC2086
-    eryth --model "$M" --ids "$IDS" --gen 128 $flag --out "$W/$tag-$round.tok" > /dev/null 2> "$log" && rc=0 || rc=$?
+    eryth --model "$M" --ids "$IDS" --gen 128 ${args[@]+"${args[@]}"} --out "$W/$tag-$round.tok" > /dev/null 2> "$log" && rc=0 || rc=$?
     # Only eryth's own stderr lines: its stdout result row names the machine.
     line=$(grep -h '^\[eryth\] decode ' "$log" | tail -1 || true)
     if [ -z "$line" ]; then line="FAILED (exit $rc): $(grep -v '^\[eryth\] *drafts:\|ctx:' "$log" | tail -2 | tr '\n' ' ')"; fi
-    printf '%-14s round %d  %s\n' "$mode" "$round" "$line"
-    # Round 1 also shows the drafter, preset and tune lines, with the home dir shortened to ~.
+    printf '%-14s round %d  %s\n' "$mode" "$round" "$(scrub "$line")"
+    # Round 1 also shows the drafter, preset and tune lines.
     if [ "$round" = 1 ]; then
-      grep -h -E '^\[eryth\] (preset |MTP head|dflash drafter|tune: )' "$log" | sed "s#$HOME#~#g; s/^/                 /" || true
+      grep -h -E '^\[eryth\] (preset |dflash drafter|tune: )' "$log" | while IFS= read -r l; do printf '                 %s\n' "$(scrub "$l")"; done || true
     fi
     [ "$round$mode" = "3--mtp 3" ] || sleep 10
   done
@@ -84,4 +95,5 @@ for mode in "${MODES[@]:1}"; do
   done
   printf '  %-10s%s\n' "$mode" "$out"
 done
-echo "tokens per run (128 unless the model stopped early): $(wc -l < "$W/exactplain-1.tok" 2>/dev/null | tr -d ' ' || echo n/a)"
+n=n/a; [ -s "$W/exactplain-1.tok" ] && n=$(wc -l < "$W/exactplain-1.tok" | tr -d ' ')
+echo "tokens per run (128 unless the model stopped early): $n"
