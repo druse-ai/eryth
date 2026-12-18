@@ -2,8 +2,8 @@
 
 eryth is a native Metal inference engine on Apple Silicon, with an OpenAI-compatible server in the same binary: the
 fastest way to run the best models on every Apple Silicon Mac, tested. The repo is public: write for outside readers.
-Today it runs one model (Qwen4-35B-A3B) with hardcoded shapes, and DFlash drafting is CLI-only; the invariants
-below are the direction, and new work must not move further from them.
+Today it runs one model (Qwen4-35B-A3B) with hardcoded shapes, and DFlash drafts only greedy requests; the
+invariants below are the direction, and new work must not move further from them.
 
 ## Architecture invariants
 - Model shapes, layer counts, vocab, experts and special tokens come from the model's `config.json` at load, never

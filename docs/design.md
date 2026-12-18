@@ -58,7 +58,7 @@ output is the plain greedy output, whatever the drafts are.
 
 - `--spec K`: prompt lookup (3-gram, then 2-gram), greedy only, K at most 3.
 - `--mtp K`: drafts from the model's multi-token-prediction head, greedy or sampled, K at most 3.
-- `--dflash DIR`: drafts from a DFlash 2 block drafter, greedy, CLI only, up to 7 drafts (`--df K`, default 3).
+- `--dflash DIR`: drafts from a DFlash 2 block drafter, greedy only, up to 7 drafts (`--df K`, default 3).
 
 **Verify cost.** An exact verify pass of 8 rows costs 3.75x a 1-row pass (M5 Max, 4-bit, 2K). About 37% of the
 added time is the MoE, where 8 rows reach 28.7 distinct experts per layer instead of 8; the rest is the dense
@@ -100,7 +100,8 @@ with 8-bit main weights), so it runs on the decode matvec kernels.
 
 ### Default drafting (fast exact mode)
 
-By default eryth drafts whenever it has drafter weights; `--exact-plain` turns drafting off.
+By default eryth drafts whenever it has drafter weights; `--exact-plain` turns drafting off. `--preset` (default
+`balanced`) applies the rule below and also sets the KV width and context ([presets](presets.md)).
 
 - **Lookup.** `--mtp-weights FILE` and `--dflash DIR`, else the model dir, then `~/.cache/eryth` (`$ERYTH_CACHE`).
   Only what the rule uses is loaded. `eryth drafters --model DIR --list` prints what the lookup finds.
@@ -108,14 +109,14 @@ By default eryth drafts whenever it has drafter weights; `--exact-plain` turns d
   `Qwen/Qwen4-35B-A3B` (revision c93e56b8) quantized like `tools/mtp_extract.py`, and the DFlash 2 files at revision
   162f0a55, each checked by SHA-256 before it gets its final name. It fetches over https from huggingface.co and its
   CDN only, caps every reply, and checks each header first (`eryth selftest-drafters` tests this).
-- **The rule** (no `--mtp K`, `--df K` or `--draft auto`): with both drafters, DFlash at 8 bits; at 4 bits a chain of
-  2 MTP drafts on GPUs with tensor ops (M5 and later), else 1 (on an M4 Pro 2 lost to 1: verify rows cost more
-  there). With the MTP head only, the same chains at both widths. With DFlash only, DFlash with adaptive width up to
-  3, except that a found (not named) DFlash drafter with a 4-bit model on a GPU without tensor ops decodes plainly,
-  faster there (M4 Max, canonical 2K: 165 vs 150 tok/s). `--draft auto` instead
-  probes both for 24 rounds and keeps the faster; the probe costs a few percent. CLI rows record `draft_choice`.
-- **Serve mode** loads the MTP head it finds and drafts with it in every `generate` that asks for neither `mtp` nor
-  `spec` (`info.mtp_default`); `"mtp": 0` asks for plain decoding.
+- **The rule** (no `--mtp K`, `--df K` or `--draft auto`) is the `balanced` table in [presets](presets.md#rules):
+  DFlash at 8 bits; at 4 bits MTP, a chain of 2 on GPUs with tensor ops (M5 and later), else 1 (verify rows cost
+  more there); a found DFlash drafter alone with a 4-bit model on a GPU without tensor ops decodes plainly.
+  `--draft auto` instead probes both for 24 rounds and keeps the faster; the probe costs a few percent. CLI rows
+  record `draft_choice`.
+- **Serve mode** drafts in every `generate` that names no drafter: greedy ones with the preset's drafter
+  (`info.mtp_default` or `dflash_default`), sampled ones with the MTP head. `"draft": "none"` or `"mtp": 0` decodes
+  plainly.
 - **Diagnostic runs** (`--dump-logits`, `--profile`, `--verify-bench`, `--tf` and the like) look up no drafters.
   `--dump-logits` decodes plainly even with drafter weights given; it refuses `--mtp K`, `--df K`, `--draft auto`,
   `--profile`, `--verify-bench` and `--tf`.

@@ -96,7 +96,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
     request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
     engine that does not, the size at snapshot time is used.
 - **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|max-context|exact|none`,
-  default balanced; [design](design.md#presets)) loads the drafters `eryth drafters --model DIR` made, and every
+  default balanced; [presets](presets.md)) loads the drafters `eryth drafters --model DIR` made, and every
   request drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding). Greedy
   replies are the plain greedy replies, sampled ones follow the model's distribution (a `seed` gives other tokens
   than without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted
@@ -128,9 +128,9 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
   logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 97 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
+  the protocol: 117 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
   state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
-  files and options). They drive `build/eryth` as a black box
+  files and options, drafter downloads from a local server). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
   `tests/ref.json` holds the transformers renderings and token ids the template tests compare against.

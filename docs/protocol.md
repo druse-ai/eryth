@@ -67,7 +67,7 @@ size per delta layer).
 
 `serve --preset fastest|balanced|max-context|exact|none` (default balanced, or `$QW_PRESET`) picks the KV width, the
 context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--dflash` override it. The rules are in
-[design](design.md#presets). `info` reports `preset` (the name) and `settings`, the values it resolved to on this Mac:
+[presets](presets.md). `info` reports `preset` (the name) and `settings`, the values it resolved to on this Mac:
 
 | field | meaning |
 |---|---|

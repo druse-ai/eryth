@@ -1,9 +1,9 @@
 # eryth
 
-eryth is a Metal inference engine for Qwen4-35B-A3B on Apple Silicon, from Druse AI: hand-written kernels for this
-one model, MLX 4-bit and 8-bit weights, up to the native 1M-token context. By default it drafts with the model's MTP
-head or a DFlash 2 drafter and checks the drafts in one verify pass, so greedy output equals plain decoding
-(`--exact-plain`) token for token. One native binary, with an OpenAI-compatible streaming server.
+eryth is a Metal inference engine for Qwen4-35B-A3B on Apple Silicon, from Druse AI: kernels written for this one
+model, MLX 4-bit and 8-bit weights, up to the native 1M-token context. By default it drafts with the model's MTP head
+or a DFlash 2 drafter and verifies the drafts, so greedy output equals plain decoding (`--exact-plain`) token for
+token. One native binary, with an OpenAI-compatible streaming server.
 
 ## Performance
 
@@ -54,22 +54,23 @@ eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server (d
 ```
 <!-- /canon:install -->
 
-`eryth drafters` builds the drafters from the upstream repos into `~/.cache/eryth` (licenses: `THIRD_PARTY.md`).
-For long context on a 48 GB Mac: `sudo sysctl iogpu.wired_limit_mb=40960`.
+`eryth drafters` builds the drafters from upstream into `~/.cache/eryth`.
+`--preset balanced|fastest|exact|max-context` picks context, KV width and drafter per Mac
+([presets](docs/presets.md)). Long context on a 48 GB Mac: `sudo sysctl iogpu.wired_limit_mb=40960`.
 
-From source (Xcode Command Line Tools and cargo):
+From source (Xcode Command Line Tools, cargo):
 
 ```
 ./build.sh
 build/eryth --model <snapshot dir> --ids prompt_ids.txt --gen 128 [--exact-plain]
-server/setup.sh                              # server tests, no GPU
+server/setup.sh    # server tests, no GPU
 ```
 
 ## Docs
 
-[Design](docs/design.md), [correctness](docs/correctness.md), [benchmarks](docs/benchmarks.md) and their
-[method](docs/benchmark-method.md), [server](docs/server.md), engine [protocol](docs/protocol.md), and
+[Design](docs/design.md), [correctness](docs/correctness.md), [benchmarks](docs/benchmarks.md)
+([method](docs/benchmark-method.md)), [server](docs/server.md), engine [protocol](docs/protocol.md), and
 [decode vs llama.cpp](docs/vs-llama.md).
 
-Limits: one model, one request at a time, text only; DFlash is CLI only. [Roadmap](ROADMAP.md). MIT. Not affiliated
+Limits: one model, one request at a time, text only. [Roadmap](ROADMAP.md). MIT. Not affiliated
 with Qwen or Alibaba ([credits](THIRD_PARTY.md)).
