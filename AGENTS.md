@@ -1,7 +1,20 @@
 # eryth: rules for every agent (Claude, Codex, Kimi, ...)
 
-eryth is a native Metal inference engine for one model at a time (now Qwen4-35B-A3B) on Apple Silicon, with an
-OpenAI-compatible server in the same binary. The repo is public: write for outside readers.
+eryth is a native Metal inference engine on Apple Silicon, with an OpenAI-compatible server in the same binary: the
+fastest way to run the best models on every Apple Silicon Mac, tested. The repo is public: write for outside readers.
+Today it runs one model (Qwen4-35B-A3B) with hardcoded shapes, and DFlash drafting is CLI-only; the invariants
+below are the direction, and new work must not move further from them.
+
+## Architecture invariants
+- Model shapes, layer counts, vocab, experts and special tokens come from the model's `config.json` at load, never
+  from compile-time constants. Kernels may be specialized per shape, but chosen by config, not by edit.
+- No inference feature ships CLI-only. Every speed or quality feature the CLI has (drafting modes, KV formats,
+  sampling) also works through the server, because apps and agents use the server.
+- Exactness is a feature, not a tax: no default may give up more than a few percent of speed only to stay
+  bit-identical. Fast modes are judged by measured KL and greedy match against a reference, and the default is
+  whichever mode wins on speed within the quality bar.
+- Support is per Mac tier (memory size and chip), and a model counts as supported on a tier only when its published
+  benchmark row for that tier exists and is reproducible from this repo.
 
 ## Docs describe the project as it is now
 - Write in the present tense, for a reader new to the repo. No timestamps, no account of what was tried in what
@@ -48,21 +61,24 @@ OpenAI-compatible server in the same binary. The repo is public: write for outsi
 - Files the project writes meet the alignment its own reader needs for its fast path.
 - Keep source files small enough to review: split a file by subsystem before it passes about 1,500 lines, instead
   of appending to it.
-- C, C++ and Objective-C: own every resource with RAII (buffers, mappings, file handles), check every `snprintf`
-  return or build strings with `std::string`, and build CI with `-Wformat-truncation` and AddressSanitizer.
+- C, C++ and Objective-C: own every resource with RAII (buffers, mappings, file handles), and check every
+  `snprintf` return.
 - Messages between our own processes (stdin JSON lines, HTTP between our parts) are validated against a written
   schema on the receiving side, with wrong types rejected, not defaulted.
 
 ## Enforce the rules in CI, not only in this file
 Prose rules decay across long sessions and many agents. Every rule here that a script can check is a CI gate that
-fails the build:
-- Doc size budgets (README and each `docs/*.md`).
-- Every script or file a doc names exists in the repo.
-- One version: the package metadata, the crate and `--version` agree.
-- File length ceiling for source files.
-- GPU tests run with `MTL_SHADER_VALIDATION=1`; C++ tests build with AddressSanitizer.
-- The measurement tools' fail-closed unit tests.
-- Generated doc sections regenerate with no diff.
+fails the build.
+- Every pull request, on hosted runners (no GPU): doc size budgets; every script or file a doc names exists; one
+  version across package metadata, crate and `--version`; source file length ceiling; C++ built with
+  `-Wall -Wextra` and AddressSanitizer against a mock engine; the measurement tools' unit tests; generated doc
+  sections regenerate with no diff.
+- On our own Macs (self-hosted, GPU), before a release: GPU tests with `MTL_SHADER_VALIDATION=1`, and the exactness
+  and quality checks on real weights.
+- Never weaken a gate to make it pass: don't raise a budget or ceiling, loosen a threshold, add an exception, or skip
+  or disable a check. Fix the code or the doc instead. A maintainer changes gates, in a separate pull request.
+  CODEOWNERS covers the CI scripts, workflows and this file.
+- No `snprintf` into a fixed buffer for text of unbounded length (paths, JSON): build it with `std::string`.
 A rule that can't be checked by a script stays here, and an outside review checks it before each release.
 
 ## Data and naming
