@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "eryth-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "http-body-util",
