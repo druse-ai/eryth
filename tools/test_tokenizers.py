@@ -24,7 +24,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # version -> its hashed requirements file. 0.23.3 = server/requirements.txt; 1.0.0 = the first release without encode.
@@ -132,7 +134,7 @@ print(json.dumps(rows))
 
 # An OpenAI /v1/completions stand-in for race_client.py: answers /health, streams a fixed text with no usage block,
 # so race_client re-encodes the text to count tokens and decodes the reference ids to match them.
-FAKE_SERVER = """import json, sys
+FAKE_SERVER = """import json, socketserver, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TEXT = json.load(open(sys.argv[2]))
 class H(BaseHTTPRequestHandler):
@@ -150,7 +152,11 @@ class H(BaseHTTPRequestHandler):
         for i in range(0, len(TEXT), 5):
             self.wfile.write(b"data: " + json.dumps({"choices": [{"text": TEXT[i:i + 5]}]}).encode() + b"\\n\\n")
         self.wfile.write(b"data: [DONE]\\n\\n")
-srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H)
+class Server(ThreadingHTTPServer):
+    def server_bind(self):   # HTTPServer's also calls socket.getfqdn, a reverse DNS lookup that can stall for minutes
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+srv = Server(("127.0.0.1", int(sys.argv[1])), H)
 print(f"fake server: listening on {srv.server_address}", file=sys.stderr, flush=True)
 srv.serve_forever()
 """
@@ -298,6 +304,37 @@ class Tokenizers(unittest.TestCase):
             row = json.loads(self.py(v, "tools/tok_agree.py", ref, cand, "--n", "1000", "--tokenizer", self.tok))
             self.assertEqual(row["identical_prefix"], len(ids) - 1, v)
             self.assertEqual(row["at_divergence"]["cand_text"], enc["last"], v)
+
+    def test_fake_server_skips_reverse_dns(self):
+        """The fake server listens without a reverse DNS lookup. HTTPServer.server_bind calls socket.getfqdn between
+        bind and listen. Where that lookup stalls (macOS CI runners), the bound socket is not yet listening, so
+        race_client's /health probes time out and it reports "server did not come up". Here the lookup hangs."""
+        server, text = os.path.join(self.tmp, "server.py"), os.path.join(self.tmp, "text.json")
+        with open(server, "w") as f:
+            f.write(FAKE_SERVER)
+        with open(text, "w") as f:
+            json.dump("x", f)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        hang = ("import runpy, socket, sys, time; socket.getfqdn = lambda *a: time.sleep(600); "
+                "path = sys.argv.pop(1); runpy.run_path(path, run_name='__main__')")
+        srv = subprocess.Popen([sys.executable, "-c", hang, server, str(port), text],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(srv.communicate)
+        self.addCleanup(srv.kill)
+        deadline, probe = time.time() + 10, "no probe yet"
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                    self.assertEqual(r.status, 200)
+                    return
+            except OSError as e:
+                probe = repr(e)
+            if srv.poll() is not None:
+                self.fail(f"fake server exited with {srv.returncode}: {srv.communicate()[1]}")
+            time.sleep(0.2)
+        self.fail(f"fake server not answering /health 10 s after launch with getfqdn hanging: {probe}")
 
     def test_race_client(self):
         """race_client.py's main() as comp_driver.sh runs it, against a fake server that sends no usage: the token
