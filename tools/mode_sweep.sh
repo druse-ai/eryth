@@ -13,20 +13,23 @@ trap 'rm -rf "$W"' EXIT
 IDS=${2:-}
 if [ -z "$IDS" ]; then
   IDS=$W/ids.txt
-  python3 - "$M" "$IDS" <<'EOF'
+  cat > "$W/mk.py" <<'EOF'
 import sys
+from tokenizers import Tokenizer
 m, out = sys.argv[1], sys.argv[2]
-text = ("Write a Python module that parses a CSV file of orders (id, customer, amount, date), "
-        "validates every row, groups totals by customer and month, and prints a report. "
-        "Include type hints, docstrings and unit tests.")
-try:
-    from tokenizers import Tokenizer
-    ids = Tokenizer.from_file(m + "/tokenizer.json").encode(text).ids
-except ImportError:
-    from transformers import AutoTokenizer
-    ids = AutoTokenizer.from_pretrained(m).encode(text)
+ask = ("Write a Python module that parses a CSV file of orders (id, customer, amount, date), "
+       "validates every row, groups totals by customer and month, and prints a report. "
+       "Include type hints, docstrings and unit tests.")
+# The chat template with thinking on, as tools/mkids.py builds it.
+text = "<|im_start|>user\n" + ask + "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ids = Tokenizer.from_file(m + "/tokenizer.json").encode(text).ids
 open(out, "w").write(" ".join(map(str, ids)) + "\n")
 EOF
+  # tokenizers 1.0 dropped Tokenizer.encode, so use a 0.x release.
+  if python3 -c "import tokenizers; assert hasattr(tokenizers.Tokenizer, 'encode')" 2>/dev/null; then
+    python3 "$W/mk.py" "$M" "$IDS"
+  elif command -v uv >/dev/null; then uv run -q --with "tokenizers<1" python "$W/mk.py" "$M" "$IDS"
+  else echo "needs tokenizers 0.x: python3 -m pip install --user 'tokenizers<1' (or install uv)"; exit 1; fi
 fi
 
 echo "eryth: $(eryth --version 2>&1 | head -1)"
