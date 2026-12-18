@@ -23,7 +23,7 @@
 # full command lines of the busiest processes) stays local under .scratch/state/.
 set -euo pipefail
 LABEL=$1; shift
-export QW_PRESET=${QW_PRESET:-none}  # rows measure the flags they name; --preset NAME measures a preset
+export QW_PRESET=${QW_PRESET:-none}  # rows run the engine without presets; --preset NAME measures a preset
 cd "$(dirname "$0")/.."
 MS=tools/machine_state.py
 # prompt files named in the command: each must be in the canonical set
