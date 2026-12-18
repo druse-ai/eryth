@@ -21,6 +21,26 @@ rows and columns of its fragment (`tools/row_invariance.mm`). The other rows eva
 per-element expressions in the same order. `tools/qmm_bench.mm` compares every `qmm2` shape with `qmm` bit for bit;
 `tools/attn_check.mm` compares the two attention kernels with each other and with a float64 reference.
 
+## Measured speed
+
+MacBook Pro Mac16,6 (M4 Max: 12P + 4E CPU, 40-core GPU, 48 GB, 546 GB/s rated, macOS 26.6.2,
+`iogpu.wired_limit_mb` 40960), Qwen4-35B-A3B 4-bit, the canonical prompts, `--exact-plain --kv 16 --warmup 1024
+--gen 128`. Before is the engine without these kernels; after is these kernels with their defaults (`attn_mma_p` on).
+Each cell is the median of 3 interleaved repeats in rotated order, same machine and day, min-max in brackets. Every
+row is one `tools/bench.sh` run inside `tools/rowguard.py`, under the GPU lock, after 60 s of rest; a row that
+rowguard marks contended is run again, and the last clean attempt counts. Rows:
+[`bench/prefill-no-tensor-ops-m4max.jsonl`](bench/prefill-no-tensor-ops-m4max.jsonl).
+
+| prompt (tokens) | prefill before, tok/s | prefill after, tok/s | change | decode before, tok/s | decode after, tok/s |
+|---|---|---|---|---|---|
+| 2K (1,792) | 1,433 (1,429-1,433) | 1,748 (1,745-1,748) | +22% | 166.1 (165.4-166.4) | 165.3 (164.9-165.5) |
+| 16K (16,128) | 1,310 (1,300-1,314) | 1,589 (1,588-1,610) | +21% | 156.0 (155.6-157.9) | 156.8 (156.0-157.0) |
+| 64K (65,280) | 1,137 (1,137-1,147) | 1,396 (1,394-1,398) | +23% | 149.7 (149.6-150.4) | 151.0 (150.7-151.5) |
+
+Decode runs none of these kernels: its medians differ by less than 1%, a tie within noise. A 64K row (model load,
+warm-up, prefill and decode) took 3,325-3,385 J after and 4,368-4,720 J before, by the machine-state sampler's
+system power.
+
 ## Where the time goes
 
 M4 Max (MacBook Pro Mac16,6: 12P + 4E CPU, 40-core GPU, 48 GB, 546 GB/s rated, macOS 26.6.2,
