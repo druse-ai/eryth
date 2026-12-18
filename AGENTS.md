@@ -46,6 +46,24 @@ OpenAI-compatible server in the same binary. The repo is public: write for outsi
 - Every bug fix comes with a test that fails before the fix. State tests (snapshots, caches, rollback) branch,
   restore and compare everything the state affects.
 - Files the project writes meet the alignment its own reader needs for its fast path.
+- Keep source files small enough to review: split a file by subsystem before it passes about 1,500 lines, instead
+  of appending to it.
+- C, C++ and Objective-C: own every resource with RAII (buffers, mappings, file handles), check every `snprintf`
+  return or build strings with `std::string`, and build CI with `-Wformat-truncation` and AddressSanitizer.
+- Messages between our own processes (stdin JSON lines, HTTP between our parts) are validated against a written
+  schema on the receiving side, with wrong types rejected, not defaulted.
+
+## Enforce the rules in CI, not only in this file
+Prose rules decay across long sessions and many agents. Every rule here that a script can check is a CI gate that
+fails the build:
+- Doc size budgets (README and each `docs/*.md`).
+- Every script or file a doc names exists in the repo.
+- One version: the package metadata, the crate and `--version` agree.
+- File length ceiling for source files.
+- GPU tests run with `MTL_SHADER_VALIDATION=1`; C++ tests build with AddressSanitizer.
+- The measurement tools' fail-closed unit tests.
+- Generated doc sections regenerate with no diff.
+A rule that can't be checked by a script stays here, and an outside review checks it before each release.
 
 ## Data and naming
 - Never rename with a blind search and replace across data files. Fix result rows with a script that records what it
