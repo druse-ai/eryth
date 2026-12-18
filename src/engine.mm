@@ -2246,8 +2246,10 @@ struct Engine {
   }
   // ------------------------------------------------------------ fast mode (--fast; lossy, off by default)
   // Fast verify (QW_FASTVP=1): a DFlash verify pass of C = 1 + drafts rows (C <= NTMAX) through the batched prefill
-  // kernels, whose matmuls read each weight once for all rows (the decode kernels' per-row arithmetic is what makes
-  // an exact 8-row pass cost 3.6-4.5x a 1-row pass). Rollback works as after a decode verify pass: the delta state
+  // kernels, whose matmuls read each weight once for all rows. An exact pass through the decode kernels costs 3.75x
+  // a 1-row pass at 8 rows (M5 Max, 4-bit, 2K, --verify-bench): about 37% of the added time is the MoE (8 rows reach
+  // 28.7 distinct experts per layer instead of 8), the rest the dense kernels' per-row arithmetic (--profile;
+  // docs/design.md, adaptive width). Rollback works as after a decode verify pass: the delta state
   // is written to one slot per row (smode 0), the conv and PLE rows stay pending in dpend/ppend for the next pass's
   // commit, KV is overwritten by position. The head runs on every row (logits + argmax into amax[out_slot]).
   // The prefill matmuls sum in a different order than the decode matvecs, so a verified row is not bit-identical
@@ -4472,9 +4474,11 @@ int main(int argc, char** argv) {
     if (fastx && !e.has_df && !e.has_mtp && spec == 0 && !diag && !quiet && (!ps.on() || !ps.found)) drafter_hint();
     if (dfauto && (!e.has_df || !e.has_mtp)) die("--draft auto needs --dflash DIR and --mtp-weights FILE");
     e.df_auto = dfauto;
-    // Both drafters loaded, no width or mode asked for: 8-bit drafts with DFlash (adaptive), 4-bit with MTP, 1 token.
-    // On M5 Max that rule was within 3% of the better of the two in 14 of 18 cells and above --draft auto's probe
-    // (geomean 137.7 vs 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4; docs/design.md).
+    // The drafter rule (docs/design.md, fast exact decoding), when no width or mode is asked for: with both drafters,
+    // DFlash (adaptive) at 8 bits and MTP at 4 bits, a chain of 2 on GPUs with tensor ops and 1 elsewhere; with one
+    // drafter, that one (MTP with the same chain lengths). DFlash at 8 bits and MTP at 4 were picked on an M5 Max, where
+    // they came within 3% of the better drafter in 14 of 18 cells and beat --draft auto's probe (geomean 137.7 vs
+    // 134.5 tok/s at 8 bits, 192.4 vs 188.3 at 4, with 1 MTP draft); the chain of 2 came later (below).
     const char* draft_choice = dfauto ? "auto" : ps.on() && ps.draft != "none" && ps.why_draft != "set on the command line" ? "preset" : "explicit";
     if (fl) {  // a logit dump: plain decoding, whatever drafters are loaded
     } else if (fastx && e.has_df && e.has_mtp && !dfauto && mtpk == 0 && dfk < 0 && !e.fast_vp && spec == 0) {  // fast verify: DFlash
