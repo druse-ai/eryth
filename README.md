@@ -31,13 +31,13 @@ Decode tok/s, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, canonical prompts `eryth-
 
 | prompt | eryth | eryth --exact-plain | mometal | filliptm | llama.cpp | mlx-vlm |
 |---|---|---|---|---|---|---|
-| 2K | 199.5 | 162.0 | 159.0 | 163.5 | 82.5 | 80.0 |
-| 16K | 175.1 | 156.6 | 156.5 | 160.9 | 78.1 | 64.9 |
+| 2K | 199.4 | 166.6 | 159.0 | 163.5 | 82.5 | 81.9 |
+| 16K | 179.4 | 156.5 | 156.5 | 160.9 | 78.1 | 64.9 |
 | 64K | 188.8 | 149.6 | 150.4 | 151.1 | 68.6 | 46.4 |
 | 128K | 175.6 | 140.8 |  |  |  | 33.4 |
 | 256K | 138.9 | 117.5 |  |  |  | 17.5 |
 
-Every engine here is in an exact configuration (16-bit KV, full lm_head, no approximate path) or a drafted one whose output was measured identical to its own greedy decoding; per engine and length the fastest such configuration measured. eryth's default drafts (MTP at 4 bits, DFlash at 8 bits) and its output equals `--exact-plain`; it decodes 12-26% faster than `--exact-plain` here. llama.cpp: llama-server on the Q4_0 GGUF (the GGUF closest in size to MLX 4-bit). Clocks: eryth is timed in the engine, mometal, filliptm and llama.cpp on the client over their HTTP stream, mlx-vlm in Python. † marks a cell with no uncontended attempt.
+Every engine here is in an exact configuration (16-bit KV, full lm_head, no approximate path) or a drafted one whose output was measured identical to its own greedy decoding; per engine and length the fastest such configuration measured. eryth's default drafts (MTP at 4 bits, DFlash at 8 bits) and its output equals `--exact-plain`; it decodes 15-26% faster than `--exact-plain` here. llama.cpp: llama-server on the Q4_0 GGUF (the GGUF closest in size to MLX 4-bit). Clocks: eryth is timed in the engine, mometal, filliptm and llama.cpp on the client over their HTTP stream, mlx-vlm in Python. † marks a cell with no uncontended attempt.
 
 Lossy modes of the other engines (8-bit KV, approximate lm_head, drafting whose output differs from their own greedy) decode faster, up to 256.5 tok/s here (mometal server, KV16, DFlash, 2K: output differs from its own greedy at token 88 of 256 at 64K). They are listed separately in the benchmarks and are not comparable with exact numbers.
 
