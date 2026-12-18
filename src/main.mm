@@ -109,6 +109,19 @@ int main(int argc, char** argv) {
     printf("%s\n", err.empty() ? "ok" : err.c_str());
     return err.empty() ? 0 : 1;
   }
+  if (argc > 1 && std::string(argv[1]) == "shape-macros") {  // [DIR]: the kernels' shape macros, as -DNAME=VALUE
+    Shape s = builtin_shape();  // without DIR: Qwen4-35B-A3B's. For compiling kernels.metal without the engine.
+    if (argc > 2) {
+      std::string err = load_shape(argv[2], s);
+      if (err.empty()) err = shape_unsupported(s);
+      if (!err.empty()) die("%s/config.json: %s", argv[2], err.c_str());
+    }
+    NSMutableDictionary* m = [NSMutableDictionary dictionary];
+    shape_macros(s, m);
+    for (NSString* k in [m.allKeys sortedArrayUsingSelector:@selector(compare:)]) printf("-D%s=%d ", k.UTF8String, [m[k] intValue]);
+    printf("\n");
+    return 0;
+  }
   if (argc > 1 && std::string(argv[1]) == "chip") { printf("%s\n", chip_json(chip_info()).c_str()); return 0; }
   if (argc > 1 && std::string(argv[1]) == "tune") return tune_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "drafters") return drafters_main(argc, argv);

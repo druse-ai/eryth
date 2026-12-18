@@ -36,84 +36,12 @@ using namespace mpp::tensor_ops;
 #define FHEAD 0
 #endif
 
-// The model's shapes. engine.mm passes every one of them from the model's config.json (struct Shape, under the same
-// names); the defaults are Qwen4-35B-A3B's, for the offline compile (build.sh) and the model-free self-tests.
+// The model's shapes come from its config.json: the engine passes all of them (struct Shape, under the same names).
+// `eryth shape-macros [DIR]` prints them for a compile without the engine (build.sh, tools/metal_check.mm).
 #ifndef HID
-#define HID 2048      // hidden_size
+#error "compile with the model's shape macros (eryth shape-macros)"
 #endif
-#ifndef NHC
-#define NHC 4         // hyper-connection streams (hc_count)
-#endif
-#ifndef LR
-#define LR 256        // hc_lowrank
-#endif
-#ifndef NE
-#define NE 256        // experts
-#endif
-#ifndef TOPK
-#define TOPK 8        // experts per token
-#endif
-#ifndef FFN
-#define FFN 512       // expert (and shared expert) intermediate size
-#endif
-#ifndef DK
-#define DK 128        // gated delta net: key head dim
-#endif
-#ifndef DV
-#define DV 128        // value head dim
-#endif
-#ifndef NKH
-#define NKH 16        // key heads
-#endif
-#ifndef NVH
-#define NVH 32        // value heads
-#endif
-#ifndef CONVK
-#define CONVK 4       // causal conv kernel
-#endif
-#ifndef NQH
-#define NQH 16        // attention: query heads
-#endif
-#ifndef NKV
-#define NKV 2         // KV heads
-#endif
-#ifndef HD
-#define HD 256        // head dim
-#endif
-#ifndef IH
-#define IH 4          // indexer heads
-#endif
-#ifndef IHD
-#define IHD 128       // indexer head dim
-#endif
-#ifndef CR
-#define CR 4          // keys per indexer block
-#endif
-#ifndef BUDGET
-#define BUDGET 2048   // keys attended (indexer budget)
-#endif
-#ifndef HCD
-#define HCD (NHC * HID)
-#endif
-#ifndef PROJW
-#define PROJW (LR + NHC)
-#endif
-#ifndef KEYD
-#define KEYD (NKH * DK)
-#endif
-#ifndef VALD
-#define VALD (NVH * DV)
-#endif
-#ifndef CONVD
-#define CONVD (2 * KEYD + VALD)
-#endif
-#ifndef QPD
-#define QPD (2 * NQH * HD)
-#endif
-#ifndef BTOPK
-#define BTOPK (BUDGET / CR)
-#endif
-// Values the kernels' thread layouts and per-lane arrays were written for. engine.mm (shape_unsupported) refuses a
+// Values the kernels' thread layouts and per-lane arrays were written for. The engine (shape_unsupported) refuses a
 // config.json that breaks one with a clear message before it compiles this file; these catch a direct compile.
 static_assert(HID == 2048 && NHC == 4, "ple_mix, ple_a_p, ple_b_p, mtp_in (8 columns per thread of 1024), sq[4] arrays");
 static_assert(LR == 256, "hc_post: 16 lanes of 16 columns");

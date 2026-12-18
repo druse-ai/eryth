@@ -2,7 +2,8 @@
 // loading a model: a syntax and type check for Macs without the offline Metal toolchain. Compiles 4- and 8-bit, KV 16
 // and 8, and the Metal 4 tensor-op library when the GPU has it. No kernel runs.
 // build: clang++ -std=c++17 -fobjc-arc tools/metal_check.mm -framework Metal -framework Foundation -o build/metal_check
-// usage: [MC_DEFS=A=1,B=2] build/metal_check src/kernels.metal [DX]
+// usage: MC_DEFS="$(build/eryth shape-macros [DIR]) [-DA=1 ...]" build/metal_check src/kernels.metal [DX]
+// (MC_DEFS: macros as -DA=1 or A=1, separated by spaces or commas; the shape macros are required)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstdio>
@@ -22,8 +23,9 @@ int main(int argc, char** argv) {
         for (int nax : {0, 1}) {
           NSMutableDictionary* m = @{@"MODEL_BITS" : @(bits), @"NSG" : @4, @"EXP" : @0, @"GUSG" : @4, @"GUR" : @2, @"MDSG" : @8,
                                      @"HSPLIT" : @4, @"KV8" : @(kv8), @"KS" : @64, @"BK8" : @(kv8), @"QBK" : @32, @"DX" : @(dx)}.mutableCopy;
-          if (const char* defs = getenv("MC_DEFS"))  // extra macros, "A=1,B=2"
-            for (NSString* kv in [@(defs) componentsSeparatedByString:@","]) {
+          if (const char* defs = getenv("MC_DEFS"))  // the shape macros and any others
+            for (NSString* kv0 in [@(defs) componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", "]]) {
+              NSString* kv = [kv0 hasPrefix:@"-D"] ? [kv0 substringFromIndex:2] : kv0;
               NSArray* p = [kv componentsSeparatedByString:@"="];
               if (p.count == 2) m[p[0]] = @([p[1] intValue]);
             }

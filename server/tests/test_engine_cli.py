@@ -223,6 +223,21 @@ class TestModelConfig(unittest.TestCase):
         self.goes_on({**text(vocab_size=151936, eos_token_id=151645), "eos_token_id": [151643, 151645]})
         self.goes_on(text(ple_layer_ids=[5], layer_types=None, full_attention_interval=4))
 
+    def test_shape_macros(self):
+        """`eryth shape-macros [DIR]`: the kernels' shape macros, for a compile without the engine (build.sh)."""
+        builtin = run("shape-macros")
+        self.assertEqual(builtin.returncode, 0, builtin)
+        for m in ("-DHID=2048", "-DHCD=8192", "-DNVH=32", "-DCONVD=8192", "-DBTOPK=512"):
+            self.assertIn(m, builtin.stdout.split())
+        with tempfile.TemporaryDirectory() as d:
+            model_dir(d)
+            r = run("shape-macros", d)
+            self.assertEqual((r.returncode, r.stdout), (0, builtin.stdout))
+            model_dir(d, text(hidden_size=4096))
+            r = run("shape-macros", d)
+            self.assertEqual(r.returncode, 1, r)
+            self.assertIn("the kernels need", r.stderr)
+
     def test_a_layer_past_the_last_is_refused(self):
         r = self.load(CONFIG, {"model.safetensors": safetensors({"model.layers.40.mlp.gate.weight": ("U8", [4], 0, 4)},
                                                                 bytes(4))})

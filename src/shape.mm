@@ -11,8 +11,7 @@ static void shape_derive(Shape& s) {
   s.QPD = 2 * s.NQH * s.HD;
   s.BTOPK = s.BUDGET / s.CR;
 }
-// The kernels' own defaults (the #ifndef values in kernels.metal: Qwen4-35B-A3B). Only the self-tests that run
-// without a model use them, because they compile the kernels without shape macros.
+// Qwen4-35B-A3B's shapes, for what runs without a model: the self-tests and `eryth shape-macros` without a DIR.
 Shape builtin_shape() {
   Shape s;
   s.NLAYER = 40; s.HID = 2048; s.VOCAB = 248320; s.NHC = 4; s.LR = 256; s.NE = 256; s.TOPK = 8; s.FFN = 512;

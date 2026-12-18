@@ -36,10 +36,11 @@ if [ "${ERYTH_STRIP:-0}" = 1 ]; then strip build/eryth; fi
 probe=build/toolchain_probe.metal
 echo 'kernel void probe_k() {}' > "$probe"
 if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null 2>&1; then
+  read -r -a shape <<< "$(build/eryth shape-macros)"  # Qwen4-35B-A3B's shapes (the kernels need them as macros)
   for b in 4 8; do
     for kv in "0 0" "1 1" "1 0"; do
       set -- $kv
-      xcrun metal -std=metal3.2 -DMODEL_BITS=$b -DKV8=$1 -DBK8=$2 -DNSG=2 -c src/kernels.metal \
+      xcrun metal -std=metal3.2 "${shape[@]}" -DMODEL_BITS=$b -DKV8=$1 -DBK8=$2 -DNSG=2 -c src/kernels.metal \
         -o build/k$b-kv$1-bk$2.air
     done
   done
@@ -48,7 +49,8 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
   # accelerators), when this SDK knows Metal 4
   if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then
     for b in 4 8; do
-      xcrun metal -std=metal4.0 -DMODEL_BITS=$b -DNAX=1 -DNAXONLY=1 -DNSG=2 -c src/kernels.metal -o build/kn$b.air
+      xcrun metal -std=metal4.0 "${shape[@]}" -DMODEL_BITS=$b -DNAX=1 -DNAXONLY=1 -DNSG=2 -c src/kernels.metal \
+        -o build/kn$b.air
     done
     echo "offline tensor-op kernel check passed (Metal 4.0, MODEL_BITS 4/8)"
   else

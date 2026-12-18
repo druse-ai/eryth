@@ -5,7 +5,7 @@
 // against p, must come out distributed as p, and the accept rate must be sum_i min(p_i, q_i). Synthetic logits; q is
 // p plus noise, with extra mass on tokens p does not have, so both the accept and the replacement path run.
 int selftest_spec() {
-  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
+  const Shape sh = builtin_shape();  // no model: Qwen4-35B-A3B's shapes
   std::mt19937_64 g(12345);
   std::normal_distribution<float> nd(0.f, 1.f);
   std::vector<float> lp(sh.VOCAB), lq(sh.VOCAB);
@@ -47,7 +47,7 @@ int selftest_spec() {
 // Sampling edge cases (no GPU): temperatures at the ends of the float range and logits that are not finite give a valid
 // token and finite weights, and ordinary settings the distribution they always gave.
 int selftest_dist() {
-  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
+  const Shape sh = builtin_shape();  // no model: Qwen4-35B-A3B's shapes
   std::vector<float> lg(sh.VOCAB);
   std::mt19937_64 g(3);
   std::normal_distribution<float> nd(0.f, 5.f);
@@ -115,7 +115,7 @@ int selftest_store(const std::string& path) {
 // ordinary input: ids in range, the same for 1- and 8-row passes and the batched prefill, and a hash of all results
 // to compare builds (the optional argument is a kernels.metal to run instead of the built-in one).
 int selftest_nan(const char* file) {
-  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
+  const Shape sh = builtin_shape();  // no model: Qwen4-35B-A3B's shapes
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) die("no Metal device");
@@ -124,8 +124,10 @@ int selftest_nan(const char* file) {
     if (!src) die("cannot read %s", file);
     const int nsg = 2, dxv = 0x721301;
     MTLCompileOptions* opt = [MTLCompileOptions new];
-    opt.preprocessorMacros = @{@"MODEL_BITS" : @4, @"NSG" : @(nsg), @"EXP" : @0, @"GUSG" : @4, @"GUR" : @2, @"MDSG" : @8, @"HSPLIT" : @4,
-                               @"KV8" : @0, @"KS" : @64, @"BK8" : @0, @"QBK" : @32, @"DX" : @(dxv), @"PUNIQ" : @1};
+    NSMutableDictionary* mac = @{@"MODEL_BITS" : @4, @"NSG" : @(nsg), @"EXP" : @0, @"GUSG" : @4, @"GUR" : @2, @"MDSG" : @8, @"HSPLIT" : @4,
+                                    @"KV8" : @0, @"KS" : @64, @"BK8" : @0, @"QBK" : @32, @"DX" : @(dxv), @"PUNIQ" : @1}.mutableCopy;
+    shape_macros(sh, mac);
+    opt.preprocessorMacros = mac;
     opt.languageVersion = MTLLanguageVersion3_2;
     opt.mathMode = MTLMathModeSafe;
     NSError* err = nil;
@@ -233,13 +235,15 @@ int selftest_nan(const char* file) {
 // bytes off a 16-byte boundary. idx_score (decode _1 and prefill _8) over random blocks must equal a scalar CPU
 // dequantization for odd and even blocks alike.
 int selftest_bk8() {
-  const Shape sh = builtin_shape();  // no model: the kernels' default shapes
+  const Shape sh = builtin_shape();  // no model: Qwen4-35B-A3B's shapes
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     NSString* src = [[NSString alloc] initWithBytes:kernels_metal length:kernels_metal_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions* opt = [MTLCompileOptions new];
-    opt.preprocessorMacros = @{@"MODEL_BITS" : @4, @"NSG" : @2, @"EXP" : @0, @"GUSG" : @4, @"MDSG" : @8, @"HSPLIT" : @4,
-                               @"KV8" : @1, @"KS" : @64, @"BK8" : @1, @"QBK" : @32, @"DX" : @0x1301};
+    NSMutableDictionary* mac = @{@"MODEL_BITS" : @4, @"NSG" : @2, @"EXP" : @0, @"GUSG" : @4, @"MDSG" : @8, @"HSPLIT" : @4,
+                                    @"KV8" : @1, @"KS" : @64, @"BK8" : @1, @"QBK" : @32, @"DX" : @0x1301}.mutableCopy;
+    shape_macros(sh, mac);
+    opt.preprocessorMacros = mac;
     opt.languageVersion = MTLLanguageVersion3_2;
     opt.mathMode = MTLMathModeSafe;
     NSError* err = nil;
