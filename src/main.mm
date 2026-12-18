@@ -64,7 +64,7 @@ void page_in(Engine& e) {
 
 #ifndef ERYTH_NO_SERVER
 // server-rs (Rust, linked in by build.sh): `eryth server` (the OpenAI-compatible server, which runs this binary's
-// `serve` as its engine), --version and --help
+// `serve` as its engine), `eryth report`, --version and --help
 extern "C" int eryth_server_main(int argc, char** argv);
 #endif
 
@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
 #ifndef ERYTH_NO_SERVER
   {
     std::string a = argc > 1 ? argv[1] : "help";
-    if (a == "server" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
+    if (a == "server" || a == "report" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
       return eryth_server_main(argc, argv);
   }
 #endif
@@ -202,7 +202,7 @@ int main(int argc, char** argv) {
                            "  flags that override the preset: [--ctx N|auto] [--kv 8|16] [--spec K] [--mtp K] [--mtp-weights FILE|off]\n"
                            "  [--dflash DIR|off [--df K] [--draft auto]] [--nsg N] [--out FILE] [--dump-logits FILE]\n"
                            "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--exact-plain] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
-                           "  eryth presets [--model DIR] [--json] | eryth drafters --model DIR | eryth serve ... | eryth chip\n"
+                           "  eryth presets [--model DIR] [--json] | eryth drafters --model DIR | eryth serve ... | eryth chip | eryth report\n"
                            "  eryth tune --model DIR [autotune.py args]");
     rq.mtpw = mtpw; rq.dfdir = dfdir; rq.df = dfk; rq.draft_auto = dfauto; rq.draft_test = !draft_test.empty();
     rq.plain = !fastx; rq.rsplit = fastrs; rq.puniq = fastpu; rq.nonax = nonax;

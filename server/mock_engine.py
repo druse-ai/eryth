@@ -2,6 +2,7 @@
 """A fake eryth that speaks PROTOCOL.md, for testing the server without a GPU.
 
     mock_engine.py serve --model <dir with tokenizer.json> --ctx N
+    mock_engine.py presets ... | drafters ... | --model DIR --ids FILE ...   the command line (mock_cli.py)
 
 It keeps the live state and the snapshots as real token lists and enforces the protocol's rules (truncate only to
 a snapshot position or n_tokens, prefill past ctx fails), so a test can check that the server's prompt cache leaves
@@ -259,4 +260,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] != ["serve"]:
+        import mock_cli
+        mock_cli.main(sys.argv[1:])
+    else:
+        main()

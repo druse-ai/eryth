@@ -1,0 +1,71 @@
+{
+  "_doc": "The fields of `eryth report` and the server's GET /report (docs/report.md). A node is a type (str, int, num, bool, null; alternatives joined by |), an object with exactly these keys, a one-item list (an array of that node), {\"map\": node} (an object with any keys), or {\"any_of\": [node, ...]}. Changing it changes the report's version.",
+  "common": {
+    "report": "str",
+    "eryth": {"version": "str", "commit": "str|null", "install": "str"},
+    "machine": {
+      "model_id": "str|null",
+      "chip": "str|null",
+      "cpu_performance_cores": "int|null",
+      "cpu_efficiency_cores": "int|null",
+      "gpu_cores": "int|null",
+      "ram_gb": "num|null",
+      "macos": "str|null",
+      "wired_limit_mb": "int|null",
+      "power": "str|null",
+      "swap_used_mb": "num|null",
+      "thermal_start": "str|null",
+      "thermal_end": "str|null",
+      "gpu_busy_processes": ["str"],
+      "probe_errors": ["str"]
+    },
+    "model": {"any_of": ["null", {
+      "hf_repo": "str|null",
+      "revision": "str|null",
+      "model_type": "str|null",
+      "config_sha256": "str|null",
+      "bits": "int|null",
+      "group_size": "int|null",
+      "weights_gb": "num",
+      "mtp": {"found": "bool", "builtin": "bool", "file": "str|null", "sha256": "str|null"},
+      "dflash": {"found": "bool", "dir": "str|null", "config_sha256": "str|null", "sha256": "str|null"}
+    }]},
+    "presets": {"any_of": ["null", {
+      "default": "str",
+      "settings": {"map": "str|int|num|bool|null|obj|list"},
+      "all": {"map": {"map": "str|int|num|bool|null|obj|list"}}
+    }]}
+  },
+  "cli": {
+    "sweep": {
+      "skipped": "str|null",
+      "prompt": "str",
+      "prompt_sha256": "str",
+      "prompt_tokens": "int",
+      "gen": "int",
+      "repeats": "int",
+      "rule": "str",
+      "rows": [{
+        "mode": "str",
+        "args": ["str"],
+        "runs": "int",
+        "failed": "int",
+        "prefill_tps": {"any_of": ["null", {"median": "num", "min": "num", "max": "num"}]},
+        "decode_tps": {"any_of": ["null", {"median": "num", "min": "num", "max": "num"}]},
+        "acceptance": "num|null",
+        "tokens": "int|null",
+        "tokens_sha256": "str|null",
+        "same_tokens_every_run": "bool|null",
+        "matches_exact_plain": "bool|null",
+        "first_diff": "int|null",
+        "claims_exact": "bool|null",
+        "preset": "str|null",
+        "draft": "str|null",
+        "errors": ["str"]
+      }]
+    }
+  },
+  "server": {
+    "server": {"preset": "str|null", "settings": {"any_of": ["null", {"map": "str|int|num|bool|null|obj|list"}]}, "ctx": "int|null", "ready": "bool"}
+  }
+}

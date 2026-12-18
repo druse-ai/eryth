@@ -7,10 +7,13 @@ mod engine;
 mod glimmer;
 mod harness;
 mod py;
+mod report;
+mod report_sweep;
 mod server;
 
 use std::ffi::{c_char, c_int, CStr};
 
+pub use report::main as report_main;
 pub use server::main as server_main;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,17 +28,20 @@ The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
         [--exact-plain]                          no drafting (default: fast exact decoding with the drafter
                                                  weights found, same tokens as plain greedy decoding)
     eryth presets [--model DIR]                  what each preset means on this Mac, and why
+    eryth report [--model DIR] [--quick]         machine, build, model and a drafting-mode sweep as one JSON
+                                                 report, for bug and speed issues (docs/report.md)
     eryth drafters --model DIR [--with-dflash]   build the drafter weights from the upstream repos (~20% faster
                                                  decoding, identical output); eryth then finds them by itself
     eryth chip                                   this GPU's key for tune profiles
     eryth tune --model DIR                       per-chip launch tuning (source checkout: tools/autotune.py)
     eryth --version";
 
-/// Entry point for the commands the engine binary delegates: `server ...`, `--version`/`-V`,
+/// Entry point for the commands the engine binary delegates: `server ...`, `report ...`, `--version`/`-V`,
 /// `--help`/`-h`/`help` and no arguments. Returns the exit code.
 pub fn cli(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("server") => server::main(&args[1..], true),
+        Some("report") => report::main(&args[1..], true),
         Some("-V") | Some("--version") => {
             println!("eryth {VERSION}");
             0

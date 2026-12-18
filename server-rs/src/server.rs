@@ -1,7 +1,7 @@
 //! OpenAI-compatible chat server for the eryth Metal engine (it replaced the Python server of eryth 0.1).
 //!
-//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /props, GET /health (503 until
-//! the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
+//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /props, GET /report
+//! (docs/report.md), GET /health (503 until the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
 //! (protocol v1; its `info` says "stream": true or "protocol" >= 1); with a protocol v0 engine the whole answer is
 //! sent as deltas at the end and the stream metrics (`ttft_ms`, `stream_per_second`) are null, `engine_streamed`
 //! false. The 200 and SSE headers go out with the first generated token (or the final reply), so an error before
@@ -1475,6 +1475,8 @@ struct Http {
     keep_alive: Duration,
     /// BODY_BUDGET in steps of BODY_STEP
     budget: Arc<Semaphore>,
+    /// GET /report: the engine command (without `serve`) and the model dir
+    report: (Vec<String>, PathBuf),
 }
 
 impl Http {
@@ -1634,6 +1636,20 @@ impl Http {
                                 "draft_default": draft}),
                     )
                 }
+                "/report" => {
+                    // docs/report.md: the report without the sweep, plus the preset and settings this server runs
+                    let st = {
+                        let s = self.shared.status.lock().unwrap();
+                        let info = |k: &str| s.info.get(k).cloned().unwrap_or(Value::Null);
+                        json!({"preset": info("preset").as_str(), "settings": info("settings").as_object(),
+                               "ctx": s.ctx, "ready": s.ready})
+                    };
+                    let (engine, model) = self.report.clone();
+                    match tokio::task::spawn_blocking(move || crate::report::server_report(&engine, &model, st)).await {
+                        Ok(v) => send_json(200, &v),
+                        Err(e) => send_error(&ReqErr::internal(format!("report: {e}"))),
+                    }
+                }
                 "/test/last" | "/test/state" if self.test_hooks => {
                     send_json(200, &self.hook(&path[6..], Map::new()).await)
                 }
@@ -1699,7 +1715,7 @@ impl Http {
     }
 }
 
-fn default_engine(self_is_engine: bool) -> Vec<String> {
+pub(crate) fn default_engine(self_is_engine: bool) -> Vec<String> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("eryth"));
     if self_is_engine {
         return vec![exe.to_string_lossy().into_owned()];
@@ -1760,6 +1776,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         },
         None => default_engine(self_is_engine),
     };
+    let report = (cmd.clone(), PathBuf::from(&a.model));
     let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), a.engine_flags());
     let stats_log = match &a.stats_log {
         Some(p) => match std::fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -1834,6 +1851,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
             timeout: Duration::from_secs_f64(a.http_timeout),
             keep_alive: Duration::from_secs_f64(a.keep_alive),
             budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
+            report,
         });
         let slots = Arc::new(Semaphore::new(a.max_connections));
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
@@ -1879,88 +1897,5 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_lines_follow_flag_then_env_then_terminal() {
-        assert!(status_wanted(None, None, true));
-        assert!(!status_wanted(None, None, false));
-        assert!(!status_wanted(None, Some("0"), true));
-        assert!(status_wanted(None, Some("1"), false));
-        assert!(!status_wanted(None, Some("off"), true));
-        assert!(status_wanted(None, Some(""), true)); // empty: unset
-        assert!(status_wanted(Some(true), Some("0"), false));
-        assert!(!status_wanted(Some(false), Some("1"), true));
-    }
-
-    #[test]
-    fn request_line_format() {
-        let resp = json!({"usage": {"prompt_tokens": 16384}, "choices": [{"finish_reason": "stop"}],
-            "timings": {"cache_n": 16000, "prompt_n": 384, "prompt_per_second": 2803.4, "predicted_n": 128,
-                        "predicted_per_second": 208.24, "draft_n": 100, "draft_n_accepted": 71, "wall_ms": 4213.0}});
-        assert_eq!(
-            request_line(12, &resp, "mtp2"),
-            "#12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop · 4.2 s"
-        );
-        // fully cached, no drafting, stopped because the client left
-        let resp = json!({"usage": {"prompt_tokens": 39}, "choices": [{"finish_reason": "length"}],
-            "timings": {"cache_n": 39, "prompt_n": 0, "predicted_n": 7, "predicted_per_second": 50.0,
-                        "cancelled": "client", "wall_ms": 150.0}});
-        assert_eq!(request_line(3, &resp, ""), "#3 prompt 39 (cache 39) · decode 7 @ 50.0 t/s · client gone · 0.1 s");
-    }
-
-    struct Fake {
-        up: bool,
-        tries: usize,
-        works: bool,
-    }
-    impl EngineUp for Fake {
-        fn up(&self) -> bool {
-            self.up
-        }
-        fn restart(&mut self) -> Result<(), String> {
-            self.tries += 1;
-            self.up = self.works;
-            if self.works { Ok(()) } else { Err("no".into()) }
-        }
-    }
-    const PAUSES: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
-
-    #[test]
-    fn a_due_restart_comes_before_queued_jobs() {
-        let (tx, rx) = mpsc::channel();
-        for i in 0..100 {
-            tx.send(i).unwrap();
-        }
-        let mut e = Fake { up: false, tries: 0, works: true };
-        let mut retry = Some((Instant::now() - Duration::from_millis(1), PAUSES.0));
-        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(0));
-        assert_eq!((e.tries, e.up, retry), (1, true, None));
-    }
-
-    #[test]
-    fn jobs_are_taken_until_the_restart_is_due() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(7).unwrap();
-        let mut e = Fake { up: false, tries: 0, works: true };
-        let mut retry = None;
-        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(7));
-        assert_eq!(e.tries, 0);
-    }
-
-    #[test]
-    fn a_failed_restart_waits_twice_as_long() {
-        let (tx, rx) = mpsc::channel();
-        for i in 0..3 {
-            tx.send(i).unwrap();
-        }
-        let mut e = Fake { up: false, tries: 0, works: false };
-        let mut retry = Some((Instant::now() - Duration::from_millis(1), Duration::from_secs(40)));
-        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(0));
-        assert_eq!(e.tries, 1);
-        let (due, pause) = retry.unwrap();
-        assert_eq!(pause, PAUSES.1);
-        assert!(due > Instant::now() + Duration::from_secs(50));
-    }
-}
+#[path = "server_tests.rs"]
+mod tests;

@@ -1,0 +1,31 @@
+name: Bug
+description: wrong output, a crash, an error, or the server misbehaving
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please run `eryth report` and paste the file it writes below. Its sweep also checks that each mode's
+        greedy tokens match `--exact-plain` on a fixed public prompt (`--quick`: one round). It holds no path
+        under your home directory, no host name and no prompt of yours ([what it holds](https://github.com/druse-ai/eryth/blob/main/docs/report.md)).
+
+        ```
+        eryth report --model <snapshot dir> --quick
+        ```
+
+        If eryth crashes on startup, paste whatever `eryth report` printed, and the error.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran (command, or request to `eryth server`), what came out, and what you expected. Leave out anything private.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: eryth report
+      description: The JSON that `eryth report` printed (also in the eryth-report-*.json file it wrote).
+      render: json
+    validations:
+      required: true
