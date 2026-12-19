@@ -2,13 +2,13 @@
 
 Greedy and sampled generates draft by default when Meta's DFlash 2 drafter for Glimmer
 (`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`) is beside the model or given with `--dflash DIR`
-(`src/glimmer_draft.mm`, `src/glimmer_spec.mm`, `src/kernels_glimmer_draft.metal`). Each round drafts from the
-DFlash 2 drafter or from prompt lookup, and one multi-row pass of the target verifies the drafts. With
-`--fast-verify 0` the greedy output is plain greedy's by construction; the default on M5 and later verifies with
-tensor ops instead and is checked against the reference (below). The server drafts the same way for every request; each prefill enters
-its last 2,048 positions' features into the drafter's ring, and a generate ends with one plain pass over its last
-token (for the next logits and that token's features). A stale ring (after a sampled generate) costs acceptance,
-never output.
+(`src/glimmer_draft.mm`, `src/glimmer_spec.mm`, `src/kernels_glimmer_draft.metal`). Each round drafts from the DFlash
+2 drafter or from prompt lookup, and one multi-row pass of the target verifies the drafts. With `--fast-verify 0` the
+greedy output is plain greedy's by construction; the default on M5 and later verifies with tensor ops instead and is
+checked against the reference (Exactness in [muse-glimmer.md](muse-glimmer.md)). The server drafts the same way for
+every request; each prefill enters its last 2,048 positions' features into the drafter's ring, and a generate ends
+with one plain pass over its last token (for the next logits and that token's features). A stale ring (after a sampled
+generate) costs acceptance, never output.
 
 - **Drafter.** 5 layers (hidden 6,656, 32 q / 8 KV heads) with a dynamic 2-tap convolution around attention and
   around the MLP, attending without a causal mask over its block and a 2,048-position window of context. The
@@ -30,7 +30,7 @@ never output.
   the 1-row decode pass (passes of 2 to 5 rows use `g_mvn`, below), so drafted output is not identical to plain greedy
   by construction, and `info.settings.exact` is false. Round widths come from measured GPU times, so which kernel
   verifies a position, and so a near-tied greedy token, can differ between two runs. The default's greedy tokens are
-  checked against the reference (Exactness, below).
+  checked against the reference (Exactness in [muse-glimmer.md](muse-glimmer.md)).
 - **`--fast-verify 0`** (`eryth serve --fast-verify 0`; the only mode on GPUs without tensor ops): every verify row
   gets a 1-row decode pass's arithmetic, so drafted output is plain greedy's by construction. `g_mvn` runs `g_mv<1>`'s
   fma chain, group sums and simd_sum, each lane summing the same 16-value chunks of K in the same order as the
@@ -58,23 +58,44 @@ A verify pass at depth 2K on the M5 Max (`--verify-bench`, median GPU ms) with `
 34.6 for 4, 42.5 for 5, 51.4 for 6, 70.4 for 8 and 218 for 16 (about 8.7 ms a row); with `g_nx`, 44.6 for 6, 45.8
 for 8 and 50.5 for 16. A draft of 2 to 4 tokens takes 5.4 to 7.3 ms; a lookup round drafts nothing.
 
-M5 Max (Mac17,14, 40-core GPU, 128 GB, macOS 27.2), eryth `7178ac1`, greedy, 256 tokens, 3 repeats with the order
-rotated: median decode tokens/s [min-max]. Rows with model, drafter and prompt hashes, per-position acceptance,
-draft and verify times: [`bench/glimmer-dflash-m5max.jsonl`](bench/glimmer-dflash-m5max.jsonl)
-(`tools/glimmer_dflash_rows.py`).
+M5 Max (Mac17,14, 40-core GPU, 128 GB, macOS 27.2), eryth `84f7b21`, llama.cpp `79513e8fb` on the Q4_K GGUFs of
+the same weights and drafter ([muse-glimmer.md](muse-glimmer.md)), greedy, the same prompt ids for both engines, 256
+tokens, 3 repeats with the modes in rotated order. Each cell is the median decode tokens/s [min-max] of the runs
+rowguard did not mark contended (3 of 108 were, left out); the speedup is against eryth plain. llama.cpp's column is
+its fastest drafting mode at that length, of DFlash 2 alone and DFlash 2 with n-gram drafts, each with at most 7 or
+15 drafts. Rows with model, drafter and prompt hashes, per-position acceptance, draft and verify times and decode
+energy: [`bench/glimmer-dflash-m5max.jsonl`](bench/glimmer-dflash-m5max.jsonl); `tools/glimmer_dflash_bench.sh`
+runs it and `tools/glimmer_dflash_table.py` makes these tables.
 
-| prompt (tokens) | plain | DFlash | `--fast-verify` | tokens per round | first / second / third draft accepted |
-|---|---|---|---|---|---|
-| 2K (1,792) | 37.3 [37.3-37.4] | 97.5 [97.5-97.6] (2.61x) | 186.3 [186.3-186.3] (4.99x) | 5.00 / 11.59 | 100% / 100% / 100% |
-| 8K (7,936) | 37.2 [37.1-37.2] | 66.3 [66.2-66.3] (1.78x) | 66.3 [66.3-66.3] (1.78x) | 2.38 / 2.38 | 80% / 56% / 29% |
-| 16K (16,128) | 36.8 [36.8-36.8] | 69.1 [69.0-69.1] (1.88x) | 69.1 [69.1-69.3] (1.88x) | 2.55 / 2.58 | 82% / 65% / 50% |
-| 32K (32,512) | 36.2 [36.2-36.2] | 68.9 [68.8-68.9] (1.90x) | 69.1 [69.0-69.1] (1.91x) | 2.96 / 3.11 | 86% / 68% / 48% |
+| prompt (tokens) | plain | DFlash 2 alone, bit-identical | drafted, bit-identical (`--fast-verify 0`) | drafted (default) | llama.cpp plain | llama.cpp drafted (fastest) | tokens per round |
+|---|---|---|---|---|---|---|---|
+| 2K (1,792) | 37.2 [37.2-37.2] | 97.6 [97.6-97.6] (2.62x) | 97.6 [97.6-97.7] (2.62x) | 246.2 [246.2-246.3] (6.62x) | 34.2 [34.2-34.2] | 219.6 [219.4-219.7] (DFlash 2 + n-gram, n 15) | 15.00 |
+| 8K (7,936) | 36.9 [36.9-37.1] | 66.2 [66.1-66.3] (1.79x) | 103.7 [103.7-103.7] (2.81x) | 219.3 [219.3-219.3] (5.94x) | 33.5 [33.5-33.5] | 151.3 [151.2-151.3] (DFlash 2 + n-gram, n 7) | 11.09 |
+| 16K (16,128) | 36.6 [36.6-36.6] | 67.8 [67.0-69.4] (1.85x) | 88.5 [88.4-88.9] (2.42x) | 125.5 [125.4-125.6] (3.43x) | 32.6 [32.6-32.6] | 77.2 [77.2-77.2] (DFlash 2 + n-gram, n 7) | 5.31 |
+| 32K (32,512) | 36.0 [36.0-36.0] | 69.9 [68.6-69.9] (1.94x) | 81.5 [81.5-83.2] (2.27x) | 107.6 [107.6-107.6] (2.99x) | 31.3 [31.3-31.3] | 57.1 [57.1-57.1] (DFlash 2 + n-gram, n 7) | 5.00 |
 
-Every DFlash output is token-identical to the plain output of its repeat, and so was every `--fast-verify` one. Acceptance is DFlash's, over the rounds that drafted that position (first repeat). The 2K prompt's
-continuation repeats the prompt's text (246 of its 248 8-grams appear in it), so every draft is accepted: exact
-DFlash settles on 4 to 5 rows, where `g_mvn`'s cost per row rises, and `--fast-verify` drafts 15 a round.
-`tools/glimmer_dflash_bench.sh` runs the table. `--draft-test FILE` drafts from a token list instead (`FILE:wrong`
-makes one draft wrong every third round), which tests the verify path alone.
+Every bit-identical output (DFlash 2 alone and `--fast-verify 0`, 24 of 24) equals the plain output of its repeat.
+The default's equals it in 5 of the 11 uncontended runs: every one at 2K and 8K, none at 16K and 32K, where a
+near-tied token differs (Exactness in [muse-glimmer.md](muse-glimmer.md)). llama.cpp's drafted output equals its own plain output in 48 of 48, and eryth's
+plain output at 2K to 16K (36 of 36); at 32K both of llama.cpp's outputs differ from eryth's. The 2K prompt's
+continuation repeats the prompt's text (246 of its 248 8-grams appear in it), so every draft is accepted: bit-identical
+verify settles on 4 to 5 rows, where `g_mvn`'s cost per row rises, and tensor-op verify drafts 15 a round.
+
+Tokens per joule over the decode (decode tokens over decode energy, from SMC system power, `tools/power_log.py`; the
+whole machine, not the GPU alone). The SMC reading is an average it updates about once a second, so a cell marked *
+(a decode of about 3 s or less, under 4 updates) is rough. eryth waits for the GPU by polling on one CPU core
+(`QW_SPIN`, default 1, [design.md](design.md)), and its energy includes that core; neither engine raises the wired
+limit.
+
+| prompt | plain | DFlash 2 alone, bit-identical | drafted, bit-identical (`--fast-verify 0`) | drafted (default) | llama.cpp plain | llama.cpp drafted (fastest) |
+|---|---|---|---|---|---|---|
+| 2K | 0.25 [0.25-0.26] | 0.59 [0.57-0.63] | 0.60 [0.57-0.61] | 1.49 [1.33-1.77]* | 0.24 [0.24-0.25] | 1.97 [1.88-1.97]* |
+| 8K | 0.25 [0.24-0.25] | 0.40 [0.37-0.40] | 0.62 [0.58-0.69] | 1.41 [1.35-1.48]* | 0.23 [0.23-0.24] | 1.26 [1.14-1.30]* |
+| 16K | 0.25 [0.23-0.26] | 0.39 [0.38-0.41] | 0.54 [0.49-0.55] | 0.76 [0.70-0.79] | 0.23 [0.23-0.23] | 0.58 [0.57-0.59] |
+| 32K | 0.25 [0.24-0.25] | 0.41 [0.39-0.43] | 0.51 [0.50-0.54] | 0.62 [0.62-0.65] | 0.21 [0.21-0.22] | 0.40 [0.40-0.41] |
+
+`--draft-test FILE` drafts from a token list instead (`FILE:wrong` makes one draft wrong every third round), which
+tests the verify path alone.
 
 ### Sampled requests
 
@@ -110,11 +131,10 @@ median decode tokens/s [min-max]. Each seed samples a different text, so drafted
 
 Drafting, measured on the M5 Max at depth 2K or 8K (`--draft-test`, `GL_VPROF` / `GL_DPROF` profiles):
 
-- **`g_mvn` variants** (`--verify-bench`, before `g_mvn` followed the 1-row shape's 32 weights per lane: ms at 4 / 8 /
-  16 rows against 34.6 / 70.4 / 218): 4 weight rows per simdgroup 48 / 96 / 312 (register spills); one row per
-  simdgroup 40.6 / 104 / 549; codes as half, or 1, 4 or 8 simdgroups per threadgroup: no change; x copied to fp32
-  first 40.4 / 82.6 / 513; x staged in threadgroup memory 39.0 / 73.2 / 156 (slower where `g_mvn` runs, at 5 rows and
-  fewer).
+- **`g_mvn` variants** (`--verify-bench`, ms at 4 / 8 / 16 rows against 34.6 / 70.4 / 218): 4 weight rows per
+  simdgroup 48 / 96 / 312 (register spills); one row per simdgroup 40.6 / 104 / 549; codes as half, or 1, 4 or 8
+  simdgroups per threadgroup: no change; x copied to fp32 first 40.4 / 82.6 / 513; x staged in threadgroup memory 39.0
+  / 73.2 / 156 (slower where `g_mvn` runs, at 5 rows and fewer).
 - **`g_nx` shapes** (ms at 1 row, against 42.3; at 16 rows against 50.5): about 320, 2,560 or 5,120
   threadgroups a matrix 47.8, 42.5, 43.6; 8-token tiles 41.3 (8 rows at most); 128 weight rows x K steps of
   32 40.7, 52.1 at 16; K steps of 128 66.6. With the dequantization removed (a probe, wrong values) a pass takes

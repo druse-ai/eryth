@@ -31,7 +31,7 @@ M4 Max MacBook Pro (40-core GPU, 48 GB, macOS 26.6.2), 4-bit, greedy, 128 tokens
 ### Muse Glimmer 1.5 30B
 
 <!-- canon:glimmer -->
-Muse Glimmer 1.5 30B (Meta's INT4), M5 Max Mac Studio (40-core GPU, 128 GB), greedy, the same prompt ids for both engines, median of 3 rotated rounds (contended ones left out):
+Muse Glimmer 1.5 30B (Meta's INT4), M5 Max Mac Studio (40-core GPU, 128 GB), greedy, the same prompt ids for both engines, median of 3 rotated rounds (contended ones left out). Drafted rows: 256 tokens; llama.cpp's fastest of DFlash 2 alone or with n-gram drafts. The 2K prompt's continuation repeats its own text.
 
 | tok/s | 2K | 8K | 16K | 32K |
 |---|---|---|---|---|
@@ -39,10 +39,11 @@ Muse Glimmer 1.5 30B (Meta's INT4), M5 Max Mac Studio (40-core GPU, 128 GB), gre
 | llama.cpp Q4_K prefill | 734 | 725 | 706 | 666 |
 | eryth decode, plain | 37.3 | 37.1 | 36.7 | 36.0 |
 | llama.cpp decode | 34.2 | 33.6 | 32.6 | 31.3 |
-| eryth decode, DFlash (default) | 186.3 | 66.3 | 69.1 | 69.1 |
-| eryth decode, DFlash, bit-identical verify (`--fast-verify 0`) | 97.5 | 66.3 | 69.1 | 68.9 |
+| llama.cpp decode, drafted (fastest mode) | 219.6 | 151.3 | 77.2 | 57.1 |
+| eryth decode, drafted (default) | 246.2 | 219.3 | 125.5 | 107.6 |
+| eryth decode, drafted, bit-identical (`--fast-verify 0`) | 97.6 | 103.7 | 88.5 | 81.5 |
 
-llama.cpp's tokens equal eryth's in 10 of 10 runs; DFlash (default) output equals eryth's plain in 12 of 12; `--fast-verify 0` output equals eryth's plain in 12 of 12. The default verifies with tensor-op tiles (M5): 128 of 128 tokens with the reference, identical to plain by measurement, not by construction ([DFlash](docs/muse-glimmer-dflash.md)).
+llama.cpp's tokens equal eryth's in 10 of 10 runs; `--fast-verify 0` output equals eryth's plain in 12 of 12; the default's equals eryth's plain in 5 of 11. The default verifies with tensor ops (M5) and is checked against the reference ([drafting](docs/muse-glimmer-dflash.md)).
 <!-- /canon:glimmer -->
 
 ## Install
@@ -52,7 +53,7 @@ macOS 15+ on Apple Silicon:
 <!-- canon:install -->
 ```
 brew install druse-ai/tap/eryth     # or: uv tool install eryth / pip install eryth
-eryth drafters --model <snapshot dir>    # drafters: Qwen4 12-31%, Glimmer 1.8-2.6x faster decoding, identical output
+eryth drafters --model <snapshot dir>    # drafters: Qwen4 12-31% faster decoding, identical output; Glimmer 3.0-6.6x
 eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server (docs/server.md)
 ```
 <!-- /canon:install -->
