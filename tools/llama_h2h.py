@@ -107,6 +107,7 @@ def cmd_ids(a):
         post(url, {"prompt": ids[:1024], "n_predict": 8, "temperature": 0, "cache_prompt": False})
         r, wall = post(url, {"prompt": ids, "n_predict": a.gen, "temperature": 0, "top_k": 1, "cache_prompt": False,
                              "ignore_eos": True, "return_tokens": True})
+        t_reply = time.time()  # decoding ends just before the (non-streamed) reply: its window for energy
         try:
             rss = subprocess.run(["ps", "-o", "rss=", "-p", str(srv.pid)], capture_output=True, text=True).stdout.strip()
             peak = int(rss) / 1e6 if rss else 0
@@ -138,6 +139,7 @@ def cmd_ids(a):
            "ids": os.path.basename(a.ids), "prompt": len(ids), "gen": tm.get("predicted_n"), "ctx": ctx,
            "prefill_tps": round(tm["prompt_per_second"], 2), "prefill_s": round(tm["prompt_ms"] / 1e3, 3),
            "decode_tps": round(tm["predicted_per_second"], 3), "decode_s": round(tm["predicted_ms"] / 1e3, 3),
+           "decode_t0": round(t_reply - tm["predicted_ms"] / 1e3, 3), "decode_t1": round(t_reply, 3),
            "prompt_n_server": tm.get("prompt_n"), "client_wall_s": round(wall, 3),
            "client_tps_overall": round((len(ids) + (tm.get("predicted_n") or 0)) / wall, 2),
            "load_s": round(load_s, 1), "peak_rss_gb": round(peak, 2), **({"buffers_mib": bufs} if bufs else {}),

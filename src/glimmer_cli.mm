@@ -318,6 +318,10 @@ int glimmer_main(int argc, char** argv) {
     r.i("prompt", (long long)prompt.size()); r.i("gen", ndec);
     r.num("prefill_s", t1 - t0); r.num("prefill_tps", prompt.size() / (t1 - t0), "%.2f");
     r.num("decode_s", td1 - td0); r.num("decode_tps", ndec ? ndec / (td1 - td0) : 0.0, "%.3f");
+    {  // the decode window in Unix seconds, for energy from a power log (tools/power_log.py, glimmer_dflash_rows.py)
+      const double ep = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count() - now_s();
+      r.num("decode_t0", td0 + ep, "%.3f"); r.num("decode_t1", td1 + ep, "%.3f");
+    }
     r.num("decode_tps_after_warmup", warm_tps, "%.3f"); r.i("warm_skip_intervals", WARM + 1);
     r.num("ms_per_token", ndec ? 1e3 * (td1 - td0) / ndec : 0.0, "%.3f");
     r.num("gpu_ms_per_token", ndec ? 1e3 * gpu_s / ndec : 0.0, "%.3f");

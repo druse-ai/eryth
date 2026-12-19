@@ -15,11 +15,15 @@ dsha = {}
 for l in open(os.path.join(d, "drafter_sha256.txt")):
     h, p = l.split(None, 1); dsha[os.path.basename(p.strip())] = h
 rows = [json.loads(l) for l in open(os.path.join(d, "rows.jsonl"))]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import power_log  # noqa: E402
+plogs = sorted(f for f in os.listdir(d) if f.startswith("power_") and f.endswith(".jsonl"))
+plog_rows = [json.loads(l) for f in plogs for l in open(os.path.join(d, f)) if l.strip()]
 out = []
 for r in rows:
     name, rep, mode = r["tag"].split()
-    llama = mode.startswith("llama")
-    drafted = mode in ("dflash", "fast", "pld", "default") or llama
+    llama = mode.startswith("llama") or mode == "plain_llama"
+    drafted = mode in ("dflash", "fast", "pld", "default") or mode.startswith("llama")
     same = drafted and open(os.path.join(d, f"{name}_{rep}_plain.txt")).read() == open(os.path.join(d, f"{name}_{rep}_{mode}.txt")).read()
     o = {"kind": "glimmer-dflash", "prompt_set": "eryth-prompts-v1 (Glimmer tokenizer)", "prompt_ids": name, "repeat": int(rep[1:]),
          "mode": mode, "host": {k: man[k] for k in ("machine", "chip", "gpu_cores", "memory_gb", "macos", "macos_build")},
@@ -27,6 +31,11 @@ for r in rows:
          "eryth_commit": man.get("eryth_commit"), "model_sha256": man.get("model_sha256"), "drafter": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" if llama else "Muse-Glimmer-1.5-30B-INT4-assistant",
          "drafter_sha256": ({k: v for k, v in dsha.items() if k.endswith(".gguf")} if llama
                             else {k: v for k, v in dsha.items() if not k.endswith(".gguf")}) if drafted else None, "identical_to_plain": same if drafted else None, "row": r}
+    if plogs and "decode_t0" in r:  # POWER=1: decode energy from the power logs, tokens per joule
+        e = power_log.energy_rows(plog_rows, r["decode_t0"], r["decode_t1"])
+        n = r["decode_tps"] * r["decode_s"]
+        o["energy"] = {**e, "decode_tokens": round(n), "tokens_per_j": round(n / e["energy_j"], 4) if e["energy_j"] else None,
+                       "probe": "SMC system power (PSTR), tools/power_log.py"}
     out.append(o)
 with open(outp, "w") as f:
     for o in out: f.write(json.dumps(o) + "\n")

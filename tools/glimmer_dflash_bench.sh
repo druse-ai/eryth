@@ -17,6 +17,9 @@
 #   --dflash with no other flags (the CLI's defaults).
 #   ROWGUARD=1: every run under tools/rowguard.py (idle and thermal gates before it, foreign load during it; a refused
 #   start is retried 3 times), its verdict added to the run's row as "rowguard". PY: the Python for it [python3].
+#   LLAMA_PLAIN=1 (with LLAMA_BIN) adds "plain_llama": llama-server without drafting. POWER=1: tools/power_log.py
+#   logs system power over the bench into OUT_DIR/power_<start>.jsonl (fails closed: no reading, no bench), and
+#   glimmer_dflash_rows.py adds each run's decode energy and tokens per joule.
 # Writes OUT_DIR/{manifest.json, drafter_sha256.txt, rows.jsonl (one row per run, tag "<name> r<rep> plain|dflash"),
 # <name>_r<rep>_<mode>.txt}; prints a line per pair and exits 1 if a dflash or pld output differs from plain.
 set -euo pipefail
@@ -50,6 +53,7 @@ PYEOF2
 }
 llama_args() {  # llama<N> or llamang<N>: llama-server's drafting flags
   case $1 in
+    plain_llama) echo "" ;;
     llamang*) echo "-md $DF_GGUF --spec-type draft-dflash2,ngram-simple --spec-draft-n-max ${1#llamang} ${LLAMA_NG_ARGS:-}" ;;
     *) echo "-md $DF_GGUF --spec-type draft-dflash2 --spec-draft-n-max ${1#llama}" ;;
   esac
@@ -58,11 +62,18 @@ COMMIT=${ERYTH_COMMIT:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unkno
 first=$(echo "$NAMES" | awk '{print $1}')
 python3 "$ROOT/tools/glimmer_manifest.py" "$M" "$P/$first.txt" "$COMMIT" > "$OUT/manifest.json"
 shasum -a 256 "$DF"/*.safetensors "$DF/config.json" ${DF_GGUF:+"$DF_GGUF"} > "$OUT/drafter_sha256.txt"
+if [ "${POWER:-0}" = 1 ]; then
+  PL="$OUT/power_$(date +%s).jsonl"
+  "$PY" "$ROOT/tools/power_log.py" "$PL" --until-pid $$ &
+  sleep 2
+  if grep -q '"error"' "$PL" || ! grep -q '"power_w": [0-9]' "$PL"; then echo "POWER=1: no power reading ($PL)" >&2; exit 1; fi
+fi
 fail=0
 for r in $(seq "${R0:-1}" "$REPS"); do
   for n in $NAMES; do
     ms=(${BASE_MODES:-plain dflash}); [ "${FAST:-0}" = 1 ] && ms+=(fast); [ -n "${LLAMA_BIN:-}" ] && for k in ${LLAMA_N:-7 15}; do ms+=("llama$k"); done
     [ -n "${LLAMA_BIN:-}" ] && for k in ${LLAMA_NG:-}; do ms+=("llamang$k"); done
+    [ -n "${LLAMA_BIN:-}" ] && [ "${LLAMA_PLAIN:-0}" = 1 ] && ms+=(plain_llama)
     [ -n "${PLD:-}" ] && ms+=(pld)
     [ "${DEFAULT:-0}" = 1 ] && ms+=(default)
     for i in "${!ms[@]}"; do  # order rotated by repeat
@@ -72,7 +83,7 @@ for r in $(seq "${R0:-1}" "$REPS"); do
       [ "$mode" = fast ] && a=(--dflash "$DF" --df 15 --fast-verify 1 --pld 0)
       [ "$mode" = pld ] && a=(--dflash "$DF" --df 15 --fast-verify 0 --pld "$PLD")
       [ "$mode" = default ] && a=(--dflash "$DF")
-      if [ "${mode#llama}" != "$mode" ]; then
+      if [ "${mode#llama}" != "$mode" ] || [ "$mode" = plain_llama ]; then
         guarded "$PY" "$ROOT/tools/llama_h2h.py" ids --bin "$LLAMA_BIN" --gguf "$GGUF" --ids "$P/$n.txt" --gen "$GEN" \
           --ctx $(( $(wc -w < "$P/$n.txt") + GEN + 256 )) --out "$OUT/${n}_r${r}_$mode.txt" --results "$OUT/rows.jsonl" \
           --tag "$n r$r $mode" --extra "$(llama_args "$mode")" \
