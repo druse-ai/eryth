@@ -77,8 +77,10 @@ GPU, macOS 27.2, prefill matmuls as tensor ops); `tools/glimmer_exact_row.py` ma
 
 | machine | prompt (tokens) | greedy agreement | max logprob gap | top-20 abs dlogprob, mean / max | attention half rel. L2, mean / worst token | MLP half rel. L2, mean / worst token |
 |---|---|---|---|---|---|---|
-| M4 Max | 2K (1,792) | 128 / 128 | 0 | 0.061 / 1.38 | 5.7e-4 / 4.9e-3 (52 layers) | 2.8e-5 / 5.9e-3 (52 layers) |
-| M4 Max | 16K (16,128) | 128 / 128 | 0 | 0.075 / 1.30 | 6.0e-4 / 5.3e-3 (9 layers) | 2.7e-5 / 3.7e-3 (9 layers) |
+| M4 Max | 2K (1,792) | 128 / 128 | 0 | 0.069 / 2.34 | 5.7e-4 / 4.9e-3 (52 layers) | 2.8e-5 / 5.9e-3 (52 layers) |
+| M4 Max | 8K (7,936) | 128 / 128 | 0 | 0.069 / 1.75 | 5.9e-4 / 5.3e-3 (9 layers) | 2.7e-5 / 3.7e-3 (9 layers) |
+| M4 Max | 16K (16,128) | 128 / 128 | 0 | 0.073 / 1.08 | 6.0e-4 / 5.3e-3 (9 layers) | 2.7e-5 / 3.7e-3 (9 layers) |
+| M4 Max | 32K (32,512) | 127 / 128 | 0.026 | 0.079 / 1.07 | 6.3e-4 / 6.7e-3 (9 layers) | 2.7e-5 / 3.7e-3 (9 layers) |
 | M5 Max | 2K (1,792) | 128 / 128 | 0 | 0.076 / 1.49 | 5.7e-4 / 5.0e-3 (52 layers) | 2.7e-5 / 3.0e-3 (52 layers) |
 | M5 Max | 8K (7,936) | 128 / 128 | 0 | 0.080 / 3.49 | 5.9e-4 / 5.3e-3 (52 layers) | 2.7e-5 / 3.7e-3 (52 layers) |
 | M5 Max | 16K (16,128) | 128 / 128 | 0 | 0.077 / 2.57 | 6.1e-4 / 6.3e-3 (52 layers) | 2.8e-5 / 3.5e-3 (52 layers) |
@@ -86,7 +88,8 @@ GPU, macOS 27.2, prefill matmuls as tensor ops); `tools/glimmer_exact_row.py` ma
 
 Rows marked 9 layers check layers 0-3, 25-27, 50 and 51 (local and global layers at both ends and the middle). The
 MLP half is nearly bit-exact (median 0); the attention half carries the difference between fp32 and half/bf16 MMA
-inputs.
+inputs. On the M4 Max at 32K, eryth's 87th token is a near-tie: the reference's top logprob is 0.026 above that of
+eryth's token, and teacher-forced from eryth's token the next 41 agree.
 
 ## Speed
 
@@ -116,22 +119,22 @@ equal eryth's in every row.
 | 32K (32,512) | eryth | 768.7 (768.7-768.8) | 42.3 (42.3-42.3) | 36.0 (36.0-36.0) | 3 (1) |
 | 32K (32,512) | llama.cpp | 666.3 (666.2-666.4) | 48.8 (48.8-48.8) | 31.3 (31.3-31.3) | 3 (1) |
 
-M4 Max (Mac16,6, 40-core GPU, 48 GB, macOS 26.6.2), eryth df2326d, llama.cpp 79513e8fb. llama.cpp's tokens equal
+M4 Max (Mac16,6, 40-core GPU, 48 GB, macOS 26.6.2), eryth 7fde2d6, llama.cpp 79513e8fb. llama.cpp's tokens equal
 eryth's at 2K-16K; at 32K the first 86 do, and token 87 is the near-tie of the Exactness section.
 
 | prompt (tokens) | engine | prefill tok/s | time to first token, s | decode tok/s | rounds (contended) |
 |---|---|---|---|---|---|
-| 2K (1,792) | eryth | 241.8 (237.8-245.9) | 7.4 (7.3-7.5) | 23.9 (23.5-24.0) | 3 (0) |
-| 2K (1,792) | llama.cpp | 213.1 (209.6-216.5) | 8.4 (8.3-8.5) | 22.9 (22.7-23.0) | 3 (1) |
-| 8K (7,936) | eryth | 218.5 (218.5-218.8) | 36.3 (36.3-36.3) | 23.0 (22.9-23.2) | 3 (0) |
-| 8K (7,936) | llama.cpp | 195.1 (194.9-196.3) | 40.7 (40.4-40.7) | 21.9 (21.9-22.1) | 3 (0) |
-| 16K (16,128) | eryth | 209.8 (191.9-210.4) | 76.9 (76.6-84.1) | 22.7 (16.2-22.7) | 3 (0) |
-| 16K (16,128) | llama.cpp | 187.8 (160.2-188.5) | 85.9 (85.6-100.7) | 20.8 (14.7-21.5) | 3 (0) |
-| 32K (32,512) | eryth | 199.1 (199.0-199.1) | 163.3 (163.3-163.3) | 21.2 (21.1-21.4) | 3 (1) |
-| 32K (32,512) | llama.cpp | 177.7 (177.7-177.8) | 182.9 (182.9-183.0) | 18.9 (18.7-19.2) | 3 (0) |
+| 2K (1,792) | eryth | 244.7 (244.7-245.4) | 7.3 (7.3-7.3) | 24.2 (24.1-24.5) | 3 (0) |
+| 2K (1,792) | llama.cpp | 215.2 (209.0-216.5) | 8.3 (8.3-8.6) | 23.2 (23.1-23.3) | 3 (0) |
+| 8K (7,936) | eryth | 219.3 (219.0-220.3) | 36.2 (36.0-36.2) | 22.9 (22.7-22.9) | 3 (0) |
+| 8K (7,936) | llama.cpp | 194.9 (194.2-195.1) | 40.7 (40.7-40.9) | 22.2 (22.2-22.2) | 3 (0) |
+| 16K (16,128) | eryth | 211.7 (207.5-211.8) | 76.2 (76.2-77.7) | 22.5 (19.6-22.7) | 3 (0) |
+| 16K (16,128) | llama.cpp | 188.1 (187.4-188.5) | 85.8 (85.6-86.0) | 21.6 (21.6-21.7) | 3 (0) |
+| 32K (32,512) | eryth | 200.5 (200.5-200.8) | 162.2 (161.9-162.2) | 21.7 (20.9-21.8) | 3 (0) |
+| 32K (32,512) | llama.cpp | 173.1 (165.4-177.6) | 187.8 (183.0-196.5) | 14.3 (13.8-19.8) | 3 (0) |
 
-The M4 Max is a laptop: through every row its GPU ran at 102-107 C and both engines throttled (eryth's decode pass
-takes 30.8 ms cool at depth 2K, 32 tok/s).
+The M4 Max is a laptop: every row's GPU peaked at 101-107 C and both engines throttled (eryth's decode pass takes
+30.8 ms cool at depth 2K, 32 tok/s).
 
 ## DFlash drafting
 
