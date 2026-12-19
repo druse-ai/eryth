@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use crate::report_sweep as sweep;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 pub const REPORT: &str = "eryth-report-v1";
@@ -304,12 +304,14 @@ impl Scrub {
         Scrub { pairs, hosts }
     }
 
+    /// Each known path becomes a mark (`MARK` + its index + `MARK_END`, which no input keeps), then redact_paths()
+    /// writes each mark as its placeholder and every other path as `<path>`, then the host names go.
     pub fn text(&self, s: &str) -> String {
-        let mut s = s.to_string();
-        for (from, to) in &self.pairs {
-            s = replace_path(&s, from, to);
+        let mut s = s.replace([MARK, MARK_END], "\u{FFFD}");
+        for (i, (from, _)) in self.pairs.iter().enumerate() {
+            s = replace_path(&s, from, &format!("{MARK}{i}{MARK_END}"));
         }
-        let mut s = redact_paths(&s);
+        let mut s = redact_paths(&s, &self.pairs);
         for h in &self.hosts {
             s = replace_word(&s, h, "<host>");
         }
@@ -339,6 +341,51 @@ fn name_char(c: char) -> bool {
     c.is_alphanumeric() || "._-+@%~".contains(c)
 }
 
+/// a character inside a path: a name character or '/'
+fn path_char(c: char) -> bool {
+    name_char(c) || c == '/'
+}
+
+/// a known path's mark in Scrub::text: private-use characters, taken out of the input first
+const MARK: char = '\u{E000}';
+const MARK_END: char = '\u{E001}';
+
+/// where a Mac's absolute paths start: one of these is a path whatever comes before it ("x/Users/me")
+const ROOTS: [&str; 5] = ["/Users/", "/Volumes/", "/private/", "/var/folders/", "/Library/"];
+
+/// a character that ends a path: a space, a quote (ASCII or Unicode, as in macOS's “/a/b”) or `,;)]}>`
+fn path_end(c: char) -> bool {
+    c.is_whitespace() || "\"'`,;)]}>«»‹›「」『』".contains(c) || ('\u{2018}'..='\u{201F}').contains(&c)
+}
+
+/// Whether an absolute path starts at `rest`, after `out` (the text before it, as written so far): a '/' (or a run
+/// of them, as in file:///a) or a `~/` or `~user/` that follows anything but a path character (or the start), then
+/// a name character; or one of ROOTS after anything. Only the `//` of an http or https URL is not a path.
+fn path_starts(out: &str, rest: &str) -> bool {
+    if ROOTS.iter().any(|r| rest.starts_with(r)) {
+        return true;
+    }
+    if out.chars().next_back().is_some_and(path_char) {
+        return false;
+    }
+    let lead = if rest.starts_with('~') {
+        let user = rest[1..].find(|c: char| !name_char(c) || c == '~').map_or(rest.len(), |n| n + 1);
+        if !rest[user..].starts_with('/') {
+            return false;
+        }
+        user + 1
+    } else {
+        let n = rest.len() - rest.trim_start_matches('/').len();
+        let tail: String = out.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+        let tail = tail.to_ascii_lowercase();
+        if n == 0 || (n == 2 && (tail.ends_with("http:") || tail.ends_with("https:"))) {
+            return false;
+        }
+        n
+    };
+    rest[lead..].chars().next().is_some_and(name_char)
+}
+
 /// `from` (an absolute path) replaced by `to` wherever it is not the start of a longer name ("/a/b" in "/a/bc")
 fn replace_path(s: &str, from: &str, to: &str) -> String {
     let (mut out, mut i) = (String::with_capacity(s.len()), 0);
@@ -352,37 +399,41 @@ fn replace_path(s: &str, from: &str, to: &str) -> String {
     out
 }
 
-/// Every absolute path left becomes `<path>`: a '/' that starts a word (after the start, a space, a quote or one of
-/// `=([{,;:`) and is followed by a name character, up to the next space, quote or `,;)]}`. A word after a space
+/// Writes each known path's mark as its placeholder (with the rest of the path after it: `<model>/config.json`) and
+/// every other absolute path (path_starts()) as `<path>`, up to the next path_end() character. A word after a space
 /// that still holds a '/' is taken as part of the path ("/Volumes/My Disk/x"); a last component with a space in it
 /// keeps the words after the space.
-fn redact_paths(s: &str) -> String {
-    let opens = |c: Option<char>| c.map_or(true, |c| c.is_whitespace() || "\"'`=([{,;:".contains(c));
-    let ends = |c: char| c.is_whitespace() || "\"'`,;)]}".contains(c);
+fn redact_paths(s: &str, pairs: &[(String, String)]) -> String {
     let (mut out, mut rest) = (String::with_capacity(s.len()), s);
-    let mut prev: Option<char> = None;
     while let Some(c) = rest.chars().next() {
-        let starts = c == '/' && opens(prev) && rest[1..].chars().next().is_some_and(name_char);
-        if !starts {
+        if c == MARK {
+            let close = rest.find(MARK_END).expect("a mark is closed");
+            let i: usize = rest[MARK.len_utf8()..close].parse().expect("a mark holds its index");
+            out.push_str(&pairs[i].1);
+            rest = &rest[close + MARK_END.len_utf8()..];
+            let sub = rest.find(|c: char| !path_char(c)).unwrap_or(rest.len());
+            out.push_str(&rest[..sub]);
+            rest = &rest[sub..];
+            continue;
+        }
+        if !path_starts(&out, rest) {
             out.push(c);
-            prev = Some(c);
             rest = &rest[c.len_utf8()..];
             continue;
         }
-        let mut end = rest.find(ends).unwrap_or(rest.len());
+        let mut end = rest.find(path_end).unwrap_or(rest.len());
         // "/Volumes/My Disk/x": the next word holds a '/', so it is still the path
         loop {
             let after = &rest[end..];
             let Some(sp) = after.chars().next().filter(|c| *c == ' ') else { break };
             let word = &after[sp.len_utf8()..];
-            let w = word.find(ends).unwrap_or(word.len());
+            let w = word.find(path_end).unwrap_or(word.len());
             if w == 0 || !word[..w].contains('/') {
                 break;
             }
             end += sp.len_utf8() + w;
         }
         out.push_str("<path>");
-        prev = Some('>');
         rest = &rest[end..];
     }
     out
@@ -402,23 +453,27 @@ unsafe fn home_of_uid() -> Option<String> {
     (!pw.is_null() && !(*pw).pw_dir.is_null()).then(|| CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned())
 }
 
-/// `word` replaced where it is not part of a longer name (letters, digits, '-', '_' around it), case ignored
+/// `word` replaced where it is not part of a longer name (letters, digits, '-', '_' around it), case ignored.
+/// Compared character by character in `s` itself: lowercasing can change a text's byte length (the Kelvin sign).
 fn replace_word(s: &str, word: &str, to: &str) -> String {
-    let (ls, lw) = (s.to_lowercase(), word.to_lowercase());
-    if ls.len() != s.len() || lw.is_empty() {
-        return s.replace(word, to);
+    if word.is_empty() {
+        return s.to_string();
     }
     let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_');
-    let (mut out, mut i) = (String::new(), 0);
-    while let Some(j) = ls[i..].find(&lw).map(|j| j + i) {
-        let k = j + lw.len();
-        if !part(s[..j].chars().last()) && !part(s[k..].chars().next()) {
-            out.push_str(&s[i..j]);
-            out.push_str(to);
-        } else {
-            out.push_str(&s[i..k]);
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let (mut out, mut i, mut j) = (String::with_capacity(s.len()), 0, 0);
+    while let Some(c) = s[j..].chars().next() {
+        let mut m = s[j..].chars();
+        if word.chars().all(|w| m.next().is_some_and(|c| same(c, w))) {
+            let k = s.len() - m.as_str().len();
+            if !part(s[..j].chars().next_back()) && !part(s[k..].chars().next()) {
+                out.push_str(&s[i..j]);
+                out.push_str(to);
+                (i, j) = (k, k);
+                continue;
+            }
         }
-        i = k;
+        j += c.len_utf8();
     }
     out.push_str(&s[i..]);
     out
@@ -578,6 +633,19 @@ fn model_section(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut 
     cached(&CACHE, (model.to_path_buf(), mtp_builtin), errs, |errs| model_uncached(engine, model, mtp_builtin, errs))
 }
 
+/// the size of the model's *.safetensors files; an error names the file (by name only)
+fn weights_bytes(model: &Path) -> Result<u64, String> {
+    let mut bytes = 0u64;
+    for e in std::fs::read_dir(model).map_err(|e| format!("model: list the weights: {e}"))? {
+        let e = e.map_err(|e| format!("model: list the weights: {e}"))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".safetensors") {
+            bytes += std::fs::metadata(e.path()).map_err(|err| format!("model: size of {name}: {err}"))?.len();
+        }
+    }
+    Ok(bytes)
+}
+
 fn model_uncached(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut Vec<String>) -> (Value, Drafters) {
     let (hf_repo, revision) = hf_name(model);
     let cfg = std::fs::read(model.join("config.json"));
@@ -586,12 +654,11 @@ fn model_uncached(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut
         errs.push("model: config.json is missing or not JSON".into());
     }
     let q = |k: &str| cfg_v.get("quantization").and_then(|q| q.get(k)).and_then(Value::as_i64);
-    let mut bytes = 0u64;
-    for e in std::fs::read_dir(model).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().ends_with(".safetensors") {
-            bytes += std::fs::metadata(e.path()).map(|m| m.len()).unwrap_or(0);
-        }
-    }
+    let weights_gb = weights_bytes(model).map(|b| (b as f64 / 1e8).round() / 10.0).map_err(|e| errs.push(e)).ok();
+    let config_sha256 = match &cfg {
+        Ok(b) => sha256_hex(&b[..]).map_err(|e| errs.push(format!("model: sha256 of config.json: {e}"))).ok(),
+        Err(_) => None,
+    };
     let (mtp, df) = match drafter_paths(engine, model) {
         Ok(x) => x,
         Err(e) => {
@@ -614,9 +681,8 @@ fn model_uncached(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut
         "sha256": df.as_deref().and_then(|d| hash(&d.join("model.safetensors"), errs))});
     let v = json!({"hf_repo": hf_repo, "revision": revision,
         "model_type": cfg_v.get("model_type").and_then(Value::as_str),
-        "config_sha256": cfg.ok().map(|b| sha256_hex(&b[..]).unwrap_or_default()),
-        "bits": q("bits"), "group_size": q("group_size"),
-        "weights_gb": (bytes as f64 / 1e8).round() / 10.0, "mtp": mtp_v, "dflash": df_v});
+        "config_sha256": config_sha256, "bits": q("bits"), "group_size": q("group_size"),
+        "weights_gb": weights_gb, "mtp": mtp_v, "dflash": df_v});
     (v, (mtp, df))
 }
 
@@ -713,12 +779,22 @@ pub fn finish(
     v
 }
 
+/// the right to make a report: None while another one is being made. A report that panicked leaves the lock
+/// poisoned; it holds no data, so the next report goes ahead.
+fn one_report(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match lock.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// The server's GET /report: (HTTP status, body). collect() plus what the running engine reported (protocol.md
 /// `info`). One report at a time (each takes over a second, most of it the GPU sample): a request that comes while
 /// one is being made gets 503.
 pub fn server_report(engine: &[String], model: &Path, status: Value) -> (u16, Value) {
     static ONE: Mutex<()> = Mutex::new(());
-    let Ok(_one) = ONE.try_lock() else {
+    let Some(_one) = one_report(&ONE) else {
         let message = "a report is being made: try again in a few seconds";
         return (503, json!({"error": {"code": 503, "message": message, "type": "unavailable_error"}}));
     };
@@ -852,8 +928,26 @@ mod tests {
         let spaced = "dflash: malformed /Volumes/Secret Disk/eryth-cache/config.json: bad";
         assert_eq!(s.text(spaced), "dflash: malformed <path> bad");
         assert_eq!(s.text("cfg=/etc/x:/opt/y"), "cfg=<path>");
-        // not paths: a ratio, units, an HF repo, a URL, the placeholders' own slashes
-        let keep = "accepted / drafted, tok/s, mlx-community/Qwen4, https://huggingface.co/x, ~/a, <model>/b, 1/2";
+        // whatever comes before it: macOS's curly quotes, a file URL, NSError's user info, the start, ~ forms
+        assert_eq!(s.text("The file \u{201c}/Volumes/S/x\u{201d} couldn\u{2019}t be opened"),
+                   "The file \u{201c}<path>\u{201d} couldn\u{2019}t be opened");
+        assert_eq!(s.text("url file:///Volumes/S/m/ and FILE://localhost/a"), "url file:<path> and FILE:<path>");
+        let info = "UserInfo={NSFilePath=/q/r, NSURL=file:///q/}";
+        assert_eq!(s.text(info), "UserInfo={NSFilePath=<path>, NSURL=file:<path>}");
+        assert_eq!(s.text("/q/r: gone"), "<path> gone");
+        let quoted = "\u{ab}/q\u{bb} <\u{2039}/q\u{203a}> |/q";
+        assert_eq!(s.text(quoted), "\u{ab}<path>\u{bb} <\u{2039}<path>\u{203a}> |<path>");
+        assert_eq!(s.text("a *//q"), "a *<path>");
+        assert_eq!(s.text("~/S/x, ~bob/x and \u{2018}~/y\u{2019}"), "<path>, <path> and \u{2018}<path>\u{2019}");
+        assert_eq!(s.text("dir a/Users/bob/x, b/Volumes/S; c/private/t"), "dir a<path>, b<path>; c<path>");
+        // a mark in the input is not taken for one of the scrubber's
+        assert_eq!(s.text("\u{e000}0\u{e001}/x"), "\u{fffd}0\u{fffd}<path>");
+        // the placeholders keep the rest of their path; text that only looks like one does not
+        assert_eq!(s.text("/h/me/a/b.json, /Volumes/D/m"), "~/a/b.json, <model>");
+        assert_eq!(s.text("~/a, <model>/b"), "<path>, <model><path>");
+        // not paths: a ratio, units, an HF repo, web URLs, a fraction, a tilde before a number, a comment
+        let keep = "accepted / drafted, tok/s, mlx-community/Qwen4, https://huggingface.co/x, HTTP://a.b/c, 1/2, \
+                    ~5 tok/s, // note, a//b";
         assert_eq!(s.text(keep), keep);
         let hosts = "on box.local, box1 and BOX1, not box12 or my-box1";
         assert_eq!(s.text(hosts), "on <host>, <host> and <host>, not box12 or my-box1");
@@ -863,6 +957,43 @@ mod tests {
         assert_eq!(host_names("k9"), Vec::<String>::new());
         assert_eq!(host_names("abc.local"), ["abc.local"]);
         assert_eq!(host_names("Desk-2.local"), ["Desk-2.local", "Desk-2"]);
+    }
+
+    #[test]
+    fn host_names_are_matched_without_byte_offsets() {
+        // lowercasing changes these characters' lengths: the Kelvin sign (3 bytes -> 1), dotted I (2 -> 3)
+        let s = "\u{212A} studio \u{130}\u{23A}";
+        assert_eq!(replace_word(s, "studio", "<host>"), "\u{212A} <host> \u{130}\u{23A}");
+        assert_eq!(replace_word("\u{130}STUDIO.local x", "studio", "<host>"), "\u{130}STUDIO.local x");
+        assert_eq!(replace_word("a Studio, studio2", "studio", "<host>"), "a <host>, studio2");
+    }
+
+    #[test]
+    fn a_panicked_report_does_not_block_the_next() {
+        let lock = Mutex::new(());
+        let held = one_report(&lock).unwrap();
+        assert!(one_report(&lock).is_none(), "busy while one is being made");
+        drop(held);
+        let _ = std::thread::scope(|sc| sc.spawn(|| {
+            let _g = one_report(&lock).unwrap();
+            panic!("a report that fails");
+        }).join());
+        assert!(lock.is_poisoned());
+        assert!(one_report(&lock).is_some(), "poisoned is not busy");
+    }
+
+    #[test]
+    fn a_failed_size_is_an_error() {
+        let d = std::env::temp_dir().join(format!("eryth-size-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.safetensors"), [0u8; 10]).unwrap();
+        std::fs::write(d.join("b.json"), [0u8; 99]).unwrap();
+        assert_eq!(weights_bytes(&d), Ok(10));
+        std::os::unix::fs::symlink(d.join("gone"), d.join("c.safetensors")).unwrap();
+        let e = weights_bytes(&d).unwrap_err();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(e.starts_with("model: size of c.safetensors: "), "{e}");
+        assert!(weights_bytes(&d).unwrap_err().starts_with("model: list the weights: "));
     }
 
     #[test]

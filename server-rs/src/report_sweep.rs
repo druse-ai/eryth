@@ -1,10 +1,10 @@
 //! The sweep of `eryth report`: each drafting mode on the eryth-prompts-v1 2K prompt, greedy, 128 tokens, one
-//! engine process per run. One untimed warm-up run of `--exact-plain` comes first, so the model's weights are in the
-//! page cache before the first timed run. Round k runs the modes in their order starting at mode k (rotated,
-//! interleaved), so no mode always runs first or after the same neighbour. Per mode: median, min and max of prefill
-//! and decode tok/s over the runs that worked, acceptance (accepted / drafted drafts, all runs), and the tokens compared with
-//! `--exact-plain`'s of the same round. Only the fields below are read from a run's result row (it also names the
-//! host): a row without them, or with another type, is a failed run.
+//! engine process per run. Untimed warm-up runs come first, one per set of weights the modes read (WARMUPS), so
+//! they are in the page cache before the first timed run. Round k runs the modes in their order starting at mode k
+//! (rotated, interleaved), so no mode always runs first or after the same neighbour. Per mode: median, min and max
+//! of prefill and decode tok/s over the runs that worked, acceptance (accepted / drafted drafts, all runs), and the
+//! tokens compared with `--exact-plain`'s of the same round. Only the fields below are read from a run's result row
+//! (it also names the host): a row without them, or with another type, is a failed run.
 
 use crate::report::{sha256_hex, PROMPT_IDS, PROMPT_SHA256};
 use serde::Deserialize;
@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 pub const GEN: usize = 128;
 const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
-const RULE: &str = "one untimed warm-up run of --exact-plain first; per mode: median, min and max over the runs that \
+const RULE: &str = "one untimed warm-up run per set of weights first (--exact-plain, --mtp 1, --dflash: the ones \
+                    found); per mode: median, min and max over the runs that \
                     worked; round k runs the modes starting at mode k; tokens compared with --exact-plain of the same \
                     round (null for --exact-plain itself)";
 
@@ -32,6 +33,9 @@ struct RunSettings {
     draft: String,
     exact: bool,
 }
+
+/// the modes that read each set of weights first: the model, the MTP head, the DFlash drafter
+const WARMUPS: [&str; 3] = ["--exact-plain", "--mtp 1", "--dflash"];
 
 struct Mode {
     name: String,
@@ -168,8 +172,13 @@ pub fn run_sweep(engine: &[String], model: &Path, mtp: bool, dflash: Option<&Pat
     let ms = modes(mtp, dflash);
     let n = ms.len();
     let mut runs: Vec<Vec<Result<Run, String>>> = (0..n).map(|_| Vec::new()).collect();
-    eprintln!("[eryth report] warm-up run (untimed): {}", ms[0].name);
-    let _ = one_run(engine, model, &ids, &ms[0], &tmp.0.join("tok-warmup.txt"));
+    // a failed warm-up is in its mode's errors, not in its runs
+    let mut warm_errs: Vec<Option<String>> = vec![None; n];
+    for (k, m) in ms.iter().enumerate().filter(|(_, m)| WARMUPS.contains(&m.name.as_str())) {
+        eprintln!("[eryth report] warm-up run (untimed): {}", m.name);
+        let out = tmp.0.join(format!("tok-warmup-{k}.txt"));
+        warm_errs[k] = one_run(engine, model, &ids, m, &out).err().map(|e| format!("warm-up: {e}"));
+    }
     for round in 0..repeats {
         for i in 0..n {
             let k = (i + round) % n;
@@ -179,8 +188,18 @@ pub fn run_sweep(engine: &[String], model: &Path, mtp: bool, dflash: Option<&Pat
         }
     }
     let plain: Vec<Option<Vec<i64>>> = runs[0].iter().map(|r| r.as_ref().ok().map(|r| r.tokens.clone())).collect();
-    let rows: Vec<Value> =
-        ms.iter().zip(&runs).enumerate().map(|(i, (m, r))| summarize(m, r, (i > 0).then_some(&plain[..]))).collect();
+    let rows: Vec<Value> = ms
+        .iter()
+        .zip(&runs)
+        .enumerate()
+        .map(|(i, (m, r))| {
+            let mut row = summarize(m, r, (i > 0).then_some(&plain[..]));
+            if let (Some(e), Some(errs)) = (&warm_errs[i], row["errors"].as_array_mut()) {
+                errs.insert(0, json!(e));
+            }
+            row
+        })
+        .collect();
     let mut v = skipped("");
     v["skipped"] = Value::Null;
     v["repeats"] = json!(repeats);
@@ -224,6 +243,9 @@ mod tests {
         let all = modes(true, Some(Path::new("/d")));
         assert_eq!(names(all), ["--exact-plain", "default", "--mtp 1", "--mtp 2", "--mtp 3", "--dflash", "--draft auto"]);
         assert_eq!(modes(false, Some(Path::new("/d")))[2].shown, ["--dflash", "<dflash>"]);
+        let warmed = |m: Vec<Mode>| m.into_iter().map(|m| m.name).filter(|n| WARMUPS.contains(&n.as_str())).count();
+        assert_eq!((warmed(modes(false, None)), warmed(modes(true, None)), warmed(modes(true, Some(Path::new("/d"))))),
+                   (1, 2, 3), "every warm-up names a mode");
     }
 
     #[test]

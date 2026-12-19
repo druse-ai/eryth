@@ -14,9 +14,11 @@ Environment:
   MOCK_DIFF_MODE=MODE   this mode's tokens differ from --exact-plain's at index 5
   MOCK_BAD_ROW=MODE     this mode's row has decode_tps as a string (the report must refuse the row)
   MOCK_FAIL_MODE=MODE   this mode exits 1 with an error that names the model dir
+  MOCK_FAIL_ONCE=MODE   this mode's first run (its warm-up) exits 1
   MOCK_FAIL_PATHS=MODE  this mode exits 1, its last two stderr lines naming every path it knows (the model dir, the
                         DFlash config, the MTP head, $ERYTH_CACHE, the --ids file, $TMPDIR, $HOME, the
-                        MOCK_OTHER_PATH file) and the host name
+                        MOCK_OTHER_PATH file) and the host name; the MOCK_OTHER_PATH file also as macOS error text
+                        names it (curly quotes, a file:// URL, NSFilePath), and ~ and ~user paths
   MOCK_DRAFTERS_FAIL=FILE  while FILE exists, `drafters --list` exits 1 with an error that names the model dir
 """
 import hashlib
@@ -79,13 +81,23 @@ def generate(args):
     if os.environ.get("MOCK_FAIL_MODE") == mode:
         print(f"eryth: cannot open {model}/model.safetensors", file=sys.stderr)
         sys.exit(1)
+    if os.environ.get("MOCK_FAIL_ONCE") == mode and os.environ.get("MOCK_LOG"):
+        with open(os.environ["MOCK_LOG"]) as f:
+            if f.read().split("\n").count(mode) == 1:
+                print("eryth: warm-up failed", file=sys.stderr)
+                sys.exit(1)
     if os.environ.get("MOCK_FAIL_PATHS") == mode:
         env = os.environ.get
         df = val("--dflash") if "--dflash" in args else found(model)[1]
+        other = env("MOCK_OTHER_PATH")
         print(f"eryth: dflash: malformed {df}/config.json (model {model}/config.json, head {found(model)[0]}, "
               f"cache {env('ERYTH_CACHE')}/x.json)", file=sys.stderr)
         print(f"eryth: on {socket.gethostname()}: ids {val('--ids')}, temp {env('TMPDIR')}/eryth-x.txt, "
-              f"log {env('HOME')}/.eryth.log, see {env('MOCK_OTHER_PATH')}", file=sys.stderr)
+              f"log {env('HOME')}/.eryth.log, see {other}; "
+              f"The file \u201c{other}\u201d couldn\u2019t be opened. "
+              f"UserInfo={{NSFilePath={other}, NSURL=file://{os.path.dirname(other)}/}}"
+              f" prefs ~/.{os.path.basename(os.path.dirname(os.path.dirname(other)))}rc ~{env('USER')}/Library/x",
+              file=sys.stderr)
         sys.exit(1)
     with open(val("--ids"), "rb") as f:
         seed = hashlib.sha256(f.read()).digest()

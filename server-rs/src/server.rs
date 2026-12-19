@@ -8,8 +8,8 @@
 //! that is a plain JSON error with its status.
 //!
 //! The server owns the chat template, tokenization, reasoning/tool-call parsing and the prompt cache; the engine
-//! (docs/protocol.md) only sees token ids. Requests run one at a time, in arrival order, on one worker thread
-//! that owns the engine; HTTP runs on a single-threaded tokio runtime and hands each request to the worker over
+//! (docs/protocol.md) only sees token ids. Generation requests run one at a time, in arrival order, on one worker
+//! thread that owns the engine; HTTP runs on a single-threaded tokio runtime and hands each request to the worker over
 //! a channel, with a per-request reply channel (the seam for token streaming).
 //! Replies carry llama-server-style `timings` (prompt_n = tokens prefilled for this request, prompt_ms,
 //! predicted_n, predicted_ms, cache_n) measured by the engine around GPU work, plus server-side extras

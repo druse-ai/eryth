@@ -26,7 +26,7 @@
       "config_sha256": "str|null",
       "bits": "int|null",
       "group_size": "int|null",
-      "weights_gb": "num",
+      "weights_gb": "num|null",
       "mtp": {"found": "bool", "builtin": "bool", "file": "str|null", "sha256": "str|null"},
       "dflash": {"found": "bool", "dir": "str|null", "config_sha256": "str|null", "sha256": "str|null"}
     }]},

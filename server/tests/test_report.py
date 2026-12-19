@@ -3,15 +3,16 @@
 Checks the JSON against docs/report-schema.json (every key, no extra ones, every type), the sweep's order and
 token comparison, that a malformed engine row is refused, that a failed probe gives null, the server's /report
 cache and its one-at-a-time limit, and that nothing private leaks: no home directory (the real one, or the one the
-report runs under), no model, drafter, cache or temp path, no other absolute path, no host name, no user name.
-The model, drafters, cache, temp dir and home dir live under /private/tmp in a dir named for MARKER, outside
-/Users, so only the report's own scrubbing can hide them.
+report runs under), no model, drafter, cache or temp path, no host name, no user name, and none of the roots
+absolute paths start with here (LEAKS). The model, drafters, cache, temp dir and home dir live under /private/tmp in
+a dir named for MARKER, outside /Users, so only the report's own scrubbing can hide them. The leak check does not
+share the scrubber's rule for where a path starts: it looks for those names anywhere in the text.
 ERYTH_BIN: the eryth binary (default ../../build/eryth).
 """
 import hashlib
 import json
 import os
-import re
+import pwd
 import shutil
 import socket
 import subprocess
@@ -31,9 +32,10 @@ SCHEMA = json.loads((SERVER.parent / "docs" / "report-schema.json").read_text())
 MOCK = f"{sys.executable} {SERVER / 'mock_engine.py'}"
 MODES = ["--exact-plain", "default", "--mtp 1", "--mtp 2", "--mtp 3", "--dflash", "--draft auto"]
 TYPES = {"str": str, "bool": bool, "null": type(None), "obj": dict, "list": list}
+WARMUPS = ["--exact-plain", "--mtp 1", "--dflash"]
 MARKER = "SecretDrive"
-# an absolute path: a '/' that starts a word and is followed by a name character (as the report's own rule)
-ABS_PATH = re.compile(r"""(?:^|[\s"'`=(\[{,;:])/[\w.+@%~-]""")
+# where the absolute paths of a Mac start: none may appear anywhere in a report
+LEAKS = ("/Volumes/", "/private/", "/Users/", "/var/folders/", "/tmp/")
 
 
 def check(node, v, where="$"):
@@ -74,6 +76,7 @@ def private_terms(*dirs):
     """What must not appear in a report: home dirs, these dirs, the user and the host names."""
     terms = {str(Path.home()), os.path.realpath(Path.home()), "/Users/" + os.environ.get("USER", "?")}
     terms |= {str(d) for d in dirs} | {os.path.realpath(d) for d in dirs}
+    terms |= {os.environ.get("USER", ""), pwd.getpwuid(os.getuid()).pw_name}
     host = socket.gethostname()
     terms |= {host, host.split(".")[0]}
     for k in ("ComputerName", "LocalHostName", "HostName"):
@@ -106,19 +109,6 @@ def make_model(root):
     return m, cache
 
 
-def strings(v):
-    """every key and string in a JSON value"""
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, list):
-        for x in v:
-            yield from strings(x)
-    elif isinstance(v, dict):
-        for k, x in v.items():
-            yield k
-            yield from strings(x)
-
-
 class Report(unittest.TestCase):
     def setUp(self):
         # outside /Users: a path that leaks shows up as itself, not as /Users/<user>
@@ -145,10 +135,9 @@ class Report(unittest.TestCase):
         return r
 
     def assert_private(self, text):
-        for t in private_terms(self.root, self.home, self.model, self.cache, self.tmp) | {MARKER}:
-            self.assertNotIn(t.lower(), text.lower(), f"the report holds {t!r}")
-        paths = [s for s in strings(json.loads(text)) if ABS_PATH.search(s)]
-        self.assertEqual(paths, [], "the report holds an absolute path")
+        low = text.lower()
+        for t in private_terms(self.root, self.home, self.model, self.cache, self.tmp) | {MARKER} | set(LEAKS):
+            self.assertNotIn(t.lower(), low, f"the report holds {t!r}")
 
     def test_schema_quick(self):
         r = self.run_report("--quick")
@@ -175,7 +164,7 @@ class Report(unittest.TestCase):
         plain = rep["sweep"]["rows"][0]
         self.assertEqual((plain["matches_exact_plain"], plain["first_diff"]), (None, None), "not compared with itself")
         self.assertIsNone(plain["acceptance"])
-        self.assertEqual(self.log.read_text().split("\n")[:-1], ["--exact-plain"] + MODES, "an untimed warm-up first")
+        self.assertEqual(self.log.read_text().split("\n")[:-1], WARMUPS + MODES, "an untimed warm-up per drafter first")
         self.assertAlmostEqual(rep["sweep"]["rows"][2]["acceptance"], 0.8)
         self.assertEqual(rep["sweep"]["rows"][5]["args"], ["--dflash", "<dflash>"])
         self.assert_private(r.stdout)
@@ -187,8 +176,9 @@ class Report(unittest.TestCase):
         self.assertEqual(rep["sweep"]["repeats"], 3)
         order = self.log.read_text().split("\n")[:-1]
         n = len(MODES)
-        self.assertEqual(order[0], "--exact-plain", "an untimed warm-up first")
-        self.assertEqual(order[1:], [MODES[(i + k) % n] for k in range(3) for i in range(n)], "round k starts at mode k")
+        self.assertEqual(order[:3], WARMUPS, "an untimed warm-up per drafter first")
+        rounds = [MODES[(i + k) % n] for k in range(3) for i in range(n)]
+        self.assertEqual(order[3:], rounds, "round k starts at mode k")
         rows = {x["mode"]: x for x in rep["sweep"]["rows"]}
         self.assertEqual(rows["--mtp 2"]["matches_exact_plain"], False)
         self.assertEqual(rows["--mtp 2"]["first_diff"], 5)
@@ -209,16 +199,28 @@ class Report(unittest.TestCase):
         self.assertIn("result row: invalid type", rows["--mtp 1"]["errors"][0])
         self.assert_private(r.stdout)
 
+    def test_a_failed_warm_up_is_reported(self):
+        r = self.run_report("--quick", env={"MOCK_FAIL_ONCE": "--dflash"})
+        rep = json.loads(r.stdout)
+        check({**SCHEMA["common"], **SCHEMA["cli"]}, rep)
+        self.assertEqual(self.log.read_text().split("\n")[:-1], WARMUPS + MODES)
+        row = {x["mode"]: x for x in rep["sweep"]["rows"]}["--dflash"]
+        self.assertEqual((row["runs"], row["failed"]), (1, 0), "the warm-up is not a timed run")
+        self.assertEqual(row["errors"], ["warm-up: exit 1: [eryth] model <model> / eryth: warm-up failed"])
+        self.assert_private(r.stdout)
+
     def test_engine_text_names_no_private_path(self):
         # the review's leak: drafters outside /Users, a DFlash run that fails naming its config.json
         r = self.run_report("--quick", env={"MOCK_FAIL_PATHS": "--dflash"})
         self.assert_private(r.stdout)
         rep = json.loads(r.stdout)
         err = {x["mode"]: x for x in rep["sweep"]["rows"]}["--dflash"]["errors"]
-        self.assertEqual(len(err), 1, err)
+        self.assertEqual(len(err), 2, err)
+        self.assertEqual(err[0], "warm-up: " + err[1], "its warm-up failed the same way")
         for p in ("<dflash>/config.json", "<model>/config.json", "head <mtp>,", "<cache>/x.json", "ids <tmp>/",
-                  "<tmp>/eryth-x.txt", "~/.eryth.log", "see <path>"):
-            self.assertIn(p, err[0])
+                  "<tmp>/eryth-x.txt", "~/.eryth.log", "see <path>;", "The file \u201c<path>\u201d couldn\u2019t",
+                  "{NSFilePath=<path>, NSURL=file:<path>}", "prefs <path>"):
+            self.assertIn(p, err[1])
 
     def test_engine_probe_errors_are_scrubbed(self):
         flag = self.root / "fail"
@@ -241,10 +243,42 @@ class Report(unittest.TestCase):
         self.assertEqual([e.split(":")[0] for e in errs], ["gpu_busy_processes (start)", "gpu_busy_processes (end)"])
         self.assert_private(r.stdout)
 
+    def test_own_children_are_not_other_gpu_processes(self):
+        # fake ps and ioreg: this process (the parent of both), a child of it and another process, each using the
+        # whole GPU between two samples; only the other one is reported
+        bin_dir, calls = self.root / "bin", self.root / "ioreg-calls"
+        bin_dir.mkdir()
+        client = ("<dict><key>IOUserClientCreator</key><string>pid {pid}, {name}</string><key>AppUsage</key><array>"
+                  "<dict><key>accumulatedGPUTime</key><integer>$t</integer></dict></array></dict>")
+        clients = "".join(client.format(pid=p, name=n) for p, n in
+                          (("$PPID", "eryth"), (424242, "eryth-child"), (434343, "OtherApp")))
+        (bin_dir / "ioreg").write_text(
+            f"#!/bin/sh\nn=$(( $(cat '{calls}' 2>/dev/null || echo 0) + 1 ))\necho $n > '{calls}'\n"
+            f"t=$((n * 1000000000))\ncat <<EOF\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            f"<plist version=\"1.0\"><array>{clients}</array></plist>\nEOF\n")
+        (bin_dir / "ps").write_text("#!/bin/sh\nprintf '%s 1\\n424242 %s\\n434343 1\\n' $PPID $PPID\n")
+        for f in ("ioreg", "ps"):
+            (bin_dir / f).chmod(0o755)
+        r = self.run_report("--quick", env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+        rep = json.loads(r.stdout)
+        self.assertEqual(rep["machine"]["gpu_busy_processes"], ["OtherApp"], rep["machine"]["probe_errors"])
+        self.assertEqual(int(calls.read_text()), 4, "two samples at the start, two at the end")
+
+    def test_a_failed_size_is_null(self):
+        (self.model / "model-00002-of-00002.safetensors").symlink_to(self.root / "gone.safetensors")
+        r = self.run_report("--quick")
+        rep = json.loads(r.stdout)
+        check({**SCHEMA["common"], **SCHEMA["cli"]}, rep)
+        self.assertIsNone(rep["model"]["weights_gb"], "a size that could not be read is not 0")
+        errs = [e for e in rep["machine"]["probe_errors"] if e.startswith("model: size of")]
+        self.assertEqual(len(errs), 1, rep["machine"]["probe_errors"])
+        self.assert_private(r.stdout)
+
     def test_no_dflash_no_dflash_rows(self):
         shutil.rmtree(self.cache / "dflash2")
         rep = json.loads(self.run_report("--quick").stdout)
         self.assertEqual([x["mode"] for x in rep["sweep"]["rows"]], MODES[:5])
+        self.assertEqual(self.log.read_text().split("\n")[:-1], WARMUPS[:2] + MODES[:5])
         self.assertFalse(rep["model"]["dflash"]["found"])
 
     def server(self, **env):
@@ -300,6 +334,20 @@ class Report(unittest.TestCase):
         rep = json.loads(get("/report")[1])
         self.assertEqual(drafters_err(rep), [])
         self.assertTrue(rep["model"]["dflash"]["found"])
+        self.assert_private(json.dumps(rep))
+
+    @needs_model
+    def test_server_does_not_keep_a_failed_size(self):
+        gone = self.model / "model-00002-of-00002.safetensors"
+        gone.symlink_to(self.root / "gone.safetensors")
+        _, get = self.server()
+        for _ in range(2):
+            rep = json.loads(get("/report")[1])
+            self.assertIsNone(rep["model"]["weights_gb"])
+            self.assertTrue(any(e.startswith("model: size of") for e in rep["machine"]["probe_errors"]))
+        gone.unlink()
+        rep = json.loads(get("/report")[1])
+        self.assertEqual(rep["model"]["weights_gb"], 0.0)
         self.assert_private(json.dumps(rep))
 
     @needs_model
