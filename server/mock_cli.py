@@ -2,8 +2,8 @@
 command that is not `serve`.
 
   presets --json [--model DIR]     what the engine prints, with the model dir in a `why` text (the report scrubs it)
-  drafters --model DIR --list      mtp: <a *mtp*.safetensors one level down> / dflash: <a dir whose config.json has
-                                   dflash_config>, or none
+  drafters --model DIR --list      mtp: <a *mtp*.safetensors one level down in DIR, or in $ERYTH_CACHE or one level
+                                   down> / dflash: <such a dir whose config.json has dflash_config>, or none
   --model DIR --ids FILE --gen N [--exact-plain | --mtp K | --dflash DIR [--draft auto]] --out FILE
                                    N token ids (one per line) from the prompt's hash, the result row on stdout (with
                                    this machine's host name, which the report must leave out) and stderr lines that
@@ -14,6 +14,10 @@ Environment:
   MOCK_DIFF_MODE=MODE   this mode's tokens differ from --exact-plain's at index 5
   MOCK_BAD_ROW=MODE     this mode's row has decode_tps as a string (the report must refuse the row)
   MOCK_FAIL_MODE=MODE   this mode exits 1 with an error that names the model dir
+  MOCK_FAIL_PATHS=MODE  this mode exits 1, its last two stderr lines naming every path it knows (the model dir, the
+                        DFlash config, the MTP head, $ERYTH_CACHE, the --ids file, $TMPDIR, $HOME, the
+                        MOCK_OTHER_PATH file) and the host name
+  MOCK_DRAFTERS_FAIL=FILE  while FILE exists, `drafters --list` exits 1 with an error that names the model dir
 """
 import hashlib
 import json
@@ -26,8 +30,11 @@ PRESETS = ("balanced", "fastest", "exact", "max-context")
 
 def found(model):
     mtp = dflash = "none"
-    for d in sorted(os.listdir(model)):
-        p = os.path.join(model, d)
+    cache = os.environ.get("ERYTH_CACHE")
+    dirs = [os.path.join(model, d) for d in sorted(os.listdir(model))]
+    if cache and os.path.isdir(cache):
+        dirs += [cache] + [os.path.join(cache, d) for d in sorted(os.listdir(cache))]
+    for p in dirs:
         if not os.path.isdir(p):
             continue
         if dflash == "none" and os.path.isfile(os.path.join(p, "config.json")):
@@ -72,6 +79,14 @@ def generate(args):
     if os.environ.get("MOCK_FAIL_MODE") == mode:
         print(f"eryth: cannot open {model}/model.safetensors", file=sys.stderr)
         sys.exit(1)
+    if os.environ.get("MOCK_FAIL_PATHS") == mode:
+        env = os.environ.get
+        df = val("--dflash") if "--dflash" in args else found(model)[1]
+        print(f"eryth: dflash: malformed {df}/config.json (model {model}/config.json, head {found(model)[0]}, "
+              f"cache {env('ERYTH_CACHE')}/x.json)", file=sys.stderr)
+        print(f"eryth: on {socket.gethostname()}: ids {val('--ids')}, temp {env('TMPDIR')}/eryth-x.txt, "
+              f"log {env('HOME')}/.eryth.log, see {env('MOCK_OTHER_PATH')}", file=sys.stderr)
+        sys.exit(1)
     with open(val("--ids"), "rb") as f:
         seed = hashlib.sha256(f.read()).digest()
     toks = [(seed[i % 32] * 251 + i) % 151000 for i in range(n)]
@@ -100,7 +115,10 @@ def main(args):
                               "dflash_found": found(model)[1] != "none" if model else False,
                               "presets": {p: preset(p, model, mtp) for p in PRESETS}}]}))
     elif args[:1] == ["drafters"] and "--list" in args:
-        mtp, dflash = found(args[args.index("--model") + 1])
+        model = args[args.index("--model") + 1]
+        if os.path.exists(os.environ.get("MOCK_DRAFTERS_FAIL") or "/nonexistent"):
+            sys.exit(f"eryth: drafters: cannot read {model}/config.json")
+        mtp, dflash = found(model)
         print(f"mtp: {mtp}\ndflash: {dflash}")
     elif "--ids" in args:
         generate(args)

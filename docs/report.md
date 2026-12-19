@@ -25,8 +25,9 @@ The fields and their types are in [report-schema.json](report-schema.json); the 
 - **`machine`**: Mac model id, chip, CPU performance and efficiency cores, GPU cores (`system_profiler`), RAM,
   macOS, `iogpu.wired_limit_mb` (0 means the macOS default), power source (`ac`, `battery`, `ups`), swap in use,
   thermal pressure (what macOS throttles on: `nominal`, `moderate`, `heavy`, ...) at the start and the end, the
-  names of other processes that used at least 5% of the GPU over a 1 s sample at the start or the end, and
-  `probe_errors`: each probe that failed, by name. A failed probe gives null, never a default.
+  names of other processes (not eryth or its children: the server's engine, the sweep's runs) that used at least 5%
+  of the GPU over a 1 s sample at the start or the end, and `probe_errors`: each probe that failed, by name. A
+  failed probe gives null, never a default: `gpu_busy_processes` is null when either sample failed.
 - **`model`**: the Hugging Face repo and revision (from the snapshot path), `model_type`, the SHA-256 of
   `config.json`, quantization bits and group size, weights in GB, and the drafters the engine finds for it (as
   `eryth drafters --list` does): the MTP head's file name and SHA-256 (or `builtin`: in the model's own files), the
@@ -42,23 +43,30 @@ holds them, `server-rs/data/eryth-prompts-v1-ids_2048.txt`). The modes: `--exact
 `--mtp 1`, `--mtp 2` and `--mtp 3` when an MTP head is found, `--dflash` when a DFlash drafter is found, and
 `--draft auto` when both are.
 
-3 rounds (1 with `--quick`). Round k runs the modes in order starting at mode k, so no mode always runs first. Each
-row gives the median, min and max of prefill and decode tok/s over the runs that worked, the acceptance (accepted
-over drafted tokens, all runs), the SHA-256 of the tokens (one id per line), whether every run gave the same
-tokens, and whether they match `--exact-plain`'s of the same round (`first_diff`: the first token that differs).
+One untimed warm-up run of `--exact-plain` comes first, so the model's weights are in the page cache before the
+first timed run. Then 3 rounds (1 with `--quick`). Round k runs the modes in order starting at mode k, so no mode
+always runs first. Each row gives the median, min and max of prefill and decode tok/s over the runs that worked,
+the acceptance (accepted over drafted tokens, all runs), the SHA-256 of the tokens (one id per line), whether
+every run gave the same tokens, and whether they match `--exact-plain`'s of the same round (`first_diff`: the
+first token that differs; both null in `--exact-plain`'s own row).
 `claims_exact` is the mode's own claim: a mismatch is a bug only where it is true. A run that fails, or whose
 result row lacks a field or has the wrong type, counts in `failed` with its error in `errors`.
 
 ## Privacy
 
-The report holds no path under the home directory, no model path, no host name and no prompt of the user's. The
-model is named by repo and revision, drafters by file name, other processes by name only. Every string is also
-scrubbed: the model dir becomes `<model>`, the home directory `~`, any other `/Users/<name>` `/Users/<user>`, and
-the host name (4 letters or more) `<host>`. The tests run the report under a temporary home and check that none of
-these appear.
+The report holds no absolute path, no host name and no prompt of the user's. The model is named by repo and
+revision, drafters by file name, other processes by name only. Every string and key is also scrubbed, engine and
+tool messages included: the model dir becomes `<model>`, the DFlash dir `<dflash>`, the MTP head `<mtp>`,
+`$ERYTH_CACHE` `<cache>`, the temp dir (`$TMPDIR`) `<tmp>`, the home directory `~`; any other absolute path then
+becomes `<path>`, and the host name `<host>`. Limits: a host name of 1-3 letters (say `m4`) is left as it is, since
+it is also a word of the report (`Apple M4`); in an unknown path, words after a space in its last component stay.
+The tests put the model, the drafters, the cache, the temp dir and the home dir outside `/Users`, make the engine
+fail with messages that name them, and check that none of them appear.
 
 ## The server: GET /report
 
 `eryth server` answers `GET /report` with the same object without `sweep`, plus `server`: the `preset`, `settings`
-and `ctx` its engine reported (`null` until it has loaded; `ready` says which). The drafter hashes are computed on
-the first request and kept.
+and `ctx` its engine reported (`null` until it has loaded; `ready` says which). The model section (with the
+drafter hashes) is computed on the first request and kept once it is made without errors; until then each request
+computes it again and reports the errors. One report is made at a time (each takes over a second, most of it the
+GPU sample): a request that comes meanwhile gets 503 (`unavailable_error`) and can try again.

@@ -1,7 +1,8 @@
 //! The sweep of `eryth report`: each drafting mode on the eryth-prompts-v1 2K prompt, greedy, 128 tokens, one
-//! engine process per run. Round k runs the modes in their order starting at mode k (rotated, interleaved), so no
-//! mode always runs first or after the same neighbour. Per mode: median, min and max of prefill and decode tok/s
-//! over the runs that worked, acceptance (accepted / drafted drafts, all runs), and the tokens compared with
+//! engine process per run. One untimed warm-up run of `--exact-plain` comes first, so the model's weights are in the
+//! page cache before the first timed run. Round k runs the modes in their order starting at mode k (rotated,
+//! interleaved), so no mode always runs first or after the same neighbour. Per mode: median, min and max of prefill
+//! and decode tok/s over the runs that worked, acceptance (accepted / drafted drafts, all runs), and the tokens compared with
 //! `--exact-plain`'s of the same round. Only the fields below are read from a run's result row (it also names the
 //! host): a row without them, or with another type, is a failed run.
 
@@ -12,8 +13,9 @@ use std::path::{Path, PathBuf};
 
 pub const GEN: usize = 128;
 const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
-const RULE: &str = "per mode: median, min and max over the runs that worked; round k runs the modes starting at mode \
-                    k; tokens compared with --exact-plain of the same round";
+const RULE: &str = "one untimed warm-up run of --exact-plain first; per mode: median, min and max over the runs that \
+                    worked; round k runs the modes starting at mode k; tokens compared with --exact-plain of the same \
+                    round (null for --exact-plain itself)";
 
 /// the result row's fields the report uses (src/main.mm writes the row)
 #[derive(Deserialize)]
@@ -115,15 +117,16 @@ fn first_diff(a: &[i64], b: &[i64]) -> Option<usize> {
     (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i))
 }
 
-/// one mode's row; runs[r] is round r's run, plain[r] --exact-plain's in that round
-fn summarize(mode: &Mode, runs: &[Result<Run, String>], plain: &[Option<Vec<i64>>]) -> Value {
+/// one mode's row; runs[r] is round r's run, plain[r] --exact-plain's in that round (None for --exact-plain's own
+/// row: it is not compared with itself)
+fn summarize(mode: &Mode, runs: &[Result<Run, String>], plain: Option<&[Option<Vec<i64>>]>) -> Value {
     let ok: Vec<&Run> = runs.iter().filter_map(|r| r.as_ref().ok()).collect();
     let mut errors: Vec<String> = runs.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
     errors.dedup();
     let (drafted, accepted) = ok.iter().fold((0, 0), |(d, a), r| (d + r.row.drafted, a + r.row.accepted));
     let mut diff: Option<usize> = None;
     let mut compared = 0;
-    for (r, p) in runs.iter().zip(plain) {
+    for (r, p) in runs.iter().zip(plain.unwrap_or_default()) {
         if let (Ok(r), Some(p)) = (r, p) {
             compared += 1;
             if let Some(i) = first_diff(&r.tokens, p) {
@@ -165,6 +168,8 @@ pub fn run_sweep(engine: &[String], model: &Path, mtp: bool, dflash: Option<&Pat
     let ms = modes(mtp, dflash);
     let n = ms.len();
     let mut runs: Vec<Vec<Result<Run, String>>> = (0..n).map(|_| Vec::new()).collect();
+    eprintln!("[eryth report] warm-up run (untimed): {}", ms[0].name);
+    let _ = one_run(engine, model, &ids, &ms[0], &tmp.0.join("tok-warmup.txt"));
     for round in 0..repeats {
         for i in 0..n {
             let k = (i + round) % n;
@@ -174,7 +179,8 @@ pub fn run_sweep(engine: &[String], model: &Path, mtp: bool, dflash: Option<&Pat
         }
     }
     let plain: Vec<Option<Vec<i64>>> = runs[0].iter().map(|r| r.as_ref().ok().map(|r| r.tokens.clone())).collect();
-    let rows: Vec<Value> = ms.iter().zip(&runs).map(|(m, r)| summarize(m, r, &plain)).collect();
+    let rows: Vec<Value> =
+        ms.iter().zip(&runs).enumerate().map(|(i, (m, r))| summarize(m, r, (i > 0).then_some(&plain[..]))).collect();
     let mut v = skipped("");
     v["skipped"] = Value::Null;
     v["repeats"] = json!(repeats);
@@ -218,5 +224,20 @@ mod tests {
         let all = modes(true, Some(Path::new("/d")));
         assert_eq!(names(all), ["--exact-plain", "default", "--mtp 1", "--mtp 2", "--mtp 3", "--dflash", "--draft auto"]);
         assert_eq!(modes(false, Some(Path::new("/d")))[2].shown, ["--dflash", "<dflash>"]);
+    }
+
+    #[test]
+    fn exact_plain_is_not_compared_with_itself() {
+        let run = |t: Vec<i64>| {
+            let row = RunRow { prefill_tps: 1.0, decode_tps: 2.0, drafted: 0, accepted: 0, preset: "exact".into(),
+                               settings: RunSettings { draft: "none".into(), exact: true } };
+            Ok(Run { row, text: String::new(), tokens: t })
+        };
+        let ms = modes(false, None);
+        let plain = [Some(vec![1, 2, 3])];
+        let p = summarize(&ms[0], &[run(vec![1, 2, 3])], None);
+        assert_eq!((&p["matches_exact_plain"], &p["first_diff"]), (&Value::Null, &Value::Null));
+        let d = summarize(&ms[1], &[run(vec![1, 9, 3])], Some(&plain));
+        assert_eq!((&d["matches_exact_plain"], &d["first_diff"]), (&json!(false), &json!(1)));
     }
 }

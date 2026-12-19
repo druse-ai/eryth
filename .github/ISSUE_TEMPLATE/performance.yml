@@ -6,7 +6,7 @@ body:
       value: |
         Please run `eryth report` and paste the file it writes below. It runs each drafting mode on a fixed public
         prompt (3 rounds; `--quick` for 1) and records the machine, the build, the model and the presets. It holds
-        no path under your home directory, no host name and no prompt of yours ([what it holds](https://github.com/druse-ai/eryth/blob/main/docs/report.md)).
+        no file path, no host name and no prompt of yours ([what it holds](https://github.com/druse-ai/eryth/blob/main/docs/report.md)).
 
         ```
         eryth report --model <snapshot dir>

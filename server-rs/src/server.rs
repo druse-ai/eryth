@@ -1646,7 +1646,7 @@ impl Http {
                     };
                     let (engine, model) = self.report.clone();
                     match tokio::task::spawn_blocking(move || crate::report::server_report(&engine, &model, st)).await {
-                        Ok(v) => send_json(200, &v),
+                        Ok((code, v)) => send_json(code, &v),
                         Err(e) => send_error(&ReqErr::internal(format!("report: {e}"))),
                     }
                 }

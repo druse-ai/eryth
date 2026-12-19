@@ -16,7 +16,7 @@
       "swap_used_mb": "num|null",
       "thermal_start": "str|null",
       "thermal_end": "str|null",
-      "gpu_busy_processes": ["str"],
+      "gpu_busy_processes": {"any_of": ["null", ["str"]]},
       "probe_errors": ["str"]
     },
     "model": {"any_of": ["null", {

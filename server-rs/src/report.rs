@@ -2,7 +2,7 @@
 //! object (docs/report.md; its fields: docs/report-schema.json). Machine, build and model come from this module; the
 //! presets, the drafter lookup and the sweep's runs come from the engine binary, run as a child process
 //! (`presets --json`, `drafters --list`, one generation per run), and every reply is checked for type before use.
-//! The output names no path under the home directory, no model path, no host name and no prompt of the user's:
+//! The output names no absolute path, no host name and no prompt of the user's (see Scrub):
 //! the model is named by its Hugging Face repo and revision, drafters by file name, and every string is scrubbed.
 
 use serde::Deserialize;
@@ -28,7 +28,7 @@ const MODEL_REPOS: [&str; 2] = ["models--mlx-community--Qwen4-35B-A3B-4bit", "mo
 const USAGE: &str = "usage: eryth report [--model DIR] [--quick] [--out FILE]
   Prints one JSON report for a bug or speed issue (machine, build, model, presets, and a sweep of the drafting
   modes on a fixed public prompt) and writes it to FILE (default eryth-report-<time>.json). Paste it into the
-  issue: it holds no path under your home directory, no host name and no prompt of yours.
+  issue: it holds no file path, no host name and no prompt of yours (docs/report.md#privacy).
   --model DIR   the model snapshot (default: the newest Qwen4-35B-A3B MLX snapshot in the Hugging Face cache)
   --quick       one run per mode instead of 3 interleaved rounds";
 
@@ -206,16 +206,42 @@ fn gpu_clients() -> Result<std::collections::HashMap<i64, (String, u64)>, String
     parse_gpu_clients(&serde_json::from_str(&js).map_err(|e| e.to_string())?)
 }
 
-/// names of the other processes that used >= GPU_BUSY_SHARE of the GPU over GPU_SAMPLE
+/// `ps -A -o pid=,ppid=`: (pid, parent pid) per line
+fn parse_ps(out: &str) -> Result<Vec<(i64, i64)>, String> {
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| match l.split_whitespace().map(str::parse::<i64>).collect::<Vec<_>>()[..] {
+            [Ok(p), Ok(pp)] => Ok((p, pp)),
+            _ => Err(format!("ps: {l:?} is not \"pid ppid\"")),
+        })
+        .collect()
+}
+
+/// `me` and every process below it (the server's engine, the sweep's runs)
+fn self_and_children(me: i64, procs: &[(i64, i64)]) -> std::collections::HashSet<i64> {
+    let mut mine = std::collections::HashSet::from([me]);
+    loop {
+        let n = mine.len();
+        mine.extend(procs.iter().filter(|(_, pp)| mine.contains(pp)).map(|(p, _)| *p).collect::<Vec<_>>());
+        if mine.len() == n {
+            return mine;
+        }
+    }
+}
+
+/// names of the other processes (not this one or its children) that used >= GPU_BUSY_SHARE of the GPU over
+/// GPU_SAMPLE
 fn gpu_busy() -> Result<Vec<String>, String> {
     let a = gpu_clients()?;
     std::thread::sleep(GPU_SAMPLE);
     let b = gpu_clients()?;
-    let me = std::process::id() as i64;
+    let mine = self_and_children(std::process::id() as i64, &parse_ps(&sh(&["ps", "-A", "-o", "pid=,ppid="], None)?)?);
     let mut names: Vec<String> = b
         .iter()
         .filter(|(pid, (_, ns))| {
-            **pid != me && (*ns - a.get(pid).map(|x| x.1).unwrap_or(0).min(*ns)) as f64 >= GPU_BUSY_SHARE * 1e9 * GPU_SAMPLE.as_secs_f64()
+            !mine.contains(*pid)
+                && (*ns - a.get(pid).map(|x| x.1).unwrap_or(0).min(*ns)) as f64
+                    >= GPU_BUSY_SHARE * 1e9 * GPU_SAMPLE.as_secs_f64()
         })
         .map(|(_, (n, _))| n.clone())
         .collect();
@@ -234,72 +260,132 @@ fn gpu_cores() -> Result<i64, String> {
 }
 
 // ------------------------------------------------------------------ privacy
-/// Replaces what must not leave the machine in every string of the report: the model dir, home dirs, user and
-/// host names.
+/// Replaces what must not leave the machine in every string (and key) of the report, failing closed: each known
+/// path (the model dir, the drafters, the drafter cache, the temp dir, the home dir) becomes a placeholder, any
+/// other absolute path becomes `<path>`, and the host name becomes `<host>`.
 pub struct Scrub {
     pairs: Vec<(String, String)>,
     hosts: Vec<String>,
 }
 
+/// the drafters the engine finds for the model: (MTP head file, DFlash dir)
+pub type Drafters = (Option<PathBuf>, Option<PathBuf>);
+
 impl Scrub {
-    pub fn new(model: Option<&Path>) -> Scrub {
-        let mut pairs = Vec::new();
-        let mut add = |p: &Path, to: &str| {
-            for s in [p.to_path_buf(), std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())] {
-                let s = s.to_string_lossy().trim_end_matches('/').to_string();
-                if s.len() > 1 {
-                    pairs.push((s, to.to_string()));
-                }
-            }
-        };
-        if let Some(m) = model {
-            add(m, "<model>");
-        }
-        if let Some(h) = std::env::var_os("HOME") {
-            add(Path::new(&h), "~");
-        }
-        if let Some(h) = unsafe { home_of_uid() } {
-            add(Path::new(&h), "~");
-        }
-        pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));  // longest first: the model dir inside home
+    pub fn new(model: Option<&Path>, drafters: &Drafters) -> Scrub {
+        let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let mut known: Vec<(PathBuf, &str)> = Vec::new();
+        known.extend(model.map(|m| (m.to_path_buf(), "<model>")));
+        known.extend(drafters.1.clone().map(|d| (d, "<dflash>")));
+        known.extend(drafters.0.clone().map(|m| (m, "<mtp>")));
+        known.extend(env("ERYTH_CACHE").map(|c| (c, "<cache>")));
+        known.extend(env("TMPDIR").map(|t| (t, "<tmp>")));
+        known.push((std::env::temp_dir(), "<tmp>"));
+        known.extend(env("HOME").map(|h| (h, "~")));
+        known.extend(unsafe { home_of_uid() }.map(|h| (PathBuf::from(h), "~")));
         let mut buf = [0 as c_char; 256];
         let ok = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len() - 1) } == 0;
         let host = if ok { unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned() } else { String::new() };
-        Scrub { pairs, hosts: host_names(&host) }
+        Scrub::with(&known, host_names(&host))
+    }
+
+    /// each path as given and canonical, longest first (the model dir inside the home dir); "/" and "." never
+    fn with(known: &[(PathBuf, &str)], hosts: Vec<String>) -> Scrub {
+        let mut pairs = Vec::new();
+        for (p, to) in known {
+            for s in [p.clone(), std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())] {
+                let s = s.to_string_lossy().trim_end_matches('/').to_string();
+                if s.len() > 1 && s.starts_with('/') {
+                    pairs.push((s, to.to_string()));
+                }
+            }
+        }
+        pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        Scrub { pairs, hosts }
     }
 
     pub fn text(&self, s: &str) -> String {
         let mut s = s.to_string();
         for (from, to) in &self.pairs {
-            s = s.replace(from.as_str(), to);
+            s = replace_path(&s, from, to);
         }
-        // any other user's home
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s.as_str();
-        while let Some(i) = rest.find("/Users/") {
-            out.push_str(&rest[..i + 7]);
-            rest = &rest[i + 7..];
-            let end = rest.find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'').unwrap_or(rest.len());
-            if end > 0 && &rest[..end] != "Shared" {
-                out.push_str("<user>");
-                rest = &rest[end..];
-            }
-        }
-        out.push_str(rest);
+        let mut s = redact_paths(&s);
         for h in &self.hosts {
-            out = replace_word(&out, h, "<host>");
+            s = replace_word(&s, h, "<host>");
         }
-        out
+        s
     }
 
     pub fn value(&self, v: &mut Value) {
         match v {
             Value::String(s) => *s = self.text(s),
             Value::Array(a) => a.iter_mut().for_each(|x| self.value(x)),
-            Value::Object(o) => o.values_mut().for_each(|x| self.value(x)),
+            Value::Object(o) => {
+                *o = std::mem::take(o)
+                    .into_iter()
+                    .map(|(k, mut x)| {
+                        self.value(&mut x);
+                        (self.text(&k), x)
+                    })
+                    .collect()
+            }
             _ => {}
         }
     }
+}
+
+/// a character that continues a file name: a known path is replaced only where the name ends
+fn name_char(c: char) -> bool {
+    c.is_alphanumeric() || "._-+@%~".contains(c)
+}
+
+/// `from` (an absolute path) replaced by `to` wherever it is not the start of a longer name ("/a/b" in "/a/bc")
+fn replace_path(s: &str, from: &str, to: &str) -> String {
+    let (mut out, mut i) = (String::with_capacity(s.len()), 0);
+    while let Some(j) = s[i..].find(from).map(|j| j + i) {
+        let k = j + from.len();
+        out.push_str(&s[i..j]);
+        out.push_str(if s[k..].chars().next().is_some_and(name_char) { from } else { to });
+        i = k;
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
+/// Every absolute path left becomes `<path>`: a '/' that starts a word (after the start, a space, a quote or one of
+/// `=([{,;:`) and is followed by a name character, up to the next space, quote or `,;)]}`. A word after a space
+/// that still holds a '/' is taken as part of the path ("/Volumes/My Disk/x"); a last component with a space in it
+/// keeps the words after the space.
+fn redact_paths(s: &str) -> String {
+    let opens = |c: Option<char>| c.map_or(true, |c| c.is_whitespace() || "\"'`=([{,;:".contains(c));
+    let ends = |c: char| c.is_whitespace() || "\"'`,;)]}".contains(c);
+    let (mut out, mut rest) = (String::with_capacity(s.len()), s);
+    let mut prev: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        let starts = c == '/' && opens(prev) && rest[1..].chars().next().is_some_and(name_char);
+        if !starts {
+            out.push(c);
+            prev = Some(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let mut end = rest.find(ends).unwrap_or(rest.len());
+        // "/Volumes/My Disk/x": the next word holds a '/', so it is still the path
+        loop {
+            let after = &rest[end..];
+            let Some(sp) = after.chars().next().filter(|c| *c == ' ') else { break };
+            let word = &after[sp.len_utf8()..];
+            let w = word.find(ends).unwrap_or(word.len());
+            if w == 0 || !word[..w].contains('/') {
+                break;
+            }
+            end += sp.len_utf8() + w;
+        }
+        out.push_str("<path>");
+        prev = Some('>');
+        rest = &rest[end..];
+    }
+    out
 }
 
 /// the host name and its first label, longest first. A name of 1-3 letters (say "m4") is also a word of the
@@ -395,7 +481,7 @@ fn machine_section(errs: &mut Vec<String>) -> Map<String, Value> {
 }
 
 /// `drafters --model DIR --list`: exactly the lines "mtp: X" and "dflash: Y" (a path, or none)
-fn parse_drafters(out: &str) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+fn parse_drafters(out: &str) -> Result<Drafters, String> {
     let l: Vec<&str> = out.lines().collect();
     let get = |i: usize, k: &str| {
         let v = l.get(i).and_then(|s| s.strip_prefix(k)).ok_or(format!("line {} is not \"{k}...\"", i + 1))?;
@@ -408,7 +494,7 @@ fn parse_drafters(out: &str) -> Result<(Option<PathBuf>, Option<PathBuf>), Strin
 }
 
 /// what the engine loads for this model without flags: (MTP head file, DFlash dir)
-fn drafter_paths(engine: &[String], model: &Path) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+fn drafter_paths(engine: &[String], model: &Path) -> Result<Drafters, String> {
     let mut argv = engine.to_vec();
     argv.extend(["drafters".into(), "--model".into(), model.to_string_lossy().into_owned(), "--list".into()]);
     match run(&argv, None, PROBE_TIMEOUT)? {
@@ -464,14 +550,35 @@ fn hf_name(model: &Path) -> (Option<String>, Option<String>) {
     }
 }
 
-/// The model section (hashes the drafter weights: cached per model dir for the server)
-fn model_section(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut Vec<String>) -> Value {
-    static CACHE: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
-    if let Some((p, v)) = CACHE.lock().unwrap().as_ref() {
-        if p == model {
+/// `f`'s result for `key`, kept in `cache` only when `f` added no error to `errs` (a failure is computed again
+/// next time). The lock is held while `f` runs, so callers that race for the first result compute it once.
+fn cached<K: PartialEq, T: Clone>(
+    cache: &Mutex<Option<(K, T)>>,
+    key: K,
+    errs: &mut Vec<String>,
+    f: impl FnOnce(&mut Vec<String>) -> T,
+) -> T {
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, v)) = c.as_ref() {
+        if *k == key {
             return v.clone();
         }
     }
+    let n = errs.len();
+    let v = f(errs);
+    if errs.len() == n {
+        *c = Some((key, v.clone()));
+    }
+    v
+}
+
+/// The model section and the drafters found (it hashes the drafter weights: kept for the server, see cached())
+fn model_section(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut Vec<String>) -> (Value, Drafters) {
+    static CACHE: Mutex<Option<((PathBuf, bool), (Value, Drafters))>> = Mutex::new(None);
+    cached(&CACHE, (model.to_path_buf(), mtp_builtin), errs, |errs| model_uncached(engine, model, mtp_builtin, errs))
+}
+
+fn model_uncached(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut Vec<String>) -> (Value, Drafters) {
     let (hf_repo, revision) = hf_name(model);
     let cfg = std::fs::read(model.join("config.json"));
     let cfg_v: Value = cfg.as_ref().ok().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
@@ -510,8 +617,7 @@ fn model_section(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut 
         "config_sha256": cfg.ok().map(|b| sha256_hex(&b[..]).unwrap_or_default()),
         "bits": q("bits"), "group_size": q("group_size"),
         "weights_gb": (bytes as f64 / 1e8).round() / 10.0, "mtp": mtp_v, "dflash": df_v});
-    *CACHE.lock().unwrap() = Some((model.to_path_buf(), v.clone()));
-    v
+    (v, (mtp, df))
 }
 
 /// The newest Qwen4-35B-A3B MLX snapshot in the Hugging Face cache (4-bit first)
@@ -536,9 +642,9 @@ fn default_model() -> Option<PathBuf> {
     None
 }
 
-/// Everything but the sweep: (the report so far, its probe errors). machine.thermal_end and
+/// Everything but the sweep: (the report so far, its probe errors, the drafters found). machine.thermal_end and
 /// machine.gpu_busy_processes are filled in by finish().
-pub fn collect(engine: &[String], model: Option<&Path>) -> (Map<String, Value>, Vec<String>) {
+pub fn collect(engine: &[String], model: Option<&Path>) -> (Map<String, Value>, Vec<String>, Drafters) {
     let mut errs = Vec::new();
     let mut r = Map::new();
     r.insert("report".into(), json!(REPORT));
@@ -552,27 +658,54 @@ pub fn collect(engine: &[String], model: Option<&Path>) -> (Map<String, Value>, 
         }
         None => (Value::Null, false),
     };
-    let mv = model.map(|m| model_section(engine, m, builtin, &mut errs)).unwrap_or(Value::Null);
+    let (mv, drafters) =
+        model.map(|m| model_section(engine, m, builtin, &mut errs)).unwrap_or((Value::Null, (None, None)));
     r.insert("model".into(), mv);
     r.insert("presets".into(), presets);
-    (r, errs)
+    (r, errs, drafters)
 }
 
-/// Adds the end-of-report probes and the probe errors, then scrubs every string.
-pub fn finish(mut r: Map<String, Value>, mut errs: Vec<String>, mut busy: Vec<String>, scrub: &Scrub) -> Value {
-    match gpu_busy() {
-        Ok(b) => busy.extend(b),
-        Err(e) => errs.push(format!("gpu_busy_processes: {e}")),
+/// machine.gpu_busy_processes from the samples taken: null when one failed (its error goes to probe_errors), since
+/// a missing reading is not an idle GPU
+fn busy_value(samples: Vec<(&str, Result<Vec<String>, String>)>, errs: &mut Vec<String>) -> Value {
+    let mut names = Vec::new();
+    let mut failed = false;
+    for (when, s) in samples {
+        match s {
+            Ok(b) => names.extend(b),
+            Err(e) => {
+                errs.push(format!("gpu_busy_processes ({when}): {e}"));
+                failed = true;
+            }
+        }
     }
-    busy.sort();
-    busy.dedup();
+    names.sort();
+    names.dedup();
+    if failed {
+        Value::Null
+    } else {
+        json!(names)
+    }
+}
+
+/// Adds the end-of-report probes and the probe errors, then scrubs every string. `start`: the GPU sample taken
+/// before the sweep, if one was.
+pub fn finish(
+    mut r: Map<String, Value>,
+    mut errs: Vec<String>,
+    start: Option<Result<Vec<String>, String>>,
+    scrub: &Scrub,
+) -> Value {
+    let mut samples: Vec<(&str, Result<Vec<String>, String>)> = start.map(|s| ("start", s)).into_iter().collect();
+    samples.push(("end", gpu_busy()));
+    let busy = busy_value(samples, &mut errs);
     let thermal = thermal_pressure().map(Value::from).unwrap_or_else(|e| {
         errs.push(format!("thermal_end: {e}"));
         Value::Null
     });
     if let Some(Value::Object(m)) = r.get_mut("machine") {
         m.insert("thermal_end".into(), thermal);
-        m.insert("gpu_busy_processes".into(), json!(busy));
+        m.insert("gpu_busy_processes".into(), busy);
         m.insert("probe_errors".into(), json!(errs));
     }
     let mut v = Value::Object(r);
@@ -580,11 +713,18 @@ pub fn finish(mut r: Map<String, Value>, mut errs: Vec<String>, mut busy: Vec<St
     v
 }
 
-/// The server's GET /report: collect() plus what the running engine reported (protocol.md `info`).
-pub fn server_report(engine: &[String], model: &Path, status: Value) -> Value {
-    let (mut r, errs) = collect(engine, Some(model));
+/// The server's GET /report: (HTTP status, body). collect() plus what the running engine reported (protocol.md
+/// `info`). One report at a time (each takes over a second, most of it the GPU sample): a request that comes while
+/// one is being made gets 503.
+pub fn server_report(engine: &[String], model: &Path, status: Value) -> (u16, Value) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let Ok(_one) = ONE.try_lock() else {
+        let message = "a report is being made: try again in a few seconds";
+        return (503, json!({"error": {"code": 503, "message": message, "type": "unavailable_error"}}));
+    };
+    let (mut r, errs, drafters) = collect(engine, Some(model));
     r.insert("server".into(), status);
-    finish(r, errs, Vec::new(), &Scrub::new(Some(model)))
+    (200, finish(r, errs, None, &Scrub::new(Some(model), &drafters)))
 }
 
 /// `eryth report ...`: returns the exit code
@@ -620,18 +760,15 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         }
     }
     eprintln!("[eryth report] machine, build and model ...");
-    let (mut r, errs) = collect(&engine, model.as_deref());
-    let busy = gpu_busy().unwrap_or_default();
+    let (mut r, errs, drafters) = collect(&engine, model.as_deref());
+    let busy = gpu_busy();
     let mtp = r.get("model").and_then(|m| m["mtp"]["found"].as_bool()).unwrap_or(false);
     let sw = match &model {
-        Some(m) => {
-            let df = drafter_paths(&engine, m).ok().and_then(|p| p.1);
-            sweep::run_sweep(&engine, m, mtp, df.as_deref(), if quick { 1 } else { 3 })
-        }
+        Some(m) => sweep::run_sweep(&engine, m, mtp, drafters.1.as_deref(), if quick { 1 } else { 3 }),
         None => sweep::skipped("no model: pass --model DIR (no Qwen4-35B-A3B MLX snapshot in the Hugging Face cache)"),
     };
     r.insert("sweep".into(), sw);
-    let rep = finish(r, errs, busy, &Scrub::new(model.as_deref()));
+    let rep = finish(r, errs, Some(busy), &Scrub::new(model.as_deref(), &drafters));
     let text = serde_json::to_string_pretty(&rep).unwrap();
     let path = out.unwrap_or_else(|| {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -702,16 +839,76 @@ mod tests {
     }
 
     #[test]
-    fn scrub_paths_users_and_hosts() {
-        let s = Scrub {
-            pairs: vec![("/Users/a/m".into(), "<model>".into()), ("/Users/a".into(), "~".into())],
-            hosts: vec!["box.local".into(), "box1".into()],
-        };
-        assert_eq!(s.text("/Users/a/m/x and /Users/a/y"), "<model>/x and ~/y");
-        assert_eq!(s.text("/Users/b/z /Users/Shared/q"), "/Users/<user>/z /Users/Shared/q");
-        assert_eq!(s.text("on box.local, box1 and BOX1, not box12 or my-box1"), "on <host>, <host> and <host>, not box12 or my-box1");
+    fn scrub_known_paths_then_every_other_path() {
+        let p = PathBuf::from;
+        let known = [(p("/Volumes/D/m"), "<model>"), (p("/Volumes/D/c/df"), "<dflash>"), (p("/Volumes/D/c"), "<cache>"),
+                     (p("/h/me"), "~"), (p("/"), "x")];
+        let s = Scrub::with(&known, vec!["box.local".into(), "box1".into()]);
+        assert_eq!(s.text("/Volumes/D/m/x and /Volumes/D/c/df/config.json, /Volumes/D/c/h.st"),
+                   "<model>/x and <dflash>/config.json, <cache>/h.st");
+        assert_eq!(s.text("open /h/me/a: no; /h/med/a"), "open ~/a: no; <path>");
+        assert_eq!(s.text("/Users/b/z '/var/folders/x/T/eryth-report-1/ids.txt' (/Users/Shared/q)"),
+                   "<path> '<path>' (<path>)");
+        let spaced = "dflash: malformed /Volumes/Secret Disk/eryth-cache/config.json: bad";
+        assert_eq!(s.text(spaced), "dflash: malformed <path> bad");
+        assert_eq!(s.text("cfg=/etc/x:/opt/y"), "cfg=<path>");
+        // not paths: a ratio, units, an HF repo, a URL, the placeholders' own slashes
+        let keep = "accepted / drafted, tok/s, mlx-community/Qwen4, https://huggingface.co/x, ~/a, <model>/b, 1/2";
+        assert_eq!(s.text(keep), keep);
+        let hosts = "on box.local, box1 and BOX1, not box12 or my-box1";
+        assert_eq!(s.text(hosts), "on <host>, <host> and <host>, not box12 or my-box1");
+        let mut v = json!({"/Volumes/D/m/k": ["/Volumes/D/m/y", {"z": "/q/r"}], "n": 3});
+        s.value(&mut v);
+        assert_eq!(v, json!({"<model>/k": ["<model>/y", {"z": "<path>"}], "n": 3}));
         assert_eq!(host_names("k9"), Vec::<String>::new());
         assert_eq!(host_names("abc.local"), ["abc.local"]);
         assert_eq!(host_names("Desk-2.local"), ["Desk-2.local", "Desk-2"]);
+    }
+
+    #[test]
+    fn the_cache_keeps_only_a_success_and_computes_it_once() {
+        let cache: Mutex<Option<(u8, u32)>> = Mutex::new(None);
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let fail = |e: &mut Vec<String>| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            e.push("drafters --list: exit 1".into());
+            0
+        };
+        let (mut e1, mut e2) = (Vec::new(), Vec::new());
+        cached(&cache, 1, &mut e1, fail);
+        cached(&cache, 1, &mut e2, fail);
+        let n = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((e1.len(), e2.len(), n()), (1, 1, 2), "a failure is not kept");
+        // two first requests at once: one computes, the other waits for its result
+        let ok = |_: &mut Vec<String>| {
+            std::thread::sleep(Duration::from_millis(200));
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 7
+        };
+        let got: Vec<u32> = std::thread::scope(|sc| {
+            let h: Vec<_> = (0..2).map(|_| sc.spawn(|| cached(&cache, 1, &mut Vec::new(), ok))).collect();
+            h.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!((got, n()), (vec![9, 9], 3), "computed once");
+        assert_eq!(cached(&cache, 1, &mut e1, fail), 9, "kept: not computed again");
+        assert_eq!(cached(&cache, 2, &mut Vec::new(), |_| 5), 5, "another model dir is computed");
+    }
+
+    #[test]
+    fn a_failed_gpu_sample_gives_null() {
+        let mut errs = Vec::new();
+        let ok = |v: &[&str]| Ok(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(busy_value(vec![("start", ok(&["b", "a"])), ("end", ok(&["a"]))], &mut errs), json!(["a", "b"]));
+        assert_eq!(busy_value(vec![("start", Err("ioreg: exit 1".into())), ("end", ok(&["a"]))], &mut errs), Value::Null);
+        assert_eq!(busy_value(vec![("end", Err("plutil: exit 1".into()))], &mut errs), Value::Null);
+        assert_eq!(errs, ["gpu_busy_processes (start): ioreg: exit 1", "gpu_busy_processes (end): plutil: exit 1"]);
+    }
+
+    #[test]
+    fn own_children_are_not_other_gpu_processes() {
+        let ps = parse_ps("  1     0\n 50     1\n 51    50\n 52    51\n 60     1\n").unwrap();
+        let mine = self_and_children(50, &ps);
+        assert_eq!(mine, [50, 51, 52].into_iter().collect());
+        assert!(parse_ps("1 0\nx 1\n").is_err());
+        assert!(parse_ps("1\n").is_err());
     }
 }

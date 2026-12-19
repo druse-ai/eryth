@@ -6,8 +6,8 @@ body:
     attributes:
       value: |
         Please run `eryth report` and paste the file it writes below. Its sweep also checks that each mode's
-        greedy tokens match `--exact-plain` on a fixed public prompt (`--quick`: one round). It holds no path
-        under your home directory, no host name and no prompt of yours ([what it holds](https://github.com/druse-ai/eryth/blob/main/docs/report.md)).
+        greedy tokens match `--exact-plain` on a fixed public prompt (`--quick`: one round). It holds no file
+        path, no host name and no prompt of yours ([what it holds](https://github.com/druse-ai/eryth/blob/main/docs/report.md)).
 
         ```
         eryth report --model <snapshot dir> --quick
