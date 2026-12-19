@@ -22,9 +22,20 @@ How a benchmark row is run and judged clean. What is measured, the engines and t
 
 ## One GPU lock per Mac
 
-Every GPU job on the Mac holds the same lock file, `~/.cache/gpu.lock` (`GPU_LOCK`), through `lockf -k`. Without
-`-k`, `lockf` deletes the file on exit, the next waiter creates a new one, and two jobs run at once. Hold the lock
-only around GPU work, never around transfers or builds, and until the row's whole process tree has exited.
+Every GPU job on the Mac holds the same lock file, `~/.cache/gpu.lock` (`GPU_LOCK`), and holds it only around GPU
+work, never around transfers or builds, and until the row's whole process tree has exited. `tools/gpu_queue.py`
+(shell side `tools/gpu_queue.inc`) decides how each job waits for it, the same way in every script:
+
+- When a GPU job queue is installed (`GPU_QUEUE_CMD`, or the first line of `~/.cache/gpu.queue`, names a command
+  whose help names `--bench`), each row is `QUEUE --bench --name LABEL -- python3 tools/rowguard.py ...`. The queue
+  holds the lock, waits for a quiet machine, pauses or deprioritizes the services its policy names, and writes a
+  contention record for the job (the contract is in `tools/job_record.py`).
+- Otherwise each row is `lockf -k LOCK ... python3 tools/rowguard.py ...`. Without `-k`, `lockf` deletes the file
+  on exit, the next waiter creates a new one, and two jobs run at once.
+- Inside a running queue job (`P_JOB_ID` and `P_JOB_RECORD` set, e.g. a block of rows queued as one job by
+  `block.sh`) a row takes no lock: the job holds it, and a second `lockf` on it would wait for itself forever.
+
+Every row records how it was queued (`queue_mode`: `<queue> --bench`, `lockf`, `none`).
 
 ## Before a row
 
@@ -59,7 +70,19 @@ these is true:
   readable process accounts for gets the same limits plus 0.5 MB/s of allowance;
 - **thermal:** the row started above nominal thermal pressure;
 - **probe:** a probe failed during the row (`contended_probe`). Every failure is listed in `probe_failures` with its
-  phase and count.
+  phase and count;
+- **job record:** in a queue job, the queue's contention record over the row's window says so
+  (`contended_job_record`, below).
+
+In a queue job, `rowguard.py` still runs every check above, and after the row's tree has exited it reads the job's
+record (`P_JOB_RECORD`: samples of every process outside the job, 1 s apart). It waits up to 3 s for a sample that
+ends at or after the row end, takes the samples whose interval overlaps the row (a sample across an edge counts
+whole), and judges them by the record's thresholds, or where it has none by rowguard's: foreign CPU over 5% of one
+core on average or over 3 s in a row shorter than 60 s, foreign GPU over 50 ms, foreign disk over 200 MB. The row is
+contended when rowguard's own rule (`contended_rowguard`) or the window (`contended_job_record`) says so: the record
+can add contention, never remove it. A record that is missing, malformed or does not cover the window adds nothing
+and says why in `job_record.error`. The record as read (with its sha256) and the window's samples are kept next to
+the row's rowguard file.
 
 Desktop apps listed in `pause_during_row` (paths under `/Applications` only) are stopped with SIGSTOP before the gates
 run (the pause can wait up to `pause_min_run_s`, 20 s) and again every 2 s, and always continued after the row, also
@@ -85,7 +108,10 @@ marked as such and never mixed into a wall-clock column unmarked.
 `machine_state` (5 s samples: load, memory pressure, swap, GPU utilization, disk MB/s, the busiest processes, SMC
 temperatures, thermal pressure, system power and `energy_j` for tokens per joule), the guard's evidence per process
 (`cpu_evidence`, `foreign_cpu`, `foreign_gpu_ms`, `disk_evidence`, `foreign_disk`, `idle_pre`), the thermal state at
-the start and the worst during the row, and swap and `vm_stat` deltas around it.
+the start and the worst during the row, swap and `vm_stat` deltas around it, `queue_mode`, and in a queue job the
+`job_record` block: job id, services present and paused, the record's foreign CPU, GPU and disk over the row, whether
+the window was covered, and `mem_bw` (memory bandwidth per process is not measured without root; the record keeps
+swap I/O and foreign page-ins as proxies).
 
 ## Known limits
 
@@ -103,8 +129,8 @@ the start and the worst during the row, and swap and `vm_stat` deltas around it.
 
 - Row runners: `comp_driver.sh` (mometal and filliptm), `fair_driver.sh` (recommended and exact modes, CLI rows,
   llama-server and mlx-vlm drafters), `e022_driver.sh` (eryth 0.2.2), `canon_driver.sh` (eryth through
-  `tools/bench_compare.sh`), `block.sh` (one lock hold for a block of rows). They share `env.inc`, `locks.inc` and
-  `rowlib.inc` (gate, `tools/rowguard.py`, retries, per-try evidence).
+  `tools/bench_compare.sh`), `block.sh` (one GPU job for a block of rows). They share `env.inc`, `locks.inc`
+  (`tools/gpu_queue.inc`) and `rowlib.inc` (gate, queue, `tools/rowguard.py`, retries, per-try evidence).
 - Row commands: `race_client.py` (servers), `mlxspec.py` (mlx-vlm with a drafter), `clibench.sh` with
   `clibench_parse.py` and `tokcheck/` (bench CLIs, input ids checked), `mombench.sh`, `llm_preflight.py` (two chat
   requests before a long server run; exit 1 on a failed check).

@@ -10,8 +10,9 @@
 #      contended here is a name-based record (FOREIGN at the start, or a process outside the ignore list at >= 20 %
 #               ps %CPU in a state sample). tools/bench_compare.sh runs every row through tools/rowguard.py, whose
 #               verdict by process id and measured CPU seconds and GPU time replaces it (tools/rowannotate.py keeps
-#               this one as contended_name_rule). Run standalone rows the same way:
-#               lockf -k ~/.cache/gpu.lock python3 tools/rowguard.py INFO.json tools/bench.sh LABEL CMD...
+#               this one as contended_name_rule). Run standalone rows the same way, queued as tools/gpu_queue.py
+#               decides: QUEUE --bench --name LABEL -- python3 tools/rowguard.py INFO.json tools/bench.sh LABEL CMD...
+#               when a GPU job queue is installed, else lockf -k ~/.cache/gpu.lock python3 tools/rowguard.py ...
 #      ALLOW_UNPINNED=1 runs a command whose prompt file is not part of the canonical set (rows get
 #               "prompt_pinned": false); without it such a command is refused before it starts.
 # Prompts: every file after --ids or --chat-user in the command must be a file of the canonical prompt set

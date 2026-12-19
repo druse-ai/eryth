@@ -6,7 +6,8 @@ that eryth loads at start (see `apply_tune` in src/tune.mm and docs/design.md "P
   tools/autotune.py --exe build/eryth --model DIR ...
 
 Stdlib only. Every engine run is its own process (the knobs are compile-time macros of the kernels), started with
-QW_TUNE=off so no existing profile leaks in, and wrapped in `lockf -k` of each --lock file when given.
+QW_TUNE=off so no existing profile leaks in, and, when --lock names lock files, queued as one GPU job by
+tools/gpu_queue.py (a GPU job queue's `--bench` when one is installed, else `lockf -k` of each file).
 
 Phases:
   0. reference: the default config's greedy tokens and per-step top-5 logits (--dump-logits) on the bench prompt
@@ -40,6 +41,9 @@ import statistics
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gpu_queue  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE_DIR = os.path.dirname(HERE)
@@ -126,6 +130,7 @@ class Runner:
         self.base_env["QW_TUNE"] = "off"
         self.runs = 0
         self.gpu_s = 0.0
+        self.queue_modes = {}   # how the runs were queued: {mode: runs}
 
     def run(self, cfg, defaults, args, extra_env=None, timeout=1800, exe_args=None):
         env, nsg = env_of(cfg, defaults) if defaults else ({}, 0)
@@ -133,8 +138,10 @@ class Runner:
         e.update(env)
         e.update(extra_env or {})
         cmd = (exe_args or [self.a.exe]) + args + (["--nsg", str(nsg)] if nsg else [])
-        for lk in reversed(self.a.lock or []):  # outermost first, as given; -k keeps the file (plain lockf deletes
-            cmd = ["lockf", "-k", lk] + cmd     # it on exit, and the next locker would lock a different file)
+        if self.a.lock:   # outermost first, as given (lockf -k, or a job queue's --bench; tools/gpu_queue.py)
+            mode, pre, _ = gpu_queue.prefix("autotune", self.a.lock)
+            self.queue_modes[mode] = self.queue_modes.get(mode, 0) + 1
+            cmd = pre + cmd
         t0 = time.time()
         p = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=timeout)
         dt = time.time() - t0
@@ -253,8 +260,9 @@ def main():
     ap.add_argument("--ctx", default="auto", help="eryth --ctx of the A/B runs (auto: native context capped by memory)")
     ap.add_argument("--bench-ctx", type=int, default=8192, help="--ctx of the sweep and exactness runs")
     ap.add_argument("--out", help="profile path (default <engine>/tune/<chip id>.json)")
-    ap.add_argument("--lock", action="append", help="lockf -k this file around every GPU run (a lock file shared with "
-                    "other GPU jobs); repeat for several, outermost first")
+    ap.add_argument("--lock", action="append", help="queue every GPU run on this lock file shared with other GPU jobs "
+                    "(a job queue's --bench when installed, else lockf -k; tools/gpu_queue.py); repeat for several, "
+                    "outermost first")
     ap.add_argument("--mlx-python", help="python with mlx-vlm: enables the E2 gate (teacher-forced KL vs mlx-vlm)")
     ap.add_argument("--mlx-ref", help="existing tools/ref.py tfdir output for --ids (skips making one)")
     ap.add_argument("--passes", type=int, default=3, help="measured decode profile passes per run")
@@ -501,7 +509,7 @@ def main():
         "schema": "eryth-tune/1", "id": cid, "chip": chip, "env": env, **({"nsg": nsg} if nsg else {}),
         "verdict": verdict, "exactness": combo_cls if final else "E1 (defaults)",
         "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "tool": "tools/autotune.py", "wall_s": round(wall, 1),
-        "engine_runs": r.runs, "machine": host, "machine_state": state_summary,
+        "engine_runs": r.runs, "queue_modes": r.queue_modes, "machine": host, "machine_state": state_summary,
         "settings": {"model": a.model, "ctx_ab": a.ctx, "ctx_sweep": a.bench_ctx, "bench_prompt_tokens": a.bench_len, "exact_prompt": os.path.basename(a.ids),
                      "profile_passes": a.passes, "min_gain": a.min_gain, "ab_pairs": a.ab_reps, "defaults": defaults, "nax": nax},
         "noise": {"decode_sum_us_mean": round(d_mu, 1), "decode_sum_us_sd": round(d_sd, 2), "decode_keep_threshold": round(d_thr, 4),

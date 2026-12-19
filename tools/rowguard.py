@@ -2,7 +2,9 @@
 """Run one benchmark row (normally `tools/bench.sh ...`) inside the GPU lock, and judge whether anything else on the
 machine competed with it by process id and measured CPU and GPU time, never by process name or a %CPU peak.
 
-  rowguard.py INFO_JSON CMD...      run CMD as one row (under `lockf -k <gpu lock>`); exit code of CMD, 75 = refused
+  rowguard.py INFO_JSON CMD...      run CMD as one row inside the GPU lock (a GPU job queue or `lockf -k`, as
+                                    tools/gpu_queue.py decides; rowguard takes no lock itself); exit code of CMD,
+                                    75 = refused
   rowguard.py --cont-leftovers      continue (SIGCONT) apps a killed rowguard left stopped (see pause_during_row)
 
 Why: a name-based ignore list let another job of the same engine pass as "ours", and ps %CPU (a decaying
@@ -53,6 +55,18 @@ short-window estimate) flagged rows for system daemons that used well under 1 % 
    probe_failures as {probe, phase, count}. Thermal readings during the row are a record only, so their failures are
    listed but do not mark the row.
 
+5. Under a GPU job queue (`QUEUE --bench`, tools/gpu_queue.py; P_JOB_ID and P_JOB_RECORD set, tools/job_record.py)
+   the job already holds ~/.cache/gpu.lock, and the queue has waited for a quiet machine, paused or deprioritized the
+   services its policy names and samples every process outside the job into a contention record. After the row's tree has exited (before the
+   paused apps continue), rowguard waits up to 3 s for a record sample that ends at or after the row end, slices the
+   samples to [row start, row end] and judges that window by the record's thresholds (tools/job_record.py). The
+   row is contended when rowguard's own rule (contended_rowguard: contended_pid_rule or contended_thermal) OR the
+   window (contended_job_record) says so; the record can add contention, never remove it. A record that is missing,
+   malformed, of another format or does not cover the window adds nothing and says why in job_record.error; rowguard's
+   own sampling (1.-4.) always runs, as the fallback and as the cross-check. The record as read and the window's
+   samples are copied next to INFO_JSON (<info>.job-record.json, <info>.job-record.samples.jsonl) with the record's
+   sha256 in the block.
+
 pause_during_row (rowguard.conf, optional): executable path prefixes under /Applications of desktop apps to stop
 (SIGSTOP) right before the row and continue (SIGCONT) right after its tree has exited, e.g. a chat app that wakes up
 often. The apps then run at least pause_min_run_s (20) s between two rows. They are always continued: on normal exit,
@@ -65,8 +79,12 @@ thermal_max_during, contended_thermal, own_procs, own_helpers, cpu_evidence {pid
 foreign}, foreign_cpu {pid: [cmd, avg %, responsible pid, CPU s]}, foreign_gpu_ms, foreign_gpu_clients_new(_flagged),
 own_gpu_ms, gpu_attribution, disk_evidence {pid: cmd, mb, max_mbs, foreign}, foreign_disk {pid: [cmd, MB, max MB/s]},
 own_disk_mb, disk_unattributed, contended_disk, paused_during_row, leftovers_killed, probe_failures, contended_probe,
-contended_pid_rule. A row is contended when contended_pid_rule (foreign CPU, GPU or disk, or a failed probe) or
-contended_thermal (started above nominal pressure) is true; callers redo it.
+contended_pid_rule, queue_mode (<queue> --bench, lockf, none, unknown), queue_job {prefix, job_id, record, mode},
+job_record {record, sha256, job_id, queue_mode, services, services_paused, held, quiet, mem_bw, job_foreign, job_contended,
+window {foreign_cpu_s, foreign_cpu_avg_pct, foreign_gpu_ms, foreign_disk_mb, covered, gaps_ms, contended_reasons, ...},
+covered, contended, error}, contended_rowguard, contended_job_record, contended. A row is contended (`contended`) when
+contended_pid_rule (foreign CPU, GPU or disk, or a failed probe), contended_thermal (started above nominal pressure)
+or contended_job_record (the job record's window) is true; callers redo it.
 """
 import json
 import os
@@ -76,6 +94,9 @@ import subprocess
 import sys
 import time
 import ctypes
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import job_record  # noqa: E402
 
 try:
     _resp = ctypes.CDLL(None).responsibility_get_pid_responsible_for_pid
@@ -425,6 +446,12 @@ def cont_leftovers():
     print(json.dumps({"continued": done}))
 
 
+def queue_mode():
+    """How this row was queued: GPU_QUEUE_MODE as tools/gpu_queue.py set it (<queue> --bench, lockf, none); in a queue
+    job started some other way "queue job", else unknown (started by hand, outside the bench scripts)."""
+    return os.environ.get("GPU_QUEUE_MODE") or ("queue job" if job_record.job_env() else "unknown")
+
+
 def main():
     if sys.argv[1:] == ["--cont-leftovers"]:
         return cont_leftovers()
@@ -432,9 +459,10 @@ def main():
         sys.exit("usage: rowguard.py INFO_JSON CMD... | rowguard.py --cont-leftovers")
     info_path, cmd = sys.argv[1], sys.argv[2:]
     me = os.getpid()
-    info = {"rule": "rowguard v7 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds, "
+    info = {"rule": "rowguard v8 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds, "
                     "CPU and disk idle before the start, foreign disk I/O, failed probes fail closed, gates after "
-                    "the pause, baselines right before the start)",
+                    "the pause, baselines right before the start, job queue record window as a second verdict)",
+            "queue_mode": queue_mode(), "queue_job": job_record.job_env(),
             "cpu_avg_max": CPU_AVG_MAX, "cpu_s_max": CPU_S_MAX, "foreign_gpu_ms_min": FOREIGN_GPU_MS,
             "idle_gate": {"window_s": IDLE_WINDOW_S, "cpu_max_pct_of_core": CPU_IDLE_MAX, "disk_max_mbs": DISK_IDLE_MBS},
             "disk_rule": {"foreign_mb": DISK_FOREIGN_MB, "foreign_mbs": DISK_FOREIGN_MBS, "window_s": DISK_WINDOW_S,
@@ -566,6 +594,7 @@ def main():
     sys0, swap0 = sys_disk_bytes(), swap_io_bytes()
     resid = []                    # [(t, system bytes - readable pids' bytes - swap bytes)] every 2 s
     seen = {}                     # pid -> [cmd, first CPU s, last CPU s, ps %cpu peak, responsible pid]
+    row_start = time.time()       # the row window the job queue's record is sliced to starts here
     try:
         p = subprocess.Popen(cmd, start_new_session=True)
     except Exception:
@@ -699,6 +728,12 @@ def main():
             killed.extend(alive)
         time.sleep(0.5)
     info["tree_exit_wait_s"] = round(time.time() - t3, 1)
+    row_end = time.time()
+    # the job queue record's view of the same window (read before the paused apps continue, so the sample that
+    # straddles the row end does not see them wake up)
+    if info["queue_job"]:
+        info["job_record"] = job_record.for_row(info["queue_job"]["record"], row_start * 1000, row_end * 1000,
+                                                copy_to=os.path.splitext(info_path)[0] + ".job-record", clock=time)
     pauser.cont()
     if pauser.paused:
         info["paused_during_row"] = pauser.record()
@@ -783,6 +818,12 @@ def main():
     info["contended_probe"] = bool(failures(("row",)))
     info["contended_pid_rule"] = bool(foreign_cpu or fg or new_flag or foreign_disk or un_flag or info["contended_probe"])
     info["thermal_max_during"] = tmax
+    # v8: the row's verdict. rowguard's own measurement, OR the job queue record's window when there is one; the
+    # record can add contention, never remove it, and a record that is missing, malformed or does not cover the
+    # window adds nothing (its job_record.error says why).
+    info["contended_rowguard"] = bool(info["contended_pid_rule"] or info["contended_thermal"])
+    info["contended_job_record"] = bool((info.get("job_record") or {}).get("contended"))
+    info["contended"] = info["contended_rowguard"] or info["contended_job_record"]
     json.dump(info, open(info_path, "w"))
     try:
         open(last_file, "w").write(str(time.time()))  # the REST_S clock starts when the row's tree is gone
