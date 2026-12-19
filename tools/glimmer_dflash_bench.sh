@@ -9,7 +9,7 @@
 #   ERYTH_COMMIT). FAST=1 adds a third run per pair, "fast": drafted with --fast-verify 1 --pld 0 (tensor-op verify
 #   passes, M5), compared with plain too but not guaranteed identical, so a difference there does not fail the run.
 #   LLAMA_BIN (llama.cpp build/bin) + GGUF + DF_GGUF (the drafter's GGUF): adds a mode "llama<N>" per N in LLAMA_N
-#   ["7 15"]: llama-server on the same ids with --spec-type draft-dflash2 --spec-draft-n-max N (tools/llama_h2h.py ids),
+#   ["7 15"; set and empty: none]: llama-server on the same ids with --spec-type draft-dflash2 --spec-draft-n-max N (tools/llama_h2h.py ids),
 #   compared with plain the same way (reported, does not fail the run). LLAMA_NG="N ..." adds "llamang<N>": the same
 #   with --spec-type draft-dflash2,ngram-simple and LLAMA_NG_ARGS (ngram settings). PLD=N adds "pld": --dflash with
 #   bit-identical verify and --pld N (prompt lookup), compared with plain the same way. BASE_MODES="plain" leaves
@@ -71,7 +71,7 @@ fi
 fail=0
 for r in $(seq "${R0:-1}" "$REPS"); do
   for n in $NAMES; do
-    ms=(${BASE_MODES:-plain dflash}); [ "${FAST:-0}" = 1 ] && ms+=(fast); [ -n "${LLAMA_BIN:-}" ] && for k in ${LLAMA_N:-7 15}; do ms+=("llama$k"); done
+    ms=(${BASE_MODES:-plain dflash}); [ "${FAST:-0}" = 1 ] && ms+=(fast); [ -n "${LLAMA_BIN:-}" ] && for k in ${LLAMA_N-7 15}; do ms+=("llama$k"); done
     [ -n "${LLAMA_BIN:-}" ] && for k in ${LLAMA_NG:-}; do ms+=("llamang$k"); done
     [ -n "${LLAMA_BIN:-}" ] && [ "${LLAMA_PLAIN:-0}" = 1 ] && ms+=(plain_llama)
     [ -n "${PLD:-}" ] && ms+=(pld)
