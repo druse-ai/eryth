@@ -81,15 +81,19 @@ GPU, macOS 27.2, prefill matmuls as tensor ops); `tools/glimmer_exact_row.py` ma
 | M4 Max | 8K (7,936) | 128 / 128 | 0 | 0.069 / 1.75 | 5.9e-4 / 5.3e-3 (9 layers) | 2.7e-5 / 3.7e-3 (9 layers) |
 | M4 Max | 16K (16,128) | 128 / 128 | 0 | 0.073 / 1.08 | 6.0e-4 / 5.3e-3 (9 layers) | 2.7e-5 / 3.7e-3 (9 layers) |
 | M4 Max | 32K (32,512) | 127 / 128 | 0.026 | 0.079 / 1.07 | 6.3e-4 / 6.7e-3 (9 layers) | 2.7e-5 / 3.7e-3 (9 layers) |
-| M5 Max | 2K (1,792) | 128 / 128 | 0 | 0.076 / 1.49 | 5.7e-4 / 5.0e-3 (52 layers) | 2.7e-5 / 3.0e-3 (52 layers) |
-| M5 Max | 8K (7,936) | 128 / 128 | 0 | 0.080 / 3.49 | 5.9e-4 / 5.3e-3 (52 layers) | 2.7e-5 / 3.7e-3 (52 layers) |
-| M5 Max | 16K (16,128) | 128 / 128 | 0 | 0.077 / 2.57 | 6.1e-4 / 6.3e-3 (52 layers) | 2.8e-5 / 3.5e-3 (52 layers) |
-| M5 Max | 32K (32,512) | 128 / 128 | 0 | 0.079 / 1.29 | 6.3e-4 / 6.7e-3 (9 layers) | 2.4e-5 / 4.0e-3 (9 layers) |
+| M5 Max | 2K (1,792) | 128 / 128 | 0 | 0.079 / 1.69 | 5.7e-4 / 5.0e-3 (52 layers) | 2.7e-5 / 3.0e-3 (52 layers) |
+| M5 Max | 8K (7,936) | 128 / 128 | 0 | 0.081 / 3.61 | 5.9e-4 / 5.3e-3 (9 layers) | 2.4e-5 / 3.7e-3 (9 layers) |
+| M5 Max | 16K (16,128) | 128 / 128 | 0 | 0.084 / 2.54 | 6.0e-4 / 5.3e-3 (9 layers) | 2.4e-5 / 3.5e-3 (9 layers) |
+| M5 Max | 32K (32,512) | 128 / 128 | 0 | 0.080 / 1.14 | 6.3e-4 / 6.7e-3 (9 layers) | 2.4e-5 / 4.0e-3 (9 layers) |
 
 Rows marked 9 layers check layers 0-3, 25-27, 50 and 51 (local and global layers at both ends and the middle). The
 MLP half is nearly bit-exact (median 0); the attention half carries the difference between fp32 and half/bf16 MMA
 inputs. On the M4 Max at 32K, eryth's 87th token is a near-tie: the reference's top logprob is 0.026 above that of
 eryth's token, and teacher-forced from eryth's token the next 41 agree.
+
+Plain greedy rows: M4 Max eryth 7fde2d6, M5 Max 84f7b21. The M5 default (DFlash 2 and prompt lookup, tensor-op verify,
+84f7b21), 256 tokens teacher-forced: 256 / 256 at 2K and 8K, 254 / 256 at 16K (gaps 0.052 and 0.031), 255 / 256 at
+32K (0.037, at token 87, the near-tie above); every disagreement is a token whose logprob is within 0.06 of the top.
 
 ## Speed
 
