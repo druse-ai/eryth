@@ -290,6 +290,16 @@ fn gpu_busy() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// efficiency cores from hw.nperflevels and hw.perflevel1.physicalcpu: a CPU with one perf level (some virtual
+/// machines) has none, and no perflevel1; any other missing value is a probe error
+fn efficiency_cores(nperflevels: Option<i64>, perflevel1: Option<i64>) -> Result<i64, String> {
+    match (nperflevels, perflevel1) {
+        (_, Some(n)) => Ok(n),
+        (Some(1), None) => Ok(0),
+        _ => Err("sysctl hw.perflevel1.physicalcpu".into()),
+    }
+}
+
 fn gpu_cores() -> Result<i64, String> {
     let v: Value = serde_json::from_str(&sh(&["system_profiler", "SPDisplaysDataType", "-json"], None)?)
         .map_err(|e| e.to_string())?;
@@ -342,7 +352,8 @@ fn machine_section(errs: &mut Vec<String>) -> Map<String, Value> {
     probe("model_id", s("hw.model"), errs);
     probe("chip", s("machdep.cpu.brand_string"), errs);
     probe("cpu_performance_cores", i("hw.perflevel0.physicalcpu"), errs);
-    probe("cpu_efficiency_cores", i("hw.perflevel1.physicalcpu"), errs);
+    let eff = efficiency_cores(sysctl_int("hw.nperflevels"), sysctl_int("hw.perflevel1.physicalcpu"));
+    probe("cpu_efficiency_cores", eff.map(Value::from), errs);
     probe("gpu_cores", gpu_cores().map(Value::from), errs);
     let ram = sysctl_int("hw.memsize").map(|b| json!((b as f64 / (1u64 << 30) as f64).round()));
     probe("ram_gb", ram.ok_or("sysctl hw.memsize".into()), errs);
@@ -730,6 +741,14 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_perf_level_has_no_efficiency_cores() {
+        assert_eq!(super::efficiency_cores(Some(1), None), Ok(0));
+        assert_eq!(super::efficiency_cores(Some(2), Some(4)), Ok(4));
+        assert!(super::efficiency_cores(Some(2), None).is_err());
+        assert!(super::efficiency_cores(None, None).is_err());
+    }
+
     use super::*;
 
     #[test]

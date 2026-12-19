@@ -38,6 +38,16 @@ MODES = ["--exact-plain", "default", "--mtp 1", "--mtp 2", "--mtp 3", "--dflash"
 TYPES = {"str": str, "bool": bool, "null": type(None), "obj": dict, "list": list}
 WARMUPS = ["--exact-plain", "--mtp 1", "--dflash"]
 GLIMMER_MODES = ["plain", "--dflash", "--dflash --pld 0", "--dflash --fast-verify 0"]
+
+
+def host_gpu_gaps():
+    """The machine probes this host cannot answer, found without the report's code: on a Mac with an Apple GPU
+    (an AGX accelerator in the IO registry and a GPU core count in system_profiler) there are none; a virtual machine's
+    paravirtual GPU has neither, so its report has no GPU core count and no GPU client list."""
+    reg = subprocess.run(["ioreg", "-r", "-c", "IOAccelerator", "-d", "1"], capture_output=True, text=True).stdout
+    prof = subprocess.run(["system_profiler", "SPDisplaysDataType"], capture_output=True, text=True).stdout
+    agx, cores = "AGXAccelerator" in reg, re.search(r"Total Number of Cores: \d+", prof) is not None
+    return set() if agx and cores else {*([] if cores else ["gpu_cores"]), *([] if agx else ["gpu_busy_processes"])}
 GLIMMER_WARMUPS = ["plain", "--dflash"]
 GLIMMER = "Muse-Glimmer-1.5-30B-INT4"
 # config.json of meta-models/Muse-Glimmer-1.5-30B-INT4, the fields the report reads
@@ -172,6 +182,14 @@ class Report(unittest.TestCase):
         self.log = self.root / "modes.log"
         self.out = self.root / "out" / "report.json"
         self.out.parent.mkdir()
+
+    def assert_machine_probes(self, errs):
+        """No machine probe error on an Apple GPU Mac; elsewhere only the GPU probes the host itself cannot answer."""
+        gaps = host_gpu_gaps()
+        if not gaps:
+            self.assertEqual(errs, [])
+        for e in errs:
+            self.assertIn(re.split(r"[ :]", e, maxsplit=1)[0], gaps, errs)
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -419,7 +437,7 @@ class Report(unittest.TestCase):
         self.assertEqual((m["dflash"]["found"], m["dflash"]["dir"]), (True, f"{GLIMMER}-assistant"))
         self.assertEqual(m["dflash"]["sha256"], hashlib.sha256(b"dflash 2 for glimmer").hexdigest())
         self.assertEqual(rep["presets"], {"default": "none", "settings": None, "all": {}}, "Glimmer has no presets")
-        self.assertEqual(rep["machine"]["probe_errors"], [])
+        self.assert_machine_probes(rep["machine"]["probe_errors"])
 
     def test_glimmer_in_the_hugging_face_cache(self):
         # no tensor ops: every mode verifies bit-identically; the repo id stays, the drafter is the cache's
@@ -513,7 +531,7 @@ class Report(unittest.TestCase):
         self.assertEqual(rep["model"]["shape"], {"layers": 52, "hidden_size": 6656, "vocab_size": 202048, "experts": None})
         self.assertEqual((rep["model"]["bits"], rep["model"]["group_size"]), (4, 256))
         self.assertEqual(rep["presets"]["default"], "none")
-        self.assertEqual(rep["machine"]["probe_errors"], [])
+        self.assert_machine_probes(rep["machine"]["probe_errors"])
         self.assert_private(body)
 
     @needs_model
