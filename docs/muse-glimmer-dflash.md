@@ -89,10 +89,10 @@ limit.
 
 | prompt | plain | DFlash 2 alone, bit-identical | drafted, bit-identical (`--fast-verify 0`) | drafted (default) | llama.cpp plain | llama.cpp drafted (fastest) |
 |---|---|---|---|---|---|---|
-| 2K | 0.25 [0.25-0.26] | 0.59 [0.57-0.63] | 0.60 [0.57-0.61] | 1.49 [1.33-1.77]* | 0.24 [0.24-0.25] | 1.97 [1.88-1.97]* |
-| 8K | 0.25 [0.24-0.25] | 0.40 [0.37-0.40] | 0.62 [0.58-0.69] | 1.41 [1.35-1.48]* | 0.23 [0.23-0.24] | 1.26 [1.14-1.30]* |
-| 16K | 0.25 [0.23-0.26] | 0.39 [0.38-0.41] | 0.54 [0.49-0.55] | 0.76 [0.70-0.79] | 0.23 [0.23-0.23] | 0.58 [0.57-0.59] |
-| 32K | 0.25 [0.24-0.25] | 0.41 [0.39-0.43] | 0.51 [0.50-0.54] | 0.62 [0.62-0.65] | 0.21 [0.21-0.22] | 0.40 [0.40-0.41] |
+| 2K | 0.26 [0.26-0.27] | 0.61 [0.59-0.69] | 0.63 [0.60-0.67] | 1.82 [1.60-2.60]* | 0.25 [0.24-0.25] | 2.35 [2.04-2.50]* |
+| 8K | 0.26 [0.25-0.26] | 0.41 [0.39-0.42] | 0.67 [0.62-0.73] | 1.67 [1.52-1.81]* | 0.24 [0.23-0.24] | 1.40 [1.22-1.45]* |
+| 16K | 0.25 [0.24-0.26] | 0.41 [0.40-0.43] | 0.58 [0.52-0.58] | 0.78 [0.73-0.87]* | 0.23 [0.22-0.23] | 0.59 [0.59-0.62] |
+| 32K | 0.25 [0.25-0.25] | 0.43 [0.40-0.43] | 0.52 [0.51-0.52] | 0.62 [0.62-0.72]* | 0.21 [0.21-0.22] | 0.40 [0.40-0.43] |
 
 `--draft-test FILE` drafts from a token list instead (`FILE:wrong` makes one draft wrong every third round), which
 tests the verify path alone.
@@ -131,10 +131,10 @@ median decode tokens/s [min-max]. Each seed samples a different text, so drafted
 
 Drafting, measured on the M5 Max at depth 2K or 8K (`--draft-test`, `GL_VPROF` / `GL_DPROF` profiles):
 
-- **`g_mvn` variants** (`--verify-bench`, ms at 4 / 8 / 16 rows against 34.6 / 70.4 / 218): 4 weight rows per
-  simdgroup 48 / 96 / 312 (register spills); one row per simdgroup 40.6 / 104 / 549; codes as half, or 1, 4 or 8
-  simdgroups per threadgroup: no change; x copied to fp32 first 40.4 / 82.6 / 513; x staged in threadgroup memory 39.0
-  / 73.2 / 156 (slower where `g_mvn` runs, at 5 rows and fewer).
+- **`g_mvn` variants** (`--verify-bench`, ms at 4 / 8 / 16 rows against `g_mvn`'s 34.6 / 70.4 / 218 in the same
+  session): 4 weight rows per simdgroup 48 / 96 / 312 (register spills); one row per simdgroup 40.6 / 104 / 549; codes
+  as half, or 1, 4 or 8 simdgroups per threadgroup: no change; x copied to fp32 first 40.4 / 82.6 / 513; x staged in
+  threadgroup memory 39.0 / 73.2 / 156 (slower where `g_mvn` runs, at 5 rows and fewer).
 - **`g_nx` shapes** (ms at 1 row, against 42.3; at 16 rows against 50.5): about 320, 2,560 or 5,120
   threadgroups a matrix 47.8, 42.5, 43.6; 8-token tiles 41.3 (8 rows at most); 128 weight rows x K steps of
   32 40.7, 52.1 at 16; K steps of 128 66.6. With the dequantization removed (a probe, wrong values) a pass takes

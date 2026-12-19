@@ -252,8 +252,8 @@ void Glimmer::compile() {
   }
   nax = getenv("GL_NAX") ? atoi(getenv("GL_NAX")) != 0 : nax_hw;
   // decode matvec shapes per matrix (simdgroups, rows per simdgroup, weights per lane), measured per GPU generation
-  // (M5 Max, generation 17). 16 weights per lane everywhere: with 32 for qkvg, gu and head plain decode ties (within
-  // 1%) and the multi-row verify kernel that must match it is 5-7% slower drafted (docs/muse-glimmer.md, Kept off)
+  // (M5 Max, generation 17). 16 weights per lane everywhere: with 32 for qkvg, gu and head the 1-row pass ties and
+  // the multi-row verify kernel that must match it is slower (docs/muse-glimmer.md, Kept off)
   if (nax_hw)
     for (auto& [w, v] : std::map<std::string, std::array<int, 3>>{
              {"qkvg", {1, 1, 16}}, {"o", {1, 4, 16}}, {"gu", {2, 1, 16}}, {"down", {1, 4, 16}}, {"head", {2, 1, 16}}})
