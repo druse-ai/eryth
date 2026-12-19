@@ -157,10 +157,10 @@ Measured on the M4 Max unless marked M5, 2K prefill or decode at depth 2,048 / 1
   tile: 906 and 903 against 905 tok/s prefill at 8K, 763 (2 heads) against 761 at 32K (N=1).
 - **M5 prefill matmul variants:** K steps of 64 or 128, 64x128 tiles, 8 simdgroups, reads two or four K steps ahead,
   split K: none beat 32x128 tiles, K step 32, reads a step ahead.
-- **32 weights per lane in the decode matvecs of qkvg, gate/up and the LM head (M5):** the 1-row decode pass is 0.8%
-  faster (26.63 against 26.85 ms of GPU time at depth 2,048), but the multi-row verify kernel `g_mvn` has to sum K in
-  the same lanes to stay bit-identical, and then takes 37.6 / 80.0 / 351 ms at 4 / 8 / 16 rows against 34.6 / 70.4 /
-  218 (`--verify-bench 7 --fast-verify 0`, depth 1,792), so `--fast-verify 0` drafts slower; tensor-op verify is
+- **32 weights per lane in the decode matvecs of qkvg, gate/up and the LM head (M5):** the 1-row decode pass takes the
+  same time (26.71 against 26.65 ms of GPU time), but the multi-row verify kernel `g_mvn` has to sum K in the same
+  lanes to stay bit-identical, and then takes 37.6 / 80.0 / 351 ms at 4 / 8 / 16 rows against 35.0 / 70.5 / 219
+  (`--verify-bench 7 --fast-verify 0`, depth 1,792), so `--fast-verify 0` drafts slower; tensor-op verify is
   unaffected. Try it with `GL_MVS="qkvg=1,1,32;gu=2,1,32;head=2,1,32"`.
 - **Decode attention prefetching the next K and V:** 8.3 against 5.7 ms at 131K; M5 passes 26.8 against 26.6 ms at
   2K, 28.5 against 27.5 at 32K.

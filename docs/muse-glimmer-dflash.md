@@ -54,9 +54,9 @@ generate) costs acceptance, never output.
   rounds with that many drafts; every 8th round tries one more draft than the best, and with `g_nx` rounds 1 and 3
   try 15. `--df K` caps the drafts, `--df-fixed` drafts K every round.
 
-A verify pass at depth 2K on the M5 Max (`--verify-bench`, median GPU ms) with `g_mvn` costs 26.6 ms for 1 row,
-34.6 for 4, 42.5 for 5, 51.4 for 6, 70.4 for 8 and 218 for 16 (about 8.7 ms a row); with `g_nx`, 44.6 for 6, 45.8
-for 8 and 50.5 for 16. A draft of 2 to 4 tokens takes 5.4 to 7.3 ms; a lookup round drafts nothing.
+A verify pass at depth 2K on the M5 Max (`--verify-bench`, median GPU ms) with `g_mvn` costs 26.7 ms for 1 row, 35.0
+for 4, 43.0 for 5, 51.6 for 6, 70.5 for 8 and 219 for 16 (8.6-8.9 ms a row from 4 to 9 rows); with `g_nx`, 44.6 for 6,
+45.8 for 8 and 50.5 for 16. A draft of 2 to 4 tokens takes 5.4 to 7.3 ms; a lookup round drafts nothing.
 
 M5 Max (Mac17,14, 40-core GPU, 128 GB, macOS 27.2), eryth `84f7b21`, llama.cpp `79513e8fb` on the Q4_K GGUFs of
 the same weights and drafter ([muse-glimmer.md](muse-glimmer.md)), greedy, the same prompt ids for both engines, 256
