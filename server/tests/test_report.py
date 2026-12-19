@@ -1,7 +1,8 @@
 """`eryth report` and the server's GET /report against mock_engine.py: no GPU, no weights.
 
 Checks the JSON against docs/report-schema.json (every key, no extra ones, every type), the sweep's order and
-token comparison, that a malformed engine row is refused, that a failed probe gives null, the server's /report
+token comparison, Muse Glimmer's modes, prompt and exactness claims (and that the real binary's Glimmer CLI takes
+every mode's flags), that a malformed engine row is refused, that a failed probe gives null, the server's /report
 cache and its one-at-a-time limit, and that nothing private leaks: no home directory (the real one, or the one the
 report runs under), no model, drafter, cache or temp path, no host or user name, and none of the roots absolute
 paths start with here (LEAKS). The model, drafters, cache, temp dir and home dir live under /private/tmp in a dir
@@ -28,7 +29,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from util import HAVE_MODEL, MODEL_DIR, SERVER, needs_model
+from util import GLIMMER_MODEL_DIR, HAVE_MODEL, MODEL_DIR, SERVER, needs_glimmer, needs_model
 
 BIN = os.environ.get("ERYTH_BIN") or str(SERVER.parent / "build" / "eryth")
 SCHEMA = json.loads((SERVER.parent / "docs" / "report-schema.json").read_text())
@@ -36,6 +37,14 @@ MOCK = f"{sys.executable} {SERVER / 'mock_engine.py'}"
 MODES = ["--exact-plain", "default", "--mtp 1", "--mtp 2", "--mtp 3", "--dflash", "--draft auto"]
 TYPES = {"str": str, "bool": bool, "null": type(None), "obj": dict, "list": list}
 WARMUPS = ["--exact-plain", "--mtp 1", "--dflash"]
+GLIMMER_MODES = ["plain", "--dflash", "--dflash --pld 0", "--dflash --fast-verify 0"]
+GLIMMER_WARMUPS = ["plain", "--dflash"]
+GLIMMER = "Muse-Glimmer-1.5-30B-INT4"
+# config.json of meta-models/Muse-Glimmer-1.5-30B-INT4, the fields the report reads
+GLIMMER_CONFIG = {"model_type": "muse_glimmer", "architectures": ["MuseGlimmerForConditionalGeneration"],
+                  "quantization_config": {"quant_method": "fractional_q4", "bits": 4, "group_size": 256},
+                  "text_config": {"model_type": "muse_glimmer_text", "num_hidden_layers": 52, "hidden_size": 6656,
+                                  "vocab_size": 202048}}
 MARKER = "SecretDrive"
 # where the absolute paths of a Mac start: none may appear anywhere in a report
 LEAKS = ("/Volumes/", "/private/", "/Users/", "/var/folders/", "/tmp/", "models--", "snapshots/")
@@ -129,6 +138,29 @@ def make_model(root):
     return m, cache
 
 
+def make_glimmer(root, hf=False):
+    """A Muse Glimmer model dir (config.json, the tokenizer files when setup.sh fetched them, a fake safetensors
+    file) and its DFlash 2 drafter: beside it as <model>-assistant (models/meta-models/...), or with hf in the
+    Hugging Face cache layout, the drafter then in the drafter cache root/eryth-cache/glimmer/dflash2."""
+    if hf:
+        m = root / "hub" / f"models--meta-models--{GLIMMER}" / "snapshots" / "a40eef960bfbb0afd41ced4ba1fc168f46d968bf"
+        drafter = root / "eryth-cache" / "glimmer" / "dflash2"
+    else:
+        m = root / "models" / "meta-models" / GLIMMER
+        drafter = m.parent / f"{GLIMMER}-assistant"
+    m.mkdir(parents=True)
+    for f in ("tokenizer.json", "chat_template.jinja", "tokenizer_config.json", "generation_config.json"):
+        if (GLIMMER_MODEL_DIR / f).is_file():
+            shutil.copy(GLIMMER_MODEL_DIR / f, m / f)
+    (m / "config.json").write_text(json.dumps(GLIMMER_CONFIG))
+    (m / "model-00001-of-00004.safetensors").write_bytes(b"\0" * 4096)
+    drafter.mkdir(parents=True)
+    (drafter / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "hidden_size": 6656,
+                                                      "vocab_size": 202048}))
+    (drafter / "model.safetensors").write_bytes(b"dflash 2 for glimmer")
+    return m, drafter
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         # outside /Users: a path that leaks shows up as itself, not as /Users/<user>
@@ -201,6 +233,9 @@ class Report(unittest.TestCase):
         self.assertIsNone(plain["acceptance"])
         self.assertEqual(self.log.read_text().split("\n")[:-1], WARMUPS + MODES, "an untimed warm-up per drafter first")
         self.assertAlmostEqual(rep["sweep"]["rows"][2]["acceptance"], 0.8)
+        self.assertEqual(rep["sweep"]["rows"][2]["tokens_per_round"], 2.54, "127 tokens in 50 rounds")
+        self.assertIsNone(plain["tokens_per_round"])
+        self.assertEqual(rep["model"]["shape"], {"layers": None, "hidden_size": None, "vocab_size": None, "experts": None})
         self.assertEqual(rep["sweep"]["rows"][5]["args"], ["--dflash", "<dflash>"])
         self.assert_private(r.stdout)
 
@@ -345,6 +380,90 @@ class Report(unittest.TestCase):
         self.assertEqual(self.log.read_text().split("\n")[:-1], WARMUPS[:2] + MODES[:5])
         self.assertFalse(rep["model"]["dflash"]["found"])
 
+    def glimmer_report(self, *args, hf=False, **env):
+        """`eryth report --quick` on a Muse Glimmer model dir: (report, model dir, drafter dir)"""
+        shutil.rmtree(self.cache)
+        self.model, drafter = make_glimmer(self.root, hf)
+        r = self.run_report("--quick", *args, env=env)
+        rep = json.loads(r.stdout)
+        check({**SCHEMA["common"], **SCHEMA["cli"]}, rep)
+        self.assert_private(r.stdout)
+        return rep, drafter
+
+    def test_glimmer_modes_prompt_and_exactness(self):
+        # a GPU with tensor ops: the default verify is not bit-identical, --fast-verify 0 is
+        rep, drafter = self.glimmer_report(MOCK_NAX="1")
+        sw = rep["sweep"]
+        self.assertEqual([x["mode"] for x in sw["rows"]], GLIMMER_MODES)
+        self.assertEqual(self.log.read_text().split("\n")[:-1], GLIMMER_WARMUPS + GLIMMER_MODES)
+        self.assertEqual(sw["prompt"], "eryth-prompts-v1 2K (Muse Glimmer tokenizer)")
+        self.assertEqual((sw["prompt_tokens"], sw["prompt_sha256"]),
+                         (1792, "13bec8cd68e5a053ddb75b5ae0c5a662cfefb22394ea21ed9fa850d4244a8e73"),
+                         "Glimmer's own ids (tools/prompt_set/glimmer_manifest.json)")
+        rows = {x["mode"]: x for x in sw["rows"]}
+        self.assertEqual({m: x["claims_exact"] for m, x in rows.items()},
+                         {"plain": True, "--dflash": False, "--dflash --pld 0": False, "--dflash --fast-verify 0": True})
+        self.assertEqual({x["draft"] for x in sw["rows"][1:]}, {"dflash"})
+        self.assertEqual((rows["plain"]["draft"], rows["plain"]["args"]), ("none", []))
+        self.assertEqual(rows["--dflash --fast-verify 0"]["args"], ["--dflash", "<dflash>", "--fast-verify", "0"])
+        for x in sw["rows"]:
+            self.assertEqual((x["runs"], x["failed"], x["errors"], x["preset"]), (1, 0, [], "none"), x)
+            self.assertIsNone(x["acceptance"], "Glimmer's row has no drafted and accepted totals")
+        self.assertTrue(all(x["matches_exact_plain"] for x in sw["rows"][1:]))
+        self.assertEqual(rows["--dflash"]["tokens_per_round"], 5.08, "127 tokens in 25 rounds")
+        self.assertIsNone(rows["plain"]["tokens_per_round"])
+        m = rep["model"]
+        self.assertEqual((m["model_type"], m["bits"], m["group_size"], m["hf_repo"]), ("muse_glimmer", 4, 256, None))
+        self.assertEqual(m["shape"], {"layers": 52, "hidden_size": 6656, "vocab_size": 202048, "experts": None})
+        self.assertEqual(m["mtp"], {"found": False, "builtin": False, "file": None, "sha256": None})
+        self.assertEqual((m["dflash"]["found"], m["dflash"]["dir"]), (True, f"{GLIMMER}-assistant"))
+        self.assertEqual(m["dflash"]["sha256"], hashlib.sha256(b"dflash 2 for glimmer").hexdigest())
+        self.assertEqual(rep["presets"], {"default": "none", "settings": None, "all": {}}, "Glimmer has no presets")
+        self.assertEqual(rep["machine"]["probe_errors"], [])
+
+    def test_glimmer_in_the_hugging_face_cache(self):
+        # no tensor ops: every mode verifies bit-identically; the repo id stays, the drafter is the cache's
+        rep, _ = self.glimmer_report(hf=True)
+        self.assertEqual((rep["model"]["hf_repo"], rep["model"]["revision"]),
+                         (f"meta-models/{GLIMMER}", "a40eef960bfbb0afd41ced4ba1fc168f46d968bf"))
+        self.assertEqual(rep["model"]["dflash"]["dir"], "dflash2")
+        self.assertTrue(all(x["claims_exact"] for x in rep["sweep"]["rows"]))
+        self.assertEqual([x["mode"] for x in rep["sweep"]["rows"]], GLIMMER_MODES)
+
+    def test_glimmer_without_its_drafter_runs_plain_only(self):
+        self.model, drafter = make_glimmer(self.root)
+        shutil.rmtree(drafter)
+        rep = json.loads(self.run_report("--quick").stdout)
+        self.assertEqual([x["mode"] for x in rep["sweep"]["rows"]], ["plain"])
+        self.assertEqual(self.log.read_text().split("\n")[:-1], ["plain", "plain"])
+        self.assertFalse(rep["model"]["dflash"]["found"])
+
+    def test_a_bad_glimmer_row_is_refused(self):
+        rep, _ = self.glimmer_report(MOCK_BAD_ROW="--dflash --pld 0", MOCK_FAIL_MODE="--dflash --fast-verify 0")
+        rows = {x["mode"]: x for x in rep["sweep"]["rows"]}
+        for m in ("--dflash --pld 0", "--dflash --fast-verify 0"):
+            self.assertEqual((rows[m]["failed"], rows[m]["decode_tps"], rows[m]["claims_exact"]), (1, None, None), rows[m])
+        self.assertIn("result row: invalid type", rows["--dflash --pld 0"]["errors"][0])
+        self.assertTrue(rows["--dflash --fast-verify 0"]["errors"][0].endswith("cannot open <model>/model.safetensors"))
+
+    def test_the_glimmer_cli_takes_every_mode(self):
+        # the real binary (not the mock): Muse Glimmer's CLI parses every mode's flags, then stops at the config.json
+        # check (no GPU work); a flag it does not take stops it with "unknown arg" first, as --exact-plain shows
+        rep, drafter = self.glimmer_report()
+        ids = self.root / "ids.txt"
+        ids.write_text("1 2 3\n")
+        def cli(args):
+            r = subprocess.run([BIN, "--model", str(self.model), "--ids", str(ids), "--gen", "128", *args, "--out",
+                                str(self.root / "tok.txt")], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.returncode, 0)
+            return r.stderr
+        for row in rep["sweep"]["rows"]:
+            args = [str(drafter) if a == "<dflash>" else a for a in row["args"]]
+            err = cli(args)
+            self.assertNotIn("unknown arg", err, row["mode"])
+            self.assertIn("text_config.intermediate_size missing", err, row["mode"])
+        self.assertIn("unknown arg --exact-plain", cli(["--exact-plain"]))
+
     def server(self, **env):
         """Starts `eryth server` on the mock engine and waits until it answers; returns (process, GET function)."""
         port = _free_port()
@@ -378,6 +497,23 @@ class Report(unittest.TestCase):
         check({**SCHEMA["common"], **SCHEMA["server"]}, rep)
         self.assertEqual(rep["model"]["hf_repo"], "mlx-community/Qwen4-35B-A3B-4bit")
         self.assertEqual(rep["model"]["dflash"]["dir"], "dflash2")
+        self.assert_private(body)
+
+    @needs_glimmer
+    def test_server_report_for_glimmer(self):
+        shutil.rmtree(self.cache)
+        self.model, _ = make_glimmer(self.root)
+        shutil.copy(GLIMMER_MODEL_DIR / "config.json", self.model / "config.json")  # the checkpoint's own
+        _, get = self.server()
+        code, body = get("/report")
+        self.assertEqual(code, 200, body)
+        rep = json.loads(body)
+        check({**SCHEMA["common"], **SCHEMA["server"]}, rep)
+        self.assertEqual((rep["model"]["model_type"], rep["model"]["dflash"]["dir"]), ("muse_glimmer", f"{GLIMMER}-assistant"))
+        self.assertEqual(rep["model"]["shape"], {"layers": 52, "hidden_size": 6656, "vocab_size": 202048, "experts": None})
+        self.assertEqual((rep["model"]["bits"], rep["model"]["group_size"]), (4, 256))
+        self.assertEqual(rep["presets"]["default"], "none")
+        self.assertEqual(rep["machine"]["probe_errors"], [])
         self.assert_private(body)
 
     @needs_model

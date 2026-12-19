@@ -9,6 +9,12 @@ command that is not `serve`.
                                    this machine's host name, which the report must leave out) and stderr lines that
                                    name the model dir
 
+A model dir whose config.json says muse_glimmer gets Muse Glimmer's command line instead (src/glimmer_cli.mm,
+drafters.mm): `drafters --list` prints only "dflash: <DIR-assistant, or $ERYTH_CACHE/glimmer/dflash2, when its
+config.json names DFlash2DraftModel>", `presets` exits 1 (Glimmer has no presets: the report must not ask), and a
+generation takes only --dflash DIR, --pld N and --fast-verify N (any other flag exits 1, as the real one does) and
+writes Glimmer's row: model_type, draft, rounds when drafting, knobs.fast_verify.
+
 Environment:
   MOCK_LOG=FILE         append each generation's mode, one per line (the tests read the order)
   MOCK_DIFF_MODE=MODE   this mode's tokens differ from --exact-plain's at index 5
@@ -20,6 +26,8 @@ Environment:
                         MOCK_OTHER_PATH file) and the host name; the MOCK_OTHER_PATH file also as macOS error text
                         names it (curly quotes, a file:// URL, NSFilePath), and ~ and ~user paths
   MOCK_DRAFTERS_FAIL=FILE  while FILE exists, `drafters --list` exits 1 with an error that names the model dir
+  MOCK_NAX=1            Muse Glimmer: the GPU has tensor ops, so drafted rows verify as tensor-op tiles
+                        (knobs.fast_verify 6) unless --fast-verify 0
   MOCK_LEAK_FORMS=MODE  this mode exits 1, its last two stderr lines holding every form of path the report must hide
                         (each names MOCK_SECRET), the user's and the machine's names (host, ComputerName,
                         LocalHostName), then KEEP, which the report must leave as it is
@@ -52,6 +60,45 @@ def leak_forms(model):
     names = (f"on {socket.gethostname()} ({scutil('ComputerName')}, {scutil('LocalHostName')}) as "
              f"{pwd.getpwuid(os.getuid()).pw_name};")
     return paths, f"{names} {KEEP}"
+
+
+def is_glimmer(model):
+    try:
+        with open(os.path.join(model, "config.json")) as f:
+            return json.load(f).get("model_type") == "muse_glimmer"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def glimmer_found(model):
+    """Muse Glimmer's drafter: beside the model as <model>-assistant, or in the drafter cache"""
+    cands = [model.rstrip("/") + "-assistant"]
+    if os.environ.get("ERYTH_CACHE"):
+        cands.append(os.path.join(os.environ["ERYTH_CACHE"], "glimmer", "dflash2"))
+    for d in cands:
+        try:
+            with open(os.path.join(d, "config.json")) as f:
+                if json.load(f).get("architectures") == ["DFlash2DraftModel"]:
+                    return d
+        except (OSError, ValueError):
+            pass
+    return "none"
+
+
+GLIMMER_FLAGS = ("--model", "--ids", "--gen", "--out", "--dflash", "--pld", "--fast-verify")
+
+
+def glimmer_mode(args):
+    """the mode of a Muse Glimmer command line; a flag its CLI does not take exits 1"""
+    for a in args[::2]:
+        if a not in GLIMMER_FLAGS:
+            sys.exit(f"eryth: unknown arg {a} (Muse Glimmer CLI: --model DIR --ids FILE [--gen N] ...)")
+    if "--dflash" not in args:
+        return "plain"
+    for f in ("--pld", "--fast-verify"):
+        if f in args:
+            return f"--dflash {f} {args[args.index(f) + 1]}"
+    return "--dflash"
 
 
 def found(model):
@@ -97,7 +144,8 @@ def mode_of(args):
 
 def generate(args):
     val = lambda k: args[args.index(k) + 1]
-    model, n, mode = val("--model"), int(val("--gen")), mode_of(args)
+    glimmer = is_glimmer(val("--model"))
+    model, n, mode = val("--model"), int(val("--gen")), glimmer_mode(args) if glimmer else mode_of(args)
     if os.environ.get("MOCK_LOG"):
         with open(os.environ["MOCK_LOG"], "a") as f:
             f.write(mode + "\n")
@@ -133,12 +181,26 @@ def generate(args):
         toks[5] += 1
     with open(val("--out"), "w") as f:
         f.write("".join(f"{t}\n" for t in toks))
-    drafting = mode not in ("--exact-plain",)
-    row = {"kind": "eryth", "machine": socket.gethostname(), "ids": os.path.basename(val("--ids")), "gen": n,
+    drafting = mode not in ("--exact-plain", "plain")
+    if glimmer:
+        fast = drafting and os.environ.get("MOCK_NAX") == "1" and "--fast-verify 0" not in mode
+        row = {"kind": "eryth", "model_type": "muse_glimmer", "machine": socket.gethostname(), "gen": n - 1,
+               "prefill_tps": 989.0 + len(mode), "decode_tps": 37.0 + (60 if drafting else 0),
+               "draft": "dflash" if drafting else "none", "cmax": 64,
+               "knobs": {"mvnsg": 2, "fast_verify": 6 if fast else 0, "spin": ""}}
+        if drafting:
+            row.update(rounds=25, tokens_per_round=(n - 1) / 25, accept_at=[0.9, 0.8])
+        if os.environ.get("MOCK_BAD_ROW") == mode:
+            row["knobs"]["fast_verify"] = "on"
+        print(json.dumps(row))
+        return
+    row = {"kind": "eryth", "machine": socket.gethostname(), "ids": os.path.basename(val("--ids")), "gen": n - 1,
            "prefill_tps": 1500.0 + len(mode), "decode_tps": 160.0 + (20 if drafting else 0),
            "drafted": 100 if drafting else 0, "accepted": 80 if drafting else 0,
            "preset": "exact" if mode == "--exact-plain" else "balanced",
            "settings": {"draft": "mtp" if drafting else "none", "exact": True, "kv_bits": 16}}
+    if drafting:
+        row.update(rounds=50, tokens_per_round=(n - 1) / 50)
     if os.environ.get("MOCK_BAD_ROW") == mode:
         row["decode_tps"] = "fast"
     print(json.dumps(row))
@@ -147,6 +209,8 @@ def generate(args):
 def main(args):
     if args[:1] == ["presets"]:
         model = args[args.index("--model") + 1] if "--model" in args else ""
+        if model and is_glimmer(model):
+            sys.exit("mock_cli: presets asked for a Muse Glimmer model")
         mtp = found(model)[0] if model else "none"
         print(json.dumps({"chip": "Apple M4 Max", "gpu_cores": 40, "gpu_arch": "applegpu_g16s", "ram_bytes": 51539607552,
                           "gpu_working_set_bytes": 40e9, "default": "balanced", "models": [{
@@ -157,8 +221,11 @@ def main(args):
         model = args[args.index("--model") + 1]
         if os.path.exists(os.environ.get("MOCK_DRAFTERS_FAIL") or "/nonexistent"):
             sys.exit(f"eryth: drafters: cannot read {model}/config.json")
-        mtp, dflash = found(model)
-        print(f"mtp: {mtp}\ndflash: {dflash}")
+        if is_glimmer(model):
+            print(f"dflash: {glimmer_found(model)}")
+        else:
+            mtp, dflash = found(model)
+            print(f"mtp: {mtp}\ndflash: {dflash}")
     elif "--ids" in args:
         generate(args)
     else:

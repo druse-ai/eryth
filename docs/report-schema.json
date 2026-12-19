@@ -23,6 +23,7 @@
       "hf_repo": "str|null",
       "revision": "str|null",
       "model_type": "str|null",
+      "shape": {"layers": "int|null", "hidden_size": "int|null", "vocab_size": "int|null", "experts": "int|null"},
       "config_sha256": "str|null",
       "bits": "int|null",
       "group_size": "int|null",
@@ -32,7 +33,7 @@
     }]},
     "presets": {"any_of": ["null", {
       "default": "str",
-      "settings": {"map": "str|int|num|bool|null|obj|list"},
+      "settings": {"any_of": ["null", {"map": "str|int|num|bool|null|obj|list"}]},
       "all": {"map": {"map": "str|int|num|bool|null|obj|list"}}
     }]}
   },
@@ -53,6 +54,7 @@
         "prefill_tps": {"any_of": ["null", {"median": "num", "min": "num", "max": "num"}]},
         "decode_tps": {"any_of": ["null", {"median": "num", "min": "num", "max": "num"}]},
         "acceptance": "num|null",
+        "tokens_per_round": "num|null",
         "tokens": "int|null",
         "tokens_sha256": "str|null",
         "same_tokens_every_run": "bool|null",

@@ -2,6 +2,7 @@
 //! object (docs/report.md; its fields: docs/report-schema.json). Machine, build and model come from this module; the
 //! presets, the drafter lookup and the sweep's runs come from the engine binary, run as a child process
 //! (`presets --json`, `drafters --list`, one generation per run), and every reply is checked for type before use.
+//! The model's engine (Kind), shape and drafters come from its config.json and the engine's own lookup.
 //! The output names no path, no host or user name and no prompt of the user's (report_scrub.rs): the model is named
 //! by its Hugging Face repo and revision, drafters by file name, and every string is scrubbed.
 
@@ -17,9 +18,6 @@ use std::sync::{mpsc, Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 pub const REPORT: &str = "eryth-report-v1";
-/// eryth-prompts-v1, length 2048 (tools/prompt_set/manifest.json): 1792 token ids, one line
-pub(crate) const PROMPT_IDS: &str = include_str!("../data/eryth-prompts-v1-ids_2048.txt");
-pub(crate) const PROMPT_SHA256: &str = "153ca78e76ac3d296beb2769dd70abc80a4f81051a8e67d6e2d786fa48171e87";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// how long run() still reads a child's output after it exits (a process it left behind may hold the pipe open)
 const EXIT_GRACE: Duration = Duration::from_secs(2);
@@ -28,13 +26,37 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(120);
 /// another process counts as GPU-heavy when it used this share of the GPU over the sample
 const GPU_BUSY_SHARE: f64 = 0.05;
 const GPU_SAMPLE: Duration = Duration::from_secs(1);
-const MODEL_REPOS: [&str; 2] = ["models--mlx-community--Qwen4-35B-A3B-4bit", "models--mlx-community--Qwen4-35B-A3B-8bit"];
+/// the default --model, in this order: the newest snapshot of the first repo found in the Hugging Face cache
+const MODEL_REPOS: [&str; 3] = [
+    "models--mlx-community--Qwen4-35B-A3B-4bit",
+    "models--mlx-community--Qwen4-35B-A3B-8bit",
+    "models--meta-models--Muse-Glimmer-1.5-30B-INT4",
+];
+
+/// The engine the binary runs a model dir with, as src/models.mm picks it: config.json's model_type `muse_glimmer`
+/// is Muse Glimmer; anything else (or no readable config.json) goes to the Qwen4 engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Qwen4,
+    Glimmer,
+}
+
+impl Kind {
+    pub fn of(model: &Path) -> Kind {
+        let cfg: Option<Value> = std::fs::read(model.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        match cfg.as_ref().and_then(|c| c.get("model_type")).and_then(Value::as_str) {
+            Some("muse_glimmer") => Kind::Glimmer,
+            _ => Kind::Qwen4,
+        }
+    }
+}
 
 const USAGE: &str = "usage: eryth report [--model DIR] [--quick] [--out FILE]
   Prints one JSON report for a bug or speed issue (machine, build, model, presets, and a sweep of the drafting
   modes on a fixed public prompt) and writes it to FILE (default eryth-report-<time>.json). Paste it into the
   issue: it holds no file path, no host name and no prompt of yours (docs/report.md#privacy).
-  --model DIR   the model snapshot (default: the newest Qwen4-35B-A3B MLX snapshot in the Hugging Face cache)
+  --model DIR   the model snapshot (default: the newest Qwen4-35B-A3B MLX snapshot in the Hugging Face cache,
+                else Muse Glimmer 1.5 INT4's)
   --quick       one run per mode instead of 3 interleaved rounds";
 
 // ------------------------------------------------------------------ small system probes
@@ -337,25 +359,30 @@ fn machine_section(errs: &mut Vec<String>) -> Map<String, Value> {
     m
 }
 
-/// `drafters --model DIR --list`: exactly the lines "mtp: X" and "dflash: Y" (a path, or none)
-fn parse_drafters(out: &str) -> Result<Drafters, String> {
+/// `drafters --model DIR --list`: exactly the lines "mtp: X" and "dflash: Y" (a path, or none); for Muse Glimmer,
+/// which has no MTP head, exactly the line "dflash: Y"
+fn parse_drafters(out: &str, kind: Kind) -> Result<Drafters, String> {
     let l: Vec<&str> = out.lines().collect();
     let get = |i: usize, k: &str| {
         let v = l.get(i).and_then(|s| s.strip_prefix(k)).ok_or(format!("line {} is not \"{k}...\"", i + 1))?;
         Ok::<_, String>((v != "none").then(|| PathBuf::from(v)))
     };
-    if l.len() != 2 {
-        return Err(format!("{} lines, not 2", l.len()));
+    let want = if kind == Kind::Glimmer { 1 } else { 2 };
+    if l.len() != want {
+        return Err(format!("{} lines, not {want}", l.len()));
     }
-    Ok((get(0, "mtp: ")?, get(1, "dflash: ")?))
+    match kind {
+        Kind::Glimmer => Ok((None, get(0, "dflash: ")?)),
+        Kind::Qwen4 => Ok((get(0, "mtp: ")?, get(1, "dflash: ")?)),
+    }
 }
 
 /// what the engine loads for this model without flags: (MTP head file, DFlash dir)
-fn drafter_paths(engine: &[String], model: &Path) -> Result<Drafters, String> {
+fn drafter_paths(engine: &[String], model: &Path, kind: Kind) -> Result<Drafters, String> {
     let mut argv = engine.to_vec();
     argv.extend(["drafters".into(), "--model".into(), model.to_string_lossy().into_owned(), "--list".into()]);
     match run(&argv, None, PROBE_TIMEOUT)? {
-        (0, out, _) => parse_drafters(&out),
+        (0, out, _) => parse_drafters(&out, kind),
         (c, _, e) => Err(format!("exit {c}: {}", e.lines().last().unwrap_or(""))),
     }
 }
@@ -448,6 +475,14 @@ fn weights_bytes(model: &Path) -> Result<u64, String> {
     Ok(bytes)
 }
 
+/// config.json's shape fields: those of `text_config` when it has one (a multimodal checkpoint), else the top level's
+fn shape(cfg: &Value) -> Value {
+    let tc = cfg.get("text_config").filter(|t| t.is_object()).unwrap_or(cfg);
+    let int = |k: &str| tc.get(k).and_then(Value::as_i64);
+    json!({"layers": int("num_hidden_layers"), "hidden_size": int("hidden_size"), "vocab_size": int("vocab_size"),
+           "experts": int("num_experts")})
+}
+
 fn model_uncached(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut Vec<String>) -> (Value, Drafters) {
     let (hf_repo, revision) = hf_name(model);
     let cfg = std::fs::read(model.join("config.json"));
@@ -455,13 +490,15 @@ fn model_uncached(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut
     if cfg_v.is_null() {
         errs.push("model: config.json is missing or not JSON".into());
     }
-    let q = |k: &str| cfg_v.get("quantization").and_then(|q| q.get(k)).and_then(Value::as_i64);
+    // MLX checkpoints say `quantization`, others (Muse Glimmer's INT4) `quantization_config`
+    let quant = cfg_v.get("quantization").or_else(|| cfg_v.get("quantization_config"));
+    let q = |k: &str| quant.and_then(|q| q.get(k)).and_then(Value::as_i64);
     let weights_gb = weights_bytes(model).map(|b| (b as f64 / 1e8).round() / 10.0).map_err(|e| errs.push(e)).ok();
     let config_sha256 = match &cfg {
         Ok(b) => sha256_hex(&b[..]).map_err(|e| errs.push(format!("model: sha256 of config.json: {e}"))).ok(),
         Err(_) => None,
     };
-    let (mtp, df) = match drafter_paths(engine, model) {
+    let (mtp, df) = match drafter_paths(engine, model, Kind::of(model)) {
         Ok(x) => x,
         Err(e) => {
             errs.push(format!("drafters --list: {e}"));
@@ -483,12 +520,12 @@ fn model_uncached(engine: &[String], model: &Path, mtp_builtin: bool, errs: &mut
         "sha256": df.as_deref().and_then(|d| hash(&d.join("model.safetensors"), errs))});
     let v = json!({"hf_repo": hf_repo, "revision": revision,
         "model_type": cfg_v.get("model_type").and_then(Value::as_str),
-        "config_sha256": config_sha256, "bits": q("bits"), "group_size": q("group_size"),
+        "shape": shape(&cfg_v), "config_sha256": config_sha256, "bits": q("bits"), "group_size": q("group_size"),
         "weights_gb": weights_gb, "mtp": mtp_v, "dflash": df_v});
     (v, (mtp, df))
 }
 
-/// The newest Qwen4-35B-A3B MLX snapshot in the Hugging Face cache (4-bit first)
+/// The newest snapshot of the first of MODEL_REPOS in the Hugging Face cache
 fn default_model() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let hub = env("HF_HUB_CACHE")
@@ -518,12 +555,16 @@ pub fn collect(engine: &[String], model: Option<&Path>) -> (Map<String, Value>, 
     r.insert("report".into(), json!(REPORT));
     r.insert("eryth".into(), eryth_section());
     r.insert("machine".into(), Value::Object(machine_section(&mut errs)));
-    let (presets, builtin) = match model.map(|m| presets_section(engine, m)) {
-        Some(Ok((v, b))) => (v, b),
-        Some(Err(e)) => {
-            errs.push(format!("presets: {e}"));
-            (Value::Null, false)
-        }
+    // Muse Glimmer has no presets: its engine reports preset none (docs/muse-glimmer.md), so `presets` isn't asked
+    let (presets, builtin) = match model.map(|m| (m, Kind::of(m))) {
+        Some((_, Kind::Glimmer)) => (json!({"default": "none", "settings": null, "all": {}}), false),
+        Some((m, Kind::Qwen4)) => match presets_section(engine, m) {
+            Ok((v, b)) => (v, b),
+            Err(e) => {
+                errs.push(format!("presets: {e}"));
+                (Value::Null, false)
+            }
+        },
         None => (Value::Null, false),
     };
     let (mv, drafters) =
@@ -665,8 +706,11 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     let busy = gpu_busy();
     let mtp = r.get("model").and_then(|m| m["mtp"]["found"].as_bool()).unwrap_or(false);
     let sw = match &model {
-        Some(m) => sweep::run_sweep(&engine, m, mtp, drafters.1.as_deref(), if quick { 1 } else { 3 }),
-        None => sweep::skipped("no model: pass --model DIR (no Qwen4-35B-A3B MLX snapshot in the Hugging Face cache)"),
+        Some(m) => sweep::run_sweep(&engine, m, Kind::of(m), mtp, drafters.1.as_deref(), if quick { 1 } else { 3 }),
+        None => sweep::skipped(
+            Kind::Qwen4,
+            "no model: pass --model DIR (no Qwen4-35B-A3B or Muse Glimmer snapshot in the Hugging Face cache)",
+        ),
     };
     r.insert("sweep".into(), sw);
     let rep = finish(r, errs, Some(busy), &Scrub::new(model.as_deref(), &drafters));
@@ -695,13 +739,41 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_is_the_pinned_one() {
-        assert_eq!(sha256_hex(PROMPT_IDS.as_bytes()).unwrap(), PROMPT_SHA256);
-        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/prompt_set/manifest.json"));
-        let m: Value = serde_json::from_str(&manifest.unwrap()).unwrap();
-        let l = m["lengths"].as_array().unwrap().iter().find(|l| l["length"] == 2048).unwrap();
-        assert_eq!(l["ids"]["sha256"], PROMPT_SHA256);
-        assert_eq!(PROMPT_IDS.split_whitespace().count() as i64, l["tokens"].as_i64().unwrap());
+    fn the_prompts_are_the_pinned_ones() {
+        // each model's 2K prompt is the one its manifest pins (built with that model's tokenizer)
+        for (kind, manifest) in [(Kind::Qwen4, "manifest.json"), (Kind::Glimmer, "glimmer_manifest.json")] {
+            let p = sweep::prompt(kind);
+            assert_eq!(sha256_hex(p.ids.as_bytes()).unwrap(), p.sha256, "{kind:?}");
+            let path = format!("{}/../tools/prompt_set/{manifest}", env!("CARGO_MANIFEST_DIR"));
+            let m: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let l = m["lengths"].as_array().unwrap().iter().find(|l| l["length"] == 2048).unwrap();
+            assert_eq!(l["ids"]["sha256"], p.sha256, "{kind:?}");
+            assert_eq!(p.ids.split_whitespace().count() as i64, l["tokens"].as_i64().unwrap(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_engine_follows_config_json() {
+        let d = std::env::temp_dir().join(format!("eryth-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let kind = |cfg: &str| {
+            std::fs::write(d.join("config.json"), cfg).unwrap();
+            Kind::of(&d)
+        };
+        let got = [kind(r#"{"model_type": "muse_glimmer"}"#), kind(r#"{"model_type": "qwen4_moe"}"#), kind("{"), kind("[]")];
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(got, [Kind::Glimmer, Kind::Qwen4, Kind::Qwen4, Kind::Qwen4]);
+        assert_eq!(Kind::of(&d), Kind::Qwen4, "no config.json: the Qwen4 engine, as src/models.mm");
+    }
+
+    #[test]
+    fn shapes_come_from_config_json() {
+        let glimmer = json!({"model_type": "muse_glimmer", "quantization_config": {"bits": 4, "group_size": 256},
+            "text_config": {"num_hidden_layers": 52, "hidden_size": 6656, "vocab_size": 202048}});
+        assert_eq!(shape(&glimmer), json!({"layers": 52, "hidden_size": 6656, "vocab_size": 202048, "experts": null}));
+        let flat = json!({"num_hidden_layers": 40, "hidden_size": 2048, "vocab_size": 248320, "num_experts": 256});
+        assert_eq!(shape(&flat), json!({"layers": 40, "hidden_size": 2048, "vocab_size": 248320, "experts": 256}));
+        assert_eq!(shape(&Value::Null)["layers"], Value::Null);
     }
 
     #[test]
@@ -725,11 +797,17 @@ mod tests {
 
     #[test]
     fn drafters_list() {
-        let (m, d) = parse_drafters("mtp: /a/b.safetensors\ndflash: none\n").unwrap();
+        let (m, d) = parse_drafters("mtp: /a/b.safetensors\ndflash: none\n", Kind::Qwen4).unwrap();
         assert_eq!(m.unwrap(), PathBuf::from("/a/b.safetensors"));
         assert!(d.is_none());
-        assert!(parse_drafters("mtp: none\n").is_err());
-        assert!(parse_drafters("dflash: none\nmtp: none\n").is_err());
+        assert!(parse_drafters("mtp: none\n", Kind::Qwen4).is_err());
+        assert!(parse_drafters("dflash: none\nmtp: none\n", Kind::Qwen4).is_err());
+        // Muse Glimmer: its DFlash 2 drafter only
+        let (m, d) = parse_drafters("dflash: /a/G-assistant\n", Kind::Glimmer).unwrap();
+        assert_eq!((m, d), (None, Some(PathBuf::from("/a/G-assistant"))));
+        assert_eq!(parse_drafters("dflash: none\n", Kind::Glimmer).unwrap(), (None, None));
+        assert!(parse_drafters("mtp: none\ndflash: none\n", Kind::Glimmer).is_err());
+        assert!(parse_drafters("mtp: none\n", Kind::Glimmer).is_err());
     }
 
     #[test]

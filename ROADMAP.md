@@ -16,7 +16,8 @@ comes with the commands and prompts to reproduce it.
 - 0.3.0: Muse Glimmer 1.5 (30B dense, Meta's INT4 checkpoint) as a second model, picked by `config.json`, with its own
   Metal kernels, in the CLI, `eryth serve` and `eryth server`. Greedy and sampled requests draft with DFlash 2 and
   prompt lookup by default (sampled ones by speculative sampling); on M5 Macs verify passes run as tensor ops. `eryth
-  drafters --model` fetches Glimmer's drafter.
+  drafters --model` fetches Glimmer's drafter. `eryth report` writes one JSON for bug and speed reports (the Mac,
+  the build, the model and a sweep of its drafting modes), with no path or name of the user's.
 
 ## Serving
 

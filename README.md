@@ -74,9 +74,7 @@ server/setup.sh    # server tests, no GPU
 
 [Design](docs/design.md), [correctness](docs/correctness.md), [benchmarks](docs/benchmarks.md)
 ([method](docs/benchmark-method.md)), [server](docs/server.md), engine [protocol](docs/protocol.md), and
-[decode vs llama.cpp](docs/vs-llama.md).
-
-Slow or wrong output? Run `eryth report` and paste it into an issue.
+[decode vs llama.cpp](docs/vs-llama.md). Slow or wrong? Paste `eryth report` into an issue.
 
 Limits: one request at a time, text only. [Roadmap](ROADMAP.md). MIT. Not affiliated
 with Qwen or Alibaba ([credits](THIRD_PARTY.md)).

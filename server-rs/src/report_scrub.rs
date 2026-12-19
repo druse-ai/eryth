@@ -271,10 +271,13 @@ const WORDS: [&str; 9] = [
 ];
 /// the only URLs kept: https on these hosts
 const URL_HOSTS: [&str; 2] = ["huggingface.co", "github.com"];
+/// Hugging Face orgs whose repo ids (ORG/NAME) stay: those of the models eryth runs (Qwen4's MLX snapshots, Muse
+/// Glimmer's INT4 checkpoint and its drafter)
+const REPO_ORGS: [&str; 2] = ["mlx-community", "meta-models"];
 
 /// The allow-list: a token holding a `/` that names no path. Slashes alone ("accepted / drafted"), WORDS, a
 /// fraction (1/2, ~2/3), a unit ratio (tok/s, ~10/s, 5GB/s), a name or version over a version (eryth/0.4.1,
-/// v0.1/0.2), a repo id mlx-community/NAME, an https URL on URL_HOSTS.
+/// v0.1/0.2), a repo id ORG/NAME of REPO_ORGS, an https URL on URL_HOSTS.
 fn allowed(t: &str) -> bool {
     let num = |s: &str| {
         !s.is_empty()
@@ -304,7 +307,7 @@ fn allowed(t: &str) -> bool {
     if t.chars().all(|c| c == '/') || WORDS.contains(&t) || URL_HOSTS.iter().any(|h| url(h)) {
         return true;
     }
-    if let Some(n) = t.strip_prefix("mlx-community/") {
+    if let Some(n) = REPO_ORGS.iter().find_map(|o| t.strip_prefix(o)?.strip_prefix('/')) {
         return ident(n);
     }
     let Some((a, b)) = t.split_once('/') else { return false };
@@ -483,8 +486,11 @@ mod tests {
         let s = scrub(&[]);
         let keep = "tok/s, 1/2 ~2/3 ~1/2 ~10/s (~3/4) 5GB/s draft/verify accepted/drafted accepted / drafted v0.1/0.2 \
                     eryth/0.4.1 application/json mlx-community/Qwen4 mlx-community/Qwen4-35B-A3B-4bit \
+                    meta-models/Muse-Glimmer-1.5-30B-INT4-assistant \
                     https://huggingface.co/x (https://github.com/druse-ai/eryth/issues). // note";
         assert_eq!(s.text(keep, true), keep);
+        // other orgs, and a repo id with more after it, are paths
+        assert_eq!(s.text("alice/Muse-Glimmer meta-models/x/y meta-models/ meta-modelsx/y", true), "<path> <path> <path> <path>");
         assert_eq!(
             s.text("smb://nas/x afp://nas/y then vnc://nas end", true),
             "smb:<path> afp:<path> then vnc:<path> end"
@@ -539,6 +545,33 @@ mod tests {
             scrub(&[("m5", "<host>"), ("max", "<host>"), ("ws", "<host>"), ("mac (2)", "<host>"), ("kim", "<user>")]);
         for r in &reasons {
             assert_eq!(&s.text(r, true), r);
+        }
+    }
+
+    #[test]
+    fn every_glimmer_reason_stays() {
+        // the string literals of Muse Glimmer's info settings (src/glimmer_serve.mm: why, overrides), which the
+        // server's report shows, on a Mac named like each of ours
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/glimmer_serve.mm")).unwrap();
+        let from = src.find("in.settings = ").expect("glimmer_serve.mm sets info.settings");
+        let to = from + src[from..].find("in.snaps").unwrap();
+        let mut lits: Vec<String> = Vec::new();
+        let mut cur: Option<String> = None;
+        let mut chars = src[from..to].chars();
+        while let Some(c) = chars.next() {
+            match (&mut cur, c) {
+                (None, '"') => cur = Some(String::new()),
+                (Some(l), '\\') => l.extend(chars.next()),
+                (Some(_), '"') => lits.push(cur.take().unwrap()),
+                (Some(l), c) => l.push(c),
+                (None, _) => {}
+            }
+        }
+        assert!(lits.iter().any(|l| l.contains("tensor-op tiles")), "{lits:?}");
+        let s =
+            scrub(&[("m5", "<host>"), ("max", "<host>"), ("ws", "<host>"), ("mac (2)", "<host>"), ("kim", "<user>")]);
+        for l in &lits {
+            assert_eq!(&s.text(l, true), l);
         }
     }
 
