@@ -13,17 +13,19 @@ cell whose median run saw fewer than 4 power updates (a decode of about 3 s or l
 outputs equal their repeat's plain output, per mode, and llama.cpp's drafted outputs against its own plain output.
 """
 import json
+import os
 import statistics as st
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rowguard import is_contended  # noqa: E402
 
 ERYTH = [("plain", "plain"), ("dflash", "DFlash 2 alone, bit-identical"), ("pld", "drafted, bit-identical (`--fast-verify 0`)"),
          ("default", "drafted (default)")]
 
 
 def contended(o):
-    g = o["row"].get("rowguard") or {}
-    return bool(g.get("contended")) or any(g.get(k) for k in ("contended_pid_rule", "contended_disk", "contended_probe",
-                                                                  "contended_thermal"))
+    return is_contended(o["row"].get("rowguard"))
 
 
 def ecell(mine, mode):  # tokens per joule; "*" when the median run saw fewer than 4 power updates in its window

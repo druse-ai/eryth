@@ -57,11 +57,7 @@ if "tokens_matched_vs_mlxvlm" in row:
     row["tokens_matched_vs_eryth"] = row.pop("tokens_matched_vs_mlxvlm")
 row.update({"engine": e, "length": int(L), "round": int(r), "order": o, "host": json.load(open(man_f)),
             "rowguard": json.load(open(info_f))})
-if "decode_t0" in row:
-    en = power_log.energy_rows([json.loads(l) for l in open(pw_f) if l.strip()], row["decode_t0"], row["decode_t1"])
-    n = row["decode_tps"] * row["decode_s"]
-    row["energy"] = {**en, "decode_tokens": round(n), "tokens_per_j": round(n / en["energy_j"], 4) if en["energy_j"] else None,
-                     "probe": "SMC system power (PSTR), tools/power_log.py"}
+row["energy"] = power_log.row_energy([json.loads(l) for l in open(pw_f) if l.strip()], row)
 print(json.dumps(row))
 EOF
     "$PY" "$ROOT/tools/glimmer_scrub_home.py" "$OUT" >&2  # home paths as ~ (published rows); prints what it changed

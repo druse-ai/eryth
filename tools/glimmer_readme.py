@@ -10,6 +10,10 @@ cell is the median over its rows. A note says how drafted output compares with e
 import json
 import os
 import statistics
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rowguard import is_contended  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAMES = {"m5max": "M5 Max", "m4max": "M4 Max"}
@@ -21,9 +25,7 @@ def rows(path):
 
 
 def contended(r):
-    g = r.get("rowguard") or {}
-    return any(g.get(k) for k in ("contended_pid_rule", "contended_disk", "contended_probe", "contended_thermal")) \
-        or bool(g.get("contended"))
+    return is_contended(r.get("rowguard"))
 
 
 def med(v, fmt):

@@ -7,12 +7,13 @@ hottest GPU temperature any of its rows reached; with rows that carry energy (to
 per joule. Contended rows are left out of the medians and counted.
 """
 import json
+import os
 import statistics
 import sys
 
 
-def contended(g):
-    return any(g.get(k) for k in ("contended_pid_rule", "contended_disk", "contended_probe", "contended_thermal"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rowguard import is_contended as contended  # noqa: E402
 
 
 def cell(v, fmt):

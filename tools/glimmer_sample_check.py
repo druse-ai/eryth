@@ -17,17 +17,23 @@ the same tokens. Prints one JSON line per prompt and a summary.
 
 speed: per prompt, prefill once, then REPS rounds of a GEN-token sampled generate, plain and drafted alternating with
 the order rotated (seed = round), restoring the prefill snapshot before each; decode tok/s from the engine's
-predicted_tps and the drafted rounds' accepted / drafted counts. One JSON line per prompt.
+predicted_tps and the drafted rounds' accepted / drafted counts; decode tokens per joule of each round from SMC system
+power over its generate call (tools/power_log.py, logged for the whole run; no reading at the start: it stops). One
+JSON line per prompt.
 """
 import argparse
 import collections
 import json
 import os
 import statistics
+import subprocess
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from serve_test import Engine  # noqa: E402
+import power_log  # noqa: E402
 
 
 def tvd(a, b):
@@ -38,8 +44,10 @@ def tvd(a, b):
 
 def gen(e, req, sp, seed, n, drafted):
     e(cmd="restore", name="P")
+    t0 = time.time()
     r = e(cmd="generate", max_tokens=n, seed=seed, **sp, **req) if drafted else \
         e(cmd="generate", max_tokens=n, seed=seed, draft="none", **sp)
+    r["_window"] = (t0, time.time())
     return r
 
 
@@ -64,6 +72,15 @@ def main():
     if not info.get("dflash"):
         sys.exit("no DFlash drafter loaded")
     drafted_req = {"_default": True}
+    plog = None
+    if a.what == "speed":  # power over the whole run, for tokens per joule
+        plog = os.path.join(tempfile.gettempdir(), f"glimmer_sample_power_{os.getpid()}.jsonl")
+        subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "power_log.py"), plog,
+                          "--until-pid", str(os.getpid())])
+        time.sleep(2)
+        first = open(plog).readline() if os.path.exists(plog) else ""
+        if '"power_w": ' not in first or '"error"' in first:
+            sys.exit(f"no power reading (tools/power_log.py): {first.strip()}")
     ok_all = True
     summary = []
     for path in a.ids:
@@ -101,11 +118,13 @@ def main():
         else:
             G = a.gen or 256
             res = {"plain": [], "drafted": []}
+            runs = {"plain": [], "drafted": []}
             dn = an = 0
             for r_ in range(a.reps):
                 for m in (["plain", "drafted"] if r_ % 2 == 0 else ["drafted", "plain"]):
                     r = gen(e, drafted_req, sp, r_, G, m == "drafted")
                     res[m].append(r["predicted_tps"])
+                    runs[m].append(r)
                     if m == "drafted":
                         dn += r["spec_drafted"]; an += r["spec_accepted"]
             row = {"kind": "glimmer-sample-speed", "prompt": name, "prompt_tokens": len(ids), "gen": G, **sp,
@@ -113,8 +132,17 @@ def main():
                    "median": [statistics.median(res["plain"]), statistics.median(res["drafted"])],
                    "speedup": statistics.median(res["drafted"]) / statistics.median(res["plain"]),
                    "drafted": dn, "accepted": an}
+            time.sleep(2)  # the power readings of the second after the last round
+            pw = [json.loads(l) for l in open(plog) if l.strip()]
+            for m in ("plain", "drafted"):
+                en = [power_log.energy_rows(pw, *r["_window"]) for r in runs[m]]
+                row[f"{m}_tokens_per_j"] = [round(len(r["ids"]) / x["energy_j"], 4) if x["energy_j"] else None
+                                            for r, x in zip(runs[m], en)]
+                row[f"{m}_energy"] = en
         print(json.dumps(row), flush=True)
         summary.append(row)
+    if plog:
+        os.remove(plog)
     if a.what == "dist":
         print(json.dumps({"kind": "glimmer-sample-dist-summary", "pass": ok_all}))
     sys.exit(0 if ok_all else 1)

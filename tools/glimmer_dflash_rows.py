@@ -17,8 +17,18 @@ for l in open(os.path.join(d, "drafter_sha256.txt")):
 rows = [json.loads(l) for l in open(os.path.join(d, "rows.jsonl"))]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import power_log  # noqa: E402
+from rowguard import is_contended  # noqa: E402
 plogs = sorted(f for f in os.listdir(d) if f.startswith("power_") and f.endswith(".jsonl"))
-plog_rows = [json.loads(l) for f in plogs for l in open(os.path.join(d, f)) if l.strip()]
+plog = {f: [json.loads(l) for l in open(os.path.join(d, f)) if l.strip()] for f in plogs}
+
+
+def log_for(r):  # the power log that was running during the row (a resumed bench has one log per start)
+    t = r.get("decode_t0")
+    for rows in plog.values():
+        ts = [x["t"] for x in rows if "t" in x]
+        if t is not None and (not ts or ts[0] - 5 <= t <= ts[-1] + 5):
+            return rows
+    return [{"error": "no power log covers the row"}]
 out = []
 for r in rows:
     name, rep, mode = r["tag"].split()
@@ -34,19 +44,15 @@ for r in rows:
          "eryth_commit": man.get("eryth_commit"), "model_sha256": man.get("model_sha256"), "drafter": (("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" if llama else "Muse-Glimmer-1.5-30B-INT4-assistant") if drafted else None),
          "drafter_sha256": ({k: v for k, v in dsha.items() if k.endswith(".gguf")} if llama
                             else {k: v for k, v in dsha.items() if not k.endswith(".gguf")}) if drafted else None, "identical_to_plain": same if drafted else None, **({"identical_to_own_plain": own} if own is not None else {}), "row": r}
-    if plogs and "decode_t0" in r:  # decode energy from the bench's power logs, tokens per joule
-        e = power_log.energy_rows(plog_rows, r["decode_t0"], r["decode_t1"])
-        n = r["decode_tps"] * r["decode_s"]
-        o["energy"] = {**e, "decode_tokens": round(n), "tokens_per_j": round(n / e["energy_j"], 4) if e["energy_j"] else None,
-                       "probe": "SMC system power (PSTR), tools/power_log.py"}
+    if plogs:  # decode energy from the bench's power logs, tokens per joule
+        o["energy"] = power_log.row_energy(log_for(r), r)
     out.append(o)
 with open(outp, "w") as f:
     for o in out: f.write(json.dumps(o) + "\n")
 names = []
 for o in out:
     if o["prompt_ids"] not in names: names.append(o["prompt_ids"])
-def clean(o):  # rowguard marks a run with "contended" or one of its contended_<rule> verdicts
-    return not any(v for k, v in (o["row"].get("rowguard") or {}).items() if k.startswith("contended"))
+def clean(o): return not is_contended(o["row"].get("rowguard"))
 def cell(v): return f"{st.median(v):.1f} [{min(v):.1f}-{max(v):.1f}]" if v else "-"
 for n in names:
     mine = [o for o in out if o["prompt_ids"] == n]

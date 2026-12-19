@@ -84,6 +84,12 @@ except (AttributeError, OSError):
     _resp = None
 
 
+
+def is_contended(g):
+    """A rowguard verdict's reading for result tables: contended when any of its contended* fields is true (so a
+    verdict field added later counts too)."""
+    return any(v for k, v in (g or {}).items() if k.startswith("contended"))
+
 def responsible(pid):
     try:
         return _resp(pid) if _resp else None
