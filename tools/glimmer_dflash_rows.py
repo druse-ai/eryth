@@ -24,13 +24,16 @@ for r in rows:
     name, rep, mode = r["tag"].split()
     llama = mode.startswith("llama") or mode == "plain_llama"
     drafted = mode in ("dflash", "fast", "pld", "default") or mode.startswith("llama")
-    same = drafted and open(os.path.join(d, f"{name}_{rep}_plain.txt")).read() == open(os.path.join(d, f"{name}_{rep}_{mode}.txt")).read()
+    txt = lambda m: open(os.path.join(d, f"{name}_{rep}_{m}.txt")).read()  # noqa: E731
+    same = drafted and txt("plain") == txt(mode)
+    # llama.cpp's drafted output against its own plain output (plain_llama), when the bench ran it
+    own = txt("plain_llama") == txt(mode) if drafted and llama and os.path.exists(os.path.join(d, f"{name}_{rep}_plain_llama.txt")) else None
     o = {"kind": "glimmer-dflash", "prompt_set": "eryth-prompts-v1 (Glimmer tokenizer)", "prompt_ids": name, "repeat": int(rep[1:]),
          "mode": mode, "host": {k: man[k] for k in ("machine", "chip", "gpu_cores", "memory_gb", "macos", "macos_build")},
          "ids_sha256": hashlib.sha256(open(os.path.join(pdir, name + ".txt"), "rb").read()).hexdigest(),
-         "eryth_commit": man.get("eryth_commit"), "model_sha256": man.get("model_sha256"), "drafter": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" if llama else "Muse-Glimmer-1.5-30B-INT4-assistant",
+         "eryth_commit": man.get("eryth_commit"), "model_sha256": man.get("model_sha256"), "drafter": (("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" if llama else "Muse-Glimmer-1.5-30B-INT4-assistant") if drafted else None),
          "drafter_sha256": ({k: v for k, v in dsha.items() if k.endswith(".gguf")} if llama
-                            else {k: v for k, v in dsha.items() if not k.endswith(".gguf")}) if drafted else None, "identical_to_plain": same if drafted else None, "row": r}
+                            else {k: v for k, v in dsha.items() if not k.endswith(".gguf")}) if drafted else None, "identical_to_plain": same if drafted else None, **({"identical_to_own_plain": own} if own is not None else {}), "row": r}
     if plogs and "decode_t0" in r:  # POWER=1: decode energy from the power logs, tokens per joule
         e = power_log.energy_rows(plog_rows, r["decode_t0"], r["decode_t1"])
         n = r["decode_tps"] * r["decode_s"]
@@ -42,7 +45,8 @@ with open(outp, "w") as f:
 names = []
 for o in out:
     if o["prompt_ids"] not in names: names.append(o["prompt_ids"])
-def clean(o): return not (o["row"].get("rowguard") or {}).get("contended")
+def clean(o):  # rowguard marks a run with "contended" or one of its contended_<rule> verdicts
+    return not any(v for k, v in (o["row"].get("rowguard") or {}).items() if k.startswith("contended"))
 def cell(v): return f"{st.median(v):.1f} [{min(v):.1f}-{max(v):.1f}]" if v else "-"
 for n in names:
     mine = [o for o in out if o["prompt_ids"] == n]

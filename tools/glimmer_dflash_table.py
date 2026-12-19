@@ -7,8 +7,10 @@ counted below the tables), with [min-max]; a speedup is the ratio of the medians
 Table 1, decode tokens/s per prompt: eryth plain; eryth DFlash 2 alone, bit-identical (`dflash`); eryth DFlash 2 and
 prompt lookup, bit-identical (`pld`, `--fast-verify 0`); eryth's default (`default`; on M5 tensor-op verify);
 llama.cpp plain (`plain_llama`); llama.cpp's fastest drafting mode for that prompt by median (DFlash 2 or DFlash 2 +
-n-gram, n 7 or 15); and the median tokens per verify round of the default (else `pld`, else `dflash`). Table 2, tokens per joule per mode (decode tokens / decode energy, tools/power_log.py), when the rows
-carry energy. Then how many drafted outputs equal their repeat's plain output, per mode.
+n-gram, n 7 or 15); and the median tokens per verify round of the default (else `pld`, else `dflash`). Table 2,
+tokens per joule per mode (decode tokens / decode energy, tools/power_log.py), when the rows carry energy; "*" marks a
+cell whose median run saw fewer than 4 power updates (a decode of about 3 s or less). Then how many uncontended drafted
+outputs equal their repeat's plain output, per mode, and llama.cpp's drafted outputs against its own plain output.
 """
 import json
 import statistics as st
@@ -22,6 +24,13 @@ def contended(o):
     g = o["row"].get("rowguard") or {}
     return bool(g.get("contended")) or any(g.get(k) for k in ("contended_pid_rule", "contended_disk", "contended_probe",
                                                                   "contended_thermal"))
+
+
+def ecell(mine, mode):  # tokens per joule; "*" when the median run saw fewer than 4 power updates in its window
+    e = [o["energy"] for o in mine if o["mode"] == mode and not contended(o) and (o.get("energy") or {}).get("tokens_per_j")]
+    if not e:
+        return "-"
+    return cell([x["tokens_per_j"] for x in e], "{:.2f}") + ("*" if st.median(x["updates"] for x in e) < 4 else "")
 
 
 def cell(v, fmt="{:.1f}"):
@@ -83,21 +92,23 @@ def main():
         out += ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
         for n in names:
             mine = [o for o in rows if o["prompt_ids"] == n]
-            cells = [f"{int(n.split('_')[1]) // 1024}K"] + [cell(val(mine, m, "tokens_per_j"), "{:.2f}") for m, _ in em]
+            cells = [f"{int(n.split('_')[1]) // 1024}K"] + [ecell(mine, m) for m, _ in em]
             if "plain_llama" in present:
-                cells.append(cell(val(mine, "plain_llama", "tokens_per_j"), "{:.2f}"))
+                cells.append(ecell(mine, "plain_llama"))
             if llama_d:
                 b = best_llama(mine)
-                cells.append(cell(val(mine, b[0], "tokens_per_j"), "{:.2f}") if b else "-")
+                cells.append(ecell(mine, b[0]) if b else "-")
             out.append("| " + " | ".join(cells) + " |")
     same = {}
     for o in rows:
-        if o.get("identical_to_plain") is not None:
+        if o.get("identical_to_plain") is not None and not contended(o):
             k = "llama.cpp drafted" if o["mode"].startswith("llama") else o["mode"]
             s = same.setdefault(k, [0, 0])
             s[0] += bool(o["identical_to_plain"])
             s[1] += 1
+    own = [o["identical_to_own_plain"] for o in rows if o.get("identical_to_own_plain") is not None and not contended(o)]
     out += ["", "Output equal to the repeat's plain eryth output: " + "; ".join(f"{k} {a} of {b}" for k, (a, b) in same.items())
+            + (f". llama.cpp drafted equal to llama.cpp plain: {sum(own)} of {len(own)}" if own else "")
             + f". Runs rowguard marked contended (left out): {nc}."]
     print("\n".join(out))
 
