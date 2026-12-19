@@ -148,6 +148,11 @@ Measured on the M4 Max unless marked M5, 2K prefill or decode at depth 2,048 / 1
   tile: 906 and 903 against 905 tok/s prefill at 8K, 763 (2 heads) against 761 at 32K (N=1).
 - **M5 prefill matmul variants:** K steps of 64 or 128, 64x128 tiles, 8 simdgroups, reads two or four K steps ahead,
   split K: none beat 32x128 tiles, K step 32, reads a step ahead.
+- **32 weights per lane in the decode matvecs of qkvg, gate/up and the LM head (M5):** plain decode ties with 16 (2
+  interleaved runs of 256 tokens: 37.3 / 37.2 against 37.0 / 37.1 tok/s at 2K, 36.0 against 35.9 at 32K), and the
+  multi-row verify kernel, which has to sum K in the same lanes to stay bit-identical, then runs slower:
+  `--fast-verify 0` drafts 93 against 98 tok/s at 2K, 97 against 104 at 8K, 78 against 82 at 32K. The default drafts
+  at the same speed with either. Command: the CLI with `GL_MVS="qkvg=1,1,32;gu=2,1,32;head=2,1,32"`.
 - **Decode attention prefetching the next K and V:** 8.3 against 5.7 ms at 131K; M5 passes 26.8 against 26.6 ms at
   2K, 28.5 against 27.5 at 32K.
 - **Prefill attention as tensor ops (M5)** with 32-query x 32-key tiles (S = QK^T and O += PV as matmul2d, the

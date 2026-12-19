@@ -251,11 +251,12 @@ void Glimmer::compile() {
       nax_hw = (arch[n - 3] - '0') * 10 + (arch[n - 2] - '0') >= (arch[n - 1] == 'p' ? 18 : 17);
   }
   nax = getenv("GL_NAX") ? atoi(getenv("GL_NAX")) != 0 : nax_hw;
-  // decode matvec shapes per matrix (simdgroups, rows per simdgroup, weights per lane), measured per GPU generation:
-  // M5 Max (generation 17) at depth 2,048 0.8% faster per pass than 2,1,16 everywhere (26.63 against 26.85 ms)
+  // decode matvec shapes per matrix (simdgroups, rows per simdgroup, weights per lane), measured per GPU generation
+  // (M5 Max, generation 17). 16 weights per lane everywhere: with 32 for qkvg, gu and head plain decode ties (within
+  // 1%) and the multi-row verify kernel that must match it is 5-7% slower drafted (docs/muse-glimmer.md, Kept off)
   if (nax_hw)
     for (auto& [w, v] : std::map<std::string, std::array<int, 3>>{
-             {"qkvg", {1, 1, 32}}, {"o", {1, 4, 16}}, {"gu", {2, 1, 32}}, {"down", {1, 4, 16}}, {"head", {2, 1, 32}}})
+             {"qkvg", {1, 1, 16}}, {"o", {1, 4, 16}}, {"gu", {2, 1, 16}}, {"down", {1, 4, 16}}, {"head", {2, 1, 16}}})
       mvs.emplace(w, v);  // GL_MVS entries win
   if (nax) {
     m[@"NAX"] = @1;
