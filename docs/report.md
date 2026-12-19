@@ -57,18 +57,38 @@ result row lacks a field or has the wrong type, counts in `failed` with its erro
 
 ## Privacy
 
-The report holds no absolute path, no host name and no prompt of the user's. The model is named by repo and
-revision, drafters by file name, other processes by name only. Every string and key is also scrubbed, engine and
-tool messages included: the model dir becomes `<model>`, the DFlash dir `<dflash>`, the MTP head `<mtp>`,
-`$ERYTH_CACHE` `<cache>`, the temp dir (`$TMPDIR`) `<tmp>`, the home directory `~`; any other absolute path then
-becomes `<path>`, and the host name `<host>`. A path starts at a `/`, a `~/` or a `~user/` after anything but a
-path character (a space, any quote, `=`, the start, `file://`; only the `//` of an http or https URL is kept), and
-`/Users/`, `/Volumes/`, `/private/`, `/var/folders/` and `/Library/` start one wherever they are.
-Limits: a host name of 1-3 letters (say `m4`) is left as it is, since it is also a word of the report
-(`Apple M4`); in an unknown path, words after a space in its last component stay.
-The tests put the model, the drafters, the cache, the temp dir and the home dir outside `/Users`, make the engine
-fail with messages that name them (macOS's error text included), and check that none of them, the user name, the
-host name, `/Users/`, `/Volumes/`, `/private/`, `/var/folders/` or `/tmp/` appears anywhere in the report.
+The report holds no path, no host or user name and no prompt of the user's. The model is named by repo and
+revision, drafters by file name, other processes by name only. `eryth report` and the server's report make
+the model dir absolute (symlinks resolved) before their engine probes see it, so a relative `--model` is found in
+their text like any other. Every string is scrubbed, engine and tool messages included
+(`server-rs/src/report_scrub.rs`), in three steps:
+
+1. **Known paths** become placeholders: the model dir `<model>`, the DFlash dir `<dflash>`, the MTP head `<mtp>`,
+   `$ERYTH_CACHE` `<cache>`, the temp dir (`$TMPDIR`) `<tmp>`, the home directory `~`. A placeholder keeps one
+   file name after it (`<model>/config.json`); a longer path becomes `<model>/<path>`, and nothing after `~` is
+   shown (`~/<path>`).
+2. **Names**: the host name (in full and its first label), the ComputerName and LocalHostName (`scutil`) become
+   `<host>`, the user name `<user>`, as whole words. A name of 3 characters or fewer (`m5`, `max`) is also a
+   word of the report, so it is replaced only with the same case and only in free-text fields: every field but
+   the ones eryth writes from probes and constants (`machine.chip`, `sweep.rule`, the hashes, ...; the list is
+   `STRUCTURED` in the source). `Apple M4 Max` survives on a Mac named `max`; on one named `Max`, a reason that says
+   `M4 Max` reads `M4 <host>`. Keys are never renamed.
+3. **Every other path, failing closed.** Text splits into tokens at whitespace and quotes (ASCII and Unicode),
+   so a path never takes the words after it. A token that holds `/`, `\`, `~` before a letter (`~bob`), or
+   `%2F`, `%5C`, `%7E` becomes `<path>` (text before it up to a `=`, `(`, `{`, `[`, `:`, `,`, `;`, `|` or `*`
+   stays: `NSFilePath=<path>`, `smb:<path>`) unless it is on the allow-list:
+   slashes alone, `draft/verify`, `accepted/drafted`, `prefill/decode`, `application/json`,
+   `text/event-stream`, `and/or`, `n/a`, `I/O`; a fraction (`1/2`, `~2/3`); a unit ratio (`tok/s`, `~10/s`,
+   `5GB/s`); a name or version over a version (`eryth/0.4.1`, `v0.1/0.2`); a repo id `mlx-community/NAME`; an
+   https URL on `huggingface.co` or `github.com`. Any other URL becomes `http:<path>` and so on.
+
+Limits: a file name with a space in it keeps the words after the space when they hold no `/`
+(`/Volumes/Disk/My File.txt` gives `<path> File.txt`); a model repo outside `mlx-community` shows as `<path>`.
+The tests put the model, the drafters, the cache, the temp dir and the home dir outside `/Users`, run with a
+relative `--model`, make the engine fail with messages that name them (macOS's error text included) and print
+every form above with a marker word in it, and check that none of them, the marker, the user and machine names,
+`models--`, `/Users/`, `/Volumes/`, `/private/`, `/var/folders/` or `/tmp/` appears anywhere in the report, and
+that the allow-listed text and every preset reason in `src/presets.mm` stay as they are.
 
 ## The server: GET /report
 
@@ -76,4 +96,7 @@ host name, `/Users/`, `/Volumes/`, `/private/`, `/var/folders/` or `/tmp/` appea
 and `ctx` its engine reported (`null` until it has loaded; `ready` says which). The model section (with the
 drafter hashes) is computed on the first request and kept once it is made without errors; until then each request
 computes it again and reports the errors. One report is made at a time (each takes over a second, most of it the
-GPU sample): a request that comes meanwhile gets 503 (`unavailable_error`) and can try again.
+GPU sample): a request that comes meanwhile gets 503 (`unavailable_error`) and can try again. A report not done
+after 120 s (a probe or a drafter hash that hangs, as on a stuck volume) gives 504 (`timeout_error`) and frees the
+next request. Every probe stops reading a child's output 2 s after the child exits, even if a process it left
+behind holds the pipe open.

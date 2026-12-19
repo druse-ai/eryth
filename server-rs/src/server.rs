@@ -1776,7 +1776,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         },
         None => default_engine(self_is_engine),
     };
-    let report = (cmd.clone(), PathBuf::from(&a.model));
+    let report = (cmd.clone(), std::fs::canonicalize(&a.model).unwrap_or_else(|_| PathBuf::from(&a.model)));
     let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), a.engine_flags());
     let stats_log = match &a.stats_log {
         Some(p) => match std::fs::OpenOptions::new().create(true).append(true).open(p) {

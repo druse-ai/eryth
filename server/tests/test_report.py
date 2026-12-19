@@ -3,16 +3,19 @@
 Checks the JSON against docs/report-schema.json (every key, no extra ones, every type), the sweep's order and
 token comparison, that a malformed engine row is refused, that a failed probe gives null, the server's /report
 cache and its one-at-a-time limit, and that nothing private leaks: no home directory (the real one, or the one the
-report runs under), no model, drafter, cache or temp path, no host name, no user name, and none of the roots
-absolute paths start with here (LEAKS). The model, drafters, cache, temp dir and home dir live under /private/tmp in
-a dir named for MARKER, outside /Users, so only the report's own scrubbing can hide them. The leak check does not
-share the scrubber's rule for where a path starts: it looks for those names anywhere in the text.
+report runs under), no model, drafter, cache or temp path, no host or user name, and none of the roots absolute
+paths start with here (LEAKS). The model, drafters, cache, temp dir and home dir live under /private/tmp in a dir
+named for MARKER, outside /Users, and every other path the mock engine prints (MOCK_LEAK_FORMS) names MARKER, so the
+leak check shares nothing with the scrubber's rules: it looks for those names anywhere in the text. A name of 3
+characters or fewer (a host "m5") is looked for as a whole word, with its case, in the free-text fields (the ones
+not in STRUCTURED). A name that can't be looked up is a visible skip.
 ERYTH_BIN: the eryth binary (default ../../build/eryth).
 """
 import hashlib
 import json
 import os
 import pwd
+import re
 import shutil
 import socket
 import subprocess
@@ -35,7 +38,15 @@ TYPES = {"str": str, "bool": bool, "null": type(None), "obj": dict, "list": list
 WARMUPS = ["--exact-plain", "--mtp 1", "--dflash"]
 MARKER = "SecretDrive"
 # where the absolute paths of a Mac start: none may appear anywhere in a report
-LEAKS = ("/Volumes/", "/private/", "/Users/", "/var/folders/", "/tmp/")
+LEAKS = ("/Volumes/", "/private/", "/Users/", "/var/folders/", "/tmp/", "models--", "snapshots/")
+# the fields eryth writes itself from probes and constants (docs/report.md#privacy): a short name may stay there
+STRUCTURED = {"report", "eryth.version", "eryth.commit", "eryth.install", "machine.model_id", "machine.chip",
+              "machine.macos", "machine.power", "machine.thermal_start", "machine.thermal_end", "model.hf_repo",
+              "model.revision", "model.config_sha256", "model.mtp.sha256", "model.dflash.config_sha256",
+              "model.dflash.sha256", "sweep.prompt", "sweep.prompt_sha256", "sweep.rule", "sweep.rows.*.mode",
+              "sweep.rows.*.args.*", "sweep.rows.*.tokens_sha256"}
+KEEP = ("keep: tok/s 1/2 ~2/3 ~1/2 ~10/s (~3/4) draft/verify accepted/drafted v0.1/0.2 eryth/0.4.1 application/json "
+        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth")
 
 
 def check(node, v, where="$"):
@@ -72,18 +83,27 @@ def check(node, v, where="$"):
         check(n, v[k], f"{where}.{k}")
 
 
-def private_terms(*dirs):
-    """What must not appear in a report: home dirs, these dirs, the user and the host names."""
-    terms = {str(Path.home()), os.path.realpath(Path.home()), "/Users/" + os.environ.get("USER", "?")}
-    terms |= {str(d) for d in dirs} | {os.path.realpath(d) for d in dirs}
-    terms |= {os.environ.get("USER", ""), pwd.getpwuid(os.getuid()).pw_name}
+def private_names():
+    """The user's and the machine's names: [(what, name or None when it can't be looked up)]."""
     host = socket.gethostname()
-    terms |= {host, host.split(".")[0]}
-    for k in ("ComputerName", "LocalHostName", "HostName"):
+    names = [("user", os.environ.get("USER")), ("user", pwd.getpwuid(os.getuid()).pw_name), ("host", host),
+             ("host", host.split(".")[0])]
+    for k in ("ComputerName", "LocalHostName"):
         r = subprocess.run(["scutil", "--get", k], capture_output=True, text=True)
-        if r.returncode == 0 and r.stdout.strip():
-            terms.add(r.stdout.strip())
-    return {t for t in terms if len(t) >= 4}
+        names.append((k, r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None))
+    return names
+
+
+def strings(v, at=()):
+    """(dotted path, '*' for a list item; text) for every string value of a report"""
+    if isinstance(v, str):
+        yield ".".join(at), v
+    elif isinstance(v, list):
+        for x in v:
+            yield from strings(x, at + ("*",))
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield from strings(x, at + (k,))
 
 
 def clean_env():
@@ -136,8 +156,23 @@ class Report(unittest.TestCase):
 
     def assert_private(self, text):
         low = text.lower()
-        for t in private_terms(self.root, self.home, self.model, self.cache, self.tmp) | {MARKER} | set(LEAKS):
+        dirs = (self.root, self.home, self.model, self.cache, self.tmp)
+        terms = {str(Path.home()), os.path.realpath(Path.home()), MARKER, *LEAKS}
+        terms |= {str(d) for d in dirs} | {os.path.realpath(d) for d in dirs}
+        for t in terms:
             self.assertNotIn(t.lower(), low, f"the report holds {t!r}")
+        free = [s for at, s in strings(json.loads(text)) if at not in STRUCTURED]
+        for what, n in private_names():
+            with self.subTest(name=what):
+                if not n:
+                    print(f"\nSKIP: {what} is not set on this Mac: not looked for in the report", file=sys.stderr)
+                    self.skipTest(f"{what} is not set")
+                if len(n) > 3:
+                    self.assertNotIn(n.lower(), low, f"the report holds the {what} {n!r}")
+                else:
+                    word = re.compile(rf"(?<![\w-]){re.escape(n)}(?![\w-])")
+                    hits = [s for s in free if word.search(s)]
+                    self.assertEqual(hits, [], f"free text holds the {what} {n!r}")
 
     def test_schema_quick(self):
         r = self.run_report("--quick")
@@ -218,9 +253,38 @@ class Report(unittest.TestCase):
         self.assertEqual(len(err), 2, err)
         self.assertEqual(err[0], "warm-up: " + err[1], "its warm-up failed the same way")
         for p in ("<dflash>/config.json", "<model>/config.json", "head <mtp>,", "<cache>/x.json", "ids <tmp>/",
-                  "<tmp>/eryth-x.txt", "~/.eryth.log", "see <path>;", "The file \u201c<path>\u201d couldn\u2019t",
+                  "<tmp>/eryth-x.txt", "log ~/<path>,", "see <path>;", "The file \u201c<path>\u201d couldn\u2019t",
                   "{NSFilePath=<path>, NSURL=file:<path>}", "prefs <path>"):
             self.assertIn(p, err[1])
+
+    def test_every_leak_form_is_hidden(self):
+        # paths glued to words, encoded, relative, after a placeholder, ~user, URLs; the names; then KEEP
+        r = self.run_report("--quick", env={"MOCK_LEAK_FORMS": "--mtp 2", "MOCK_SECRET": MARKER})
+        self.assert_private(r.stdout)
+        err = {x["mode"]: x for x in json.loads(r.stdout)["sweep"]["rows"]}["--mtp 2"]["errors"][0]
+        self.assertIn(KEEP, err, "text that names no path stays")
+        self.assertIn("<tmp>/<path> <model>/<path> ~/<path> http:<path> smb:<path> then afp:<path> and vnc:<path> end",
+                      err, "a path never takes the words after it")
+        self.assertIn("as <user>;", err)
+
+    def test_a_relative_model_dir_is_not_named(self):
+        # --model ../<dir named for MARKER>/hub/models--.../snapshots/<rev>, from another dir
+        shutil.rmtree(self.root / "hub")
+        shutil.rmtree(self.cache)
+        self.model, self.cache = make_model(self.root / f"work-{MARKER}")
+        cwd = self.root / "cwd"
+        cwd.mkdir()
+        rel = os.path.relpath(self.model, cwd)
+        self.assertTrue(rel.startswith(f"../work-{MARKER}/hub/models--"), rel)
+        r = subprocess.run([BIN, "report", "--engine", MOCK, "--model", rel, "--out", str(self.out), "--quick"],
+                           capture_output=True, text=True, env=self.env(MOCK_FAIL_MODE="--mtp 1"), cwd=cwd, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_private(r.stdout)
+        rep = json.loads(r.stdout)
+        self.assertEqual(rep["model"]["hf_repo"], "mlx-community/Qwen4-35B-A3B-4bit")
+        self.assertEqual(rep["presets"]["settings"]["why"]["draft"], "MTP head found in <model>")
+        err = {x["mode"]: x for x in rep["sweep"]["rows"]}["--mtp 1"]["errors"]
+        self.assertTrue(err and err[-1].endswith("cannot open <model>/model.safetensors"), err)
 
     def test_engine_probe_errors_are_scrubbed(self):
         flag = self.root / "fail"

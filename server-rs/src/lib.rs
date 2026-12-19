@@ -8,6 +8,7 @@ mod glimmer;
 mod harness;
 mod py;
 mod report;
+mod report_scrub;
 mod report_sweep;
 mod server;
 

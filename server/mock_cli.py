@@ -20,14 +20,38 @@ Environment:
                         MOCK_OTHER_PATH file) and the host name; the MOCK_OTHER_PATH file also as macOS error text
                         names it (curly quotes, a file:// URL, NSFilePath), and ~ and ~user paths
   MOCK_DRAFTERS_FAIL=FILE  while FILE exists, `drafters --list` exits 1 with an error that names the model dir
+  MOCK_LEAK_FORMS=MODE  this mode exits 1, its last two stderr lines holding every form of path the report must hide
+                        (each names MOCK_SECRET), the user's and the machine's names (host, ComputerName,
+                        LocalHostName), then KEEP, which the report must leave as it is
 """
 import hashlib
 import json
 import os
+import pwd
 import socket
+import subprocess
 import sys
 
 PRESETS = ("balanced", "fastest", "exact", "max-context")
+# text with a slash or a tilde that names no path
+KEEP = ("keep: tok/s 1/2 ~2/3 ~1/2 ~10/s (~3/4) draft/verify accepted/drafted v0.1/0.2 eryth/0.4.1 application/json "
+        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth")
+
+
+def scutil(key):
+    r = subprocess.run(["scutil", "--get", key], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "unset"
+
+
+def leak_forms(model):
+    """the two stderr lines of MOCK_LEAK_FORMS"""
+    w, env = os.environ.get("MOCK_SECRET", "secret"), os.environ.get
+    paths = (f"x/tmp/{w}/y 2/tmp/{w} dir/opt/{w}/x %2FUsers%2F{w} \\u002fUsers\\u002f{w} Users/{w}/x ../../{w}/models/x "
+             f"./{w}/x ~{w} {env('TMPDIR')}/x/Users/{w} {model}/../../../../Users/{w}/x {env('HOME')}/work/{w}/secret.txt "
+             f"http://{w}-nas.local:8080/models smb://{w}/x then afp://{w}/y and vnc://{w}/z end")
+    names = (f"on {socket.gethostname()} ({scutil('ComputerName')}, {scutil('LocalHostName')}) as "
+             f"{pwd.getpwuid(os.getuid()).pw_name};")
+    return paths, f"{names} {KEEP}"
 
 
 def found(model):
@@ -98,6 +122,9 @@ def generate(args):
               f"UserInfo={{NSFilePath={other}, NSURL=file://{os.path.dirname(other)}/}}"
               f" prefs ~/.{os.path.basename(os.path.dirname(os.path.dirname(other)))}rc ~{env('USER')}/Library/x",
               file=sys.stderr)
+        sys.exit(1)
+    if os.environ.get("MOCK_LEAK_FORMS") == mode:
+        print("\n".join(leak_forms(model)), file=sys.stderr)
         sys.exit(1)
     with open(val("--ids"), "rb") as f:
         seed = hashlib.sha256(f.read()).digest()

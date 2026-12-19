@@ -2,8 +2,8 @@
 //! object (docs/report.md; its fields: docs/report-schema.json). Machine, build and model come from this module; the
 //! presets, the drafter lookup and the sweep's runs come from the engine binary, run as a child process
 //! (`presets --json`, `drafters --list`, one generation per run), and every reply is checked for type before use.
-//! The output names no absolute path, no host name and no prompt of the user's (see Scrub):
-//! the model is named by its Hugging Face repo and revision, drafters by file name, and every string is scrubbed.
+//! The output names no path, no host or user name and no prompt of the user's (report_scrub.rs): the model is named
+//! by its Hugging Face repo and revision, drafters by file name, and every string is scrubbed.
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -11,8 +11,9 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use crate::report_scrub::Scrub;
 use crate::report_sweep as sweep;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{mpsc, Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 pub const REPORT: &str = "eryth-report-v1";
@@ -20,6 +21,10 @@ pub const REPORT: &str = "eryth-report-v1";
 pub(crate) const PROMPT_IDS: &str = include_str!("../data/eryth-prompts-v1-ids_2048.txt");
 pub(crate) const PROMPT_SHA256: &str = "153ca78e76ac3d296beb2769dd70abc80a4f81051a8e67d6e2d786fa48171e87";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// how long run() still reads a child's output after it exits (a process it left behind may hold the pipe open)
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// GET /report's limit: a probe or a hash that hangs (a stuck volume) gives an error, not a report that never ends
+const REPORT_TIMEOUT: Duration = Duration::from_secs(120);
 /// another process counts as GPU-heavy when it used this share of the GPU over the sample
 const GPU_BUSY_SHARE: f64 = 0.05;
 const GPU_SAMPLE: Duration = Duration::from_secs(1);
@@ -117,7 +122,8 @@ fn thermal_pressure() -> Result<String, String> {
     Ok(LEVELS.get(v as usize).map(|s| s.to_string()).unwrap_or_else(|| format!("level {v}")))
 }
 
-/// Runs argv to its end or `limit` (then kills it), with `input` on stdin: (exit code, stdout, stderr).
+/// Runs argv to its end or `limit` (then kills it), with `input` on stdin: (exit code, stdout, stderr). Output is
+/// read until the child exits plus EXIT_GRACE: a process it left running that holds the pipes open is not waited for.
 pub(crate) fn run(argv: &[String], input: Option<&[u8]>, limit: Duration) -> Result<(i32, String, String), String> {
     let (exe, rest) = argv.split_first().ok_or("empty command")?;
     let mut c = Command::new(exe)
@@ -127,18 +133,27 @@ pub(crate) fn run(argv: &[String], input: Option<&[u8]>, limit: Duration) -> Res
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{exe}: {e}"))?;
-    let feed = input.map(|b| {
+    if let Some(b) = input {
         let (mut w, b) = (c.stdin.take().unwrap(), b.to_vec());
-        std::thread::spawn(move || w.write_all(&b))
-    });
+        std::thread::spawn(move || w.write_all(&b));
+    }
+    // each pipe is read into a shared buffer by its own thread, which says when it reached the end
     let drain = |r: Option<Box<dyn Read + Send>>| {
+        let (buf, (tx, rx)) = (Arc::new(Mutex::new(Vec::new())), mpsc::channel::<()>());
+        let b = buf.clone();
         std::thread::spawn(move || {
-            let mut s = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut s);
+            let (mut r, mut chunk) = (r, [0u8; 1 << 16]);
+            while let Some(r) = r.as_deref_mut() {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => b.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
             }
-            String::from_utf8_lossy(&s).into_owned()
-        })
+            let _ = tx.send(());
+        });
+        (buf, rx)
     };
     let out = drain(c.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
     let err = drain(c.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
@@ -154,13 +169,16 @@ pub(crate) fn run(argv: &[String], input: Option<&[u8]>, limit: Duration) -> Res
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    if let Some(f) = feed {
-        let _ = f.join();
-    }
-    Ok((status.code().unwrap_or(-1), out.join().unwrap_or_default(), err.join().unwrap_or_default()))
+    let until = Instant::now() + EXIT_GRACE;
+    let text = |(buf, rx): (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>)| {
+        let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let b = buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    Ok((status.code().unwrap_or(-1), text(out), text(err)))
 }
 
-fn sh(argv: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+pub(crate) fn sh(argv: &[&str], input: Option<&[u8]>) -> Result<String, String> {
     let v: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     match run(&v, input, PROBE_TIMEOUT)? {
         (0, out, _) => Ok(out),
@@ -259,225 +277,9 @@ fn gpu_cores() -> Result<i64, String> {
     c.parse().map_err(|_| format!("GPU core count {c:?} is not a number"))
 }
 
-// ------------------------------------------------------------------ privacy
-/// Replaces what must not leave the machine in every string (and key) of the report, failing closed: each known
-/// path (the model dir, the drafters, the drafter cache, the temp dir, the home dir) becomes a placeholder, any
-/// other absolute path becomes `<path>`, and the host name becomes `<host>`.
-pub struct Scrub {
-    pairs: Vec<(String, String)>,
-    hosts: Vec<String>,
-}
-
+// ------------------------------------------------------------------ privacy: report_scrub.rs
 /// the drafters the engine finds for the model: (MTP head file, DFlash dir)
 pub type Drafters = (Option<PathBuf>, Option<PathBuf>);
-
-impl Scrub {
-    pub fn new(model: Option<&Path>, drafters: &Drafters) -> Scrub {
-        let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let mut known: Vec<(PathBuf, &str)> = Vec::new();
-        known.extend(model.map(|m| (m.to_path_buf(), "<model>")));
-        known.extend(drafters.1.clone().map(|d| (d, "<dflash>")));
-        known.extend(drafters.0.clone().map(|m| (m, "<mtp>")));
-        known.extend(env("ERYTH_CACHE").map(|c| (c, "<cache>")));
-        known.extend(env("TMPDIR").map(|t| (t, "<tmp>")));
-        known.push((std::env::temp_dir(), "<tmp>"));
-        known.extend(env("HOME").map(|h| (h, "~")));
-        known.extend(unsafe { home_of_uid() }.map(|h| (PathBuf::from(h), "~")));
-        let mut buf = [0 as c_char; 256];
-        let ok = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len() - 1) } == 0;
-        let host = if ok { unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned() } else { String::new() };
-        Scrub::with(&known, host_names(&host))
-    }
-
-    /// each path as given and canonical, longest first (the model dir inside the home dir); "/" and "." never
-    fn with(known: &[(PathBuf, &str)], hosts: Vec<String>) -> Scrub {
-        let mut pairs = Vec::new();
-        for (p, to) in known {
-            for s in [p.clone(), std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())] {
-                let s = s.to_string_lossy().trim_end_matches('/').to_string();
-                if s.len() > 1 && s.starts_with('/') {
-                    pairs.push((s, to.to_string()));
-                }
-            }
-        }
-        pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
-        Scrub { pairs, hosts }
-    }
-
-    /// Each known path becomes a mark (`MARK` + its index + `MARK_END`, which no input keeps), then redact_paths()
-    /// writes each mark as its placeholder and every other path as `<path>`, then the host names go.
-    pub fn text(&self, s: &str) -> String {
-        let mut s = s.replace([MARK, MARK_END], "\u{FFFD}");
-        for (i, (from, _)) in self.pairs.iter().enumerate() {
-            s = replace_path(&s, from, &format!("{MARK}{i}{MARK_END}"));
-        }
-        let mut s = redact_paths(&s, &self.pairs);
-        for h in &self.hosts {
-            s = replace_word(&s, h, "<host>");
-        }
-        s
-    }
-
-    pub fn value(&self, v: &mut Value) {
-        match v {
-            Value::String(s) => *s = self.text(s),
-            Value::Array(a) => a.iter_mut().for_each(|x| self.value(x)),
-            Value::Object(o) => {
-                *o = std::mem::take(o)
-                    .into_iter()
-                    .map(|(k, mut x)| {
-                        self.value(&mut x);
-                        (self.text(&k), x)
-                    })
-                    .collect()
-            }
-            _ => {}
-        }
-    }
-}
-
-/// a character that continues a file name: a known path is replaced only where the name ends
-fn name_char(c: char) -> bool {
-    c.is_alphanumeric() || "._-+@%~".contains(c)
-}
-
-/// a character inside a path: a name character or '/'
-fn path_char(c: char) -> bool {
-    name_char(c) || c == '/'
-}
-
-/// a known path's mark in Scrub::text: private-use characters, taken out of the input first
-const MARK: char = '\u{E000}';
-const MARK_END: char = '\u{E001}';
-
-/// where a Mac's absolute paths start: one of these is a path whatever comes before it ("x/Users/me")
-const ROOTS: [&str; 5] = ["/Users/", "/Volumes/", "/private/", "/var/folders/", "/Library/"];
-
-/// a character that ends a path: a space, a quote (ASCII or Unicode, as in macOS's “/a/b”) or `,;)]}>`
-fn path_end(c: char) -> bool {
-    c.is_whitespace() || "\"'`,;)]}>«»‹›「」『』".contains(c) || ('\u{2018}'..='\u{201F}').contains(&c)
-}
-
-/// Whether an absolute path starts at `rest`, after `out` (the text before it, as written so far): a '/' (or a run
-/// of them, as in file:///a) or a `~/` or `~user/` that follows anything but a path character (or the start), then
-/// a name character; or one of ROOTS after anything. Only the `//` of an http or https URL is not a path.
-fn path_starts(out: &str, rest: &str) -> bool {
-    if ROOTS.iter().any(|r| rest.starts_with(r)) {
-        return true;
-    }
-    if out.chars().next_back().is_some_and(path_char) {
-        return false;
-    }
-    let lead = if rest.starts_with('~') {
-        let user = rest[1..].find(|c: char| !name_char(c) || c == '~').map_or(rest.len(), |n| n + 1);
-        if !rest[user..].starts_with('/') {
-            return false;
-        }
-        user + 1
-    } else {
-        let n = rest.len() - rest.trim_start_matches('/').len();
-        let tail: String = out.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<String>();
-        let tail = tail.to_ascii_lowercase();
-        if n == 0 || (n == 2 && (tail.ends_with("http:") || tail.ends_with("https:"))) {
-            return false;
-        }
-        n
-    };
-    rest[lead..].chars().next().is_some_and(name_char)
-}
-
-/// `from` (an absolute path) replaced by `to` wherever it is not the start of a longer name ("/a/b" in "/a/bc")
-fn replace_path(s: &str, from: &str, to: &str) -> String {
-    let (mut out, mut i) = (String::with_capacity(s.len()), 0);
-    while let Some(j) = s[i..].find(from).map(|j| j + i) {
-        let k = j + from.len();
-        out.push_str(&s[i..j]);
-        out.push_str(if s[k..].chars().next().is_some_and(name_char) { from } else { to });
-        i = k;
-    }
-    out.push_str(&s[i..]);
-    out
-}
-
-/// Writes each known path's mark as its placeholder (with the rest of the path after it: `<model>/config.json`) and
-/// every other absolute path (path_starts()) as `<path>`, up to the next path_end() character. A word after a space
-/// that still holds a '/' is taken as part of the path ("/Volumes/My Disk/x"); a last component with a space in it
-/// keeps the words after the space.
-fn redact_paths(s: &str, pairs: &[(String, String)]) -> String {
-    let (mut out, mut rest) = (String::with_capacity(s.len()), s);
-    while let Some(c) = rest.chars().next() {
-        if c == MARK {
-            let close = rest.find(MARK_END).expect("a mark is closed");
-            let i: usize = rest[MARK.len_utf8()..close].parse().expect("a mark holds its index");
-            out.push_str(&pairs[i].1);
-            rest = &rest[close + MARK_END.len_utf8()..];
-            let sub = rest.find(|c: char| !path_char(c)).unwrap_or(rest.len());
-            out.push_str(&rest[..sub]);
-            rest = &rest[sub..];
-            continue;
-        }
-        if !path_starts(&out, rest) {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-            continue;
-        }
-        let mut end = rest.find(path_end).unwrap_or(rest.len());
-        // "/Volumes/My Disk/x": the next word holds a '/', so it is still the path
-        loop {
-            let after = &rest[end..];
-            let Some(sp) = after.chars().next().filter(|c| *c == ' ') else { break };
-            let word = &after[sp.len_utf8()..];
-            let w = word.find(path_end).unwrap_or(word.len());
-            if w == 0 || !word[..w].contains('/') {
-                break;
-            }
-            end += sp.len_utf8() + w;
-        }
-        out.push_str("<path>");
-        rest = &rest[end..];
-    }
-    out
-}
-
-/// the host name and its first label, longest first. A name of 1-3 letters (say "m4") is also a word of the
-/// report ("Apple M4"); the report never reads the host name, so only names long enough to tell apart are replaced.
-fn host_names(h: &str) -> Vec<String> {
-    let mut v = vec![h.to_string(), h.split('.').next().unwrap_or("").to_string()];
-    v.retain(|h| h.len() >= 4);
-    v.dedup();
-    v
-}
-
-unsafe fn home_of_uid() -> Option<String> {
-    let pw = libc::getpwuid(libc::getuid());
-    (!pw.is_null() && !(*pw).pw_dir.is_null()).then(|| CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned())
-}
-
-/// `word` replaced where it is not part of a longer name (letters, digits, '-', '_' around it), case ignored.
-/// Compared character by character in `s` itself: lowercasing can change a text's byte length (the Kelvin sign).
-fn replace_word(s: &str, word: &str, to: &str) -> String {
-    if word.is_empty() {
-        return s.to_string();
-    }
-    let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_');
-    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
-    let (mut out, mut i, mut j) = (String::with_capacity(s.len()), 0, 0);
-    while let Some(c) = s[j..].chars().next() {
-        let mut m = s[j..].chars();
-        if word.chars().all(|w| m.next().is_some_and(|c| same(c, w))) {
-            let k = s.len() - m.as_str().len();
-            if !part(s[..j].chars().next_back()) && !part(s[k..].chars().next()) {
-                out.push_str(&s[i..j]);
-                out.push_str(to);
-                (i, j) = (k, k);
-                continue;
-            }
-        }
-        j += c.len_utf8();
-    }
-    out.push_str(&s[i..]);
-    out
-}
 
 // ------------------------------------------------------------------ sections
 fn install_method(exe: &Path) -> &'static str {
@@ -779,28 +581,50 @@ pub fn finish(
     v
 }
 
-/// the right to make a report: None while another one is being made. A report that panicked leaves the lock
-/// poisoned; it holds no data, so the next report goes ahead.
-fn one_report(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
-    match lock.try_lock() {
-        Ok(g) => Some(g),
-        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
+/// One report at a time under `lock`, made by `make` on its own thread: (503, busy) while another is being made;
+/// (504, the error) when `make` takes longer than `limit` (a probe or a hash that hangs), the lock then released, so
+/// a stuck report never blocks the next. A report that panicked gives 500.
+fn one_at_a_time(lock: &Mutex<()>, limit: Duration, make: impl FnOnce() -> Value + Send + 'static) -> (u16, Value) {
+    let err = |code: u16, message: String, kind: &str| {
+        (code, json!({"error": {"code": code, "message": message, "type": kind}}))
+    };
+    let _one = match lock.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return err(503, "a report is being made: try again in a few seconds".into(), "unavailable_error");
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(make());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(v) => (200, v),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let m = format!("report: not done after {} s (a probe or a file hash hangs); try again", limit.as_secs());
+            err(504, m, "timeout_error")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            err(500, "report: failed (see the server log)".into(), "server_error")
+        }
     }
 }
 
 /// The server's GET /report: (HTTP status, body). collect() plus what the running engine reported (protocol.md
-/// `info`). One report at a time (each takes over a second, most of it the GPU sample): a request that comes while
-/// one is being made gets 503.
+/// `info`), one at a time and within REPORT_TIMEOUT (one_at_a_time()). `model`: canonical (server.rs).
 pub fn server_report(engine: &[String], model: &Path, status: Value) -> (u16, Value) {
     static ONE: Mutex<()> = Mutex::new(());
-    let Some(_one) = one_report(&ONE) else {
-        let message = "a report is being made: try again in a few seconds";
-        return (503, json!({"error": {"code": 503, "message": message, "type": "unavailable_error"}}));
-    };
-    let (mut r, errs, drafters) = collect(engine, Some(model));
-    r.insert("server".into(), status);
-    (200, finish(r, errs, None, &Scrub::new(Some(model), &drafters)))
+    one_at_a_time(&ONE, REPORT_TIMEOUT, server_job(engine, model, status))
+}
+
+fn server_job(engine: &[String], model: &Path, status: Value) -> impl FnOnce() -> Value + Send + 'static {
+    let (engine, model) = (engine.to_vec(), model.to_path_buf());
+    move || {
+        let (mut r, errs, drafters) = collect(&engine, Some(&model));
+        r.insert("server".into(), status);
+        finish(r, errs, None, &Scrub::new(Some(&model), &drafters))
+    }
 }
 
 /// `eryth report ...`: returns the exit code
@@ -828,7 +652,8 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         }
     }
     let engine = engine.unwrap_or_else(|| crate::server::default_engine(self_is_engine));
-    let model = model.or_else(default_model);
+    // canonical before the engine or the scrubber sees it: a relative --model would be in their text as given
+    let model = model.or_else(default_model).map(|m| std::fs::canonicalize(&m).unwrap_or(m));
     if let Some(m) = &model {
         if !m.join("config.json").is_file() {
             eprintln!("eryth report: {}: no config.json", m.display());
@@ -915,71 +740,60 @@ mod tests {
     }
 
     #[test]
-    fn scrub_known_paths_then_every_other_path() {
-        let p = PathBuf::from;
-        let known = [(p("/Volumes/D/m"), "<model>"), (p("/Volumes/D/c/df"), "<dflash>"), (p("/Volumes/D/c"), "<cache>"),
-                     (p("/h/me"), "~"), (p("/"), "x")];
-        let s = Scrub::with(&known, vec!["box.local".into(), "box1".into()]);
-        assert_eq!(s.text("/Volumes/D/m/x and /Volumes/D/c/df/config.json, /Volumes/D/c/h.st"),
-                   "<model>/x and <dflash>/config.json, <cache>/h.st");
-        assert_eq!(s.text("open /h/me/a: no; /h/med/a"), "open ~/a: no; <path>");
-        assert_eq!(s.text("/Users/b/z '/var/folders/x/T/eryth-report-1/ids.txt' (/Users/Shared/q)"),
-                   "<path> '<path>' (<path>)");
-        let spaced = "dflash: malformed /Volumes/Secret Disk/eryth-cache/config.json: bad";
-        assert_eq!(s.text(spaced), "dflash: malformed <path> bad");
-        assert_eq!(s.text("cfg=/etc/x:/opt/y"), "cfg=<path>");
-        // whatever comes before it: macOS's curly quotes, a file URL, NSError's user info, the start, ~ forms
-        assert_eq!(s.text("The file \u{201c}/Volumes/S/x\u{201d} couldn\u{2019}t be opened"),
-                   "The file \u{201c}<path>\u{201d} couldn\u{2019}t be opened");
-        assert_eq!(s.text("url file:///Volumes/S/m/ and FILE://localhost/a"), "url file:<path> and FILE:<path>");
-        let info = "UserInfo={NSFilePath=/q/r, NSURL=file:///q/}";
-        assert_eq!(s.text(info), "UserInfo={NSFilePath=<path>, NSURL=file:<path>}");
-        assert_eq!(s.text("/q/r: gone"), "<path> gone");
-        let quoted = "\u{ab}/q\u{bb} <\u{2039}/q\u{203a}> |/q";
-        assert_eq!(s.text(quoted), "\u{ab}<path>\u{bb} <\u{2039}<path>\u{203a}> |<path>");
-        assert_eq!(s.text("a *//q"), "a *<path>");
-        assert_eq!(s.text("~/S/x, ~bob/x and \u{2018}~/y\u{2019}"), "<path>, <path> and \u{2018}<path>\u{2019}");
-        assert_eq!(s.text("dir a/Users/bob/x, b/Volumes/S; c/private/t"), "dir a<path>, b<path>; c<path>");
-        // a mark in the input is not taken for one of the scrubber's
-        assert_eq!(s.text("\u{e000}0\u{e001}/x"), "\u{fffd}0\u{fffd}<path>");
-        // the placeholders keep the rest of their path; text that only looks like one does not
-        assert_eq!(s.text("/h/me/a/b.json, /Volumes/D/m"), "~/a/b.json, <model>");
-        assert_eq!(s.text("~/a, <model>/b"), "<path>, <model><path>");
-        // not paths: a ratio, units, an HF repo, web URLs, a fraction, a tilde before a number, a comment
-        let keep = "accepted / drafted, tok/s, mlx-community/Qwen4, https://huggingface.co/x, HTTP://a.b/c, 1/2, \
-                    ~5 tok/s, // note, a//b";
-        assert_eq!(s.text(keep), keep);
-        let hosts = "on box.local, box1 and BOX1, not box12 or my-box1";
-        assert_eq!(s.text(hosts), "on <host>, <host> and <host>, not box12 or my-box1");
-        let mut v = json!({"/Volumes/D/m/k": ["/Volumes/D/m/y", {"z": "/q/r"}], "n": 3});
-        s.value(&mut v);
-        assert_eq!(v, json!({"<model>/k": ["<model>/y", {"z": "<path>"}], "n": 3}));
-        assert_eq!(host_names("k9"), Vec::<String>::new());
-        assert_eq!(host_names("abc.local"), ["abc.local"]);
-        assert_eq!(host_names("Desk-2.local"), ["Desk-2.local", "Desk-2"]);
+    fn a_child_that_leaves_a_process_holding_its_output_is_not_waited_for() {
+        // the child exits at once; the sleep it started keeps stdout and stderr open for 20 s
+        let argv: Vec<String> =
+            ["sh", "-c", "echo done; sleep 20 & echo $! >&2"].iter().map(|s| s.to_string()).collect();
+        let t0 = Instant::now();
+        let (code, out, err) = run(&argv, None, Duration::from_secs(60)).unwrap();
+        let took = t0.elapsed();
+        if let Ok(pid) = err.trim().parse::<i32>() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert_eq!((code, out.as_str()), (0, "done\n"));
+        assert!(took < EXIT_GRACE + Duration::from_secs(2), "waited {took:?} for the process left behind");
     }
 
     #[test]
-    fn host_names_are_matched_without_byte_offsets() {
-        // lowercasing changes these characters' lengths: the Kelvin sign (3 bytes -> 1), dotted I (2 -> 3)
-        let s = "\u{212A} studio \u{130}\u{23A}";
-        assert_eq!(replace_word(s, "studio", "<host>"), "\u{212A} <host> \u{130}\u{23A}");
-        assert_eq!(replace_word("\u{130}STUDIO.local x", "studio", "<host>"), "\u{130}STUDIO.local x");
-        assert_eq!(replace_word("a Studio, studio2", "studio", "<host>"), "a <host>, studio2");
-    }
-
-    #[test]
-    fn a_panicked_report_does_not_block_the_next() {
+    fn a_report_that_hangs_gives_an_error_and_frees_the_lock() {
+        // the engine names an MTP head that is a FIFO with no writer: hashing it blocks, as on a stuck volume
+        let d = std::env::temp_dir().join(format!("eryth-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let fifo = d.join("mtp.safetensors");
+        let c = CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let script =
+            format!("case $1 in drafters) printf 'mtp: %s\\ndflash: none\\n' '{}';; *) exit 1;; esac", fifo.display());
+        let engine: Vec<String> = ["sh".into(), "-c".into(), script, "sh".into()].to_vec();
         let lock = Mutex::new(());
-        let held = one_report(&lock).unwrap();
-        assert!(one_report(&lock).is_none(), "busy while one is being made");
-        drop(held);
-        let _ = std::thread::scope(|sc| sc.spawn(|| {
-            let _g = one_report(&lock).unwrap();
-            panic!("a report that fails");
-        }).join());
-        assert!(lock.is_poisoned());
-        assert!(one_report(&lock).is_some(), "poisoned is not busy");
+        let t0 = Instant::now();
+        let (code, v) = one_at_a_time(&lock, Duration::from_secs(3), server_job(&engine, &d, Value::Null));
+        let took = t0.elapsed();
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo)); // lets the stuck hash end
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(code, 504, "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("not done after 3 s"), "{v}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // the next report goes ahead; one that panics gives 500 and frees the lock too
+        assert_eq!(one_at_a_time(&lock, Duration::from_secs(5), || json!({"ok": 1})), (200, json!({"ok": 1})));
+        assert_eq!(one_at_a_time(&lock, Duration::from_secs(5), || panic!("a report that fails")).0, 500);
+        assert_eq!(one_at_a_time(&lock, Duration::from_secs(5), || json!(2)).0, 200);
+    }
+
+    #[test]
+    fn the_server_makes_one_report_at_a_time() {
+        // through server_report itself, with an engine whose every probe takes a second
+        let engine: Vec<String> = ["sh", "-c", "sleep 1; exit 1"].iter().map(|s| s.to_string()).collect();
+        let model = std::env::temp_dir().join(format!("eryth-one-{}", std::process::id()));
+        let (first, second) = std::thread::scope(|sc| {
+            let a = sc.spawn(|| server_report(&engine, &model, Value::Null));
+            std::thread::sleep(Duration::from_millis(300));
+            let b = server_report(&engine, &model, Value::Null);
+            (a.join().unwrap(), b)
+        });
+        assert_eq!(first.0, 200, "{}", first.1);
+        assert_eq!((second.0, &second.1["error"]["type"]), (503, &json!("unavailable_error")));
+        assert_eq!(server_report(&engine, &model, Value::Null).0, 200, "free again once the first is done");
     }
 
     #[test]
