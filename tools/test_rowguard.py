@@ -6,7 +6,9 @@ sysctl, thermal pressure) and the row command are fakes, and the clock is virtua
 
 Covers: a failed probe never passes the pre-start gates (the row is refused) and marks a running row contended, with
 the failure listed in probe_failures; gpu_clients() attributes GPU time per ioreg object; the listed apps are paused
-before the gates run, and the row's baselines are taken after the gates, right before the start.
+before the gates run, and the row's baselines are taken after the gates, right before the start; in a GPU queue job,
+the job record's window adds contention and never removes it (fixture records: clean, contended, ending before the
+row, malformed). Also runs tools/test_job_queue.py (the record reader and tools/gpu_queue.py).
 """
 import atexit
 import json
@@ -19,6 +21,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rowguard as rg  # noqa: E402
+import test_job_queue as tsq  # noqa: E402
+from test_job_queue import GpuQueue, RecordWindow  # noqa: E402,F401  (run with these tests in CI)
 
 TMP = tempfile.mkdtemp(prefix="rowguard-test-")
 atexit.register(shutil.rmtree, TMP, True)   # registered before main()'s own handlers, so it runs after them
@@ -318,6 +322,89 @@ class TestRowguard(unittest.TestCase):
         t_gate = w.events[last_gate][1]
         t_popen = w.events[popen][1]
         self.assertLess(t_popen - t_gate, 1.0)                     # no 15 s sleep between the gates and the start
+
+
+class TestJobRecord(unittest.TestCase):
+    """rowguard v8 in a GPU queue job: EXAMPLE_JOB_RECORD points to a fixture record whose samples are on the
+    fake world's clock."""
+    ENV = ("EXAMPLE_JOB_ID", "EXAMPLE_JOB_RECORD", "EXAMPLE_JOB_MODE", "GPU_QUEUE_MODE")
+
+    def setUp(self):
+        self.real = Real()
+        self.real.save()
+        self.saved_env = {k: os.environ.pop(k, None) for k in self.ENV}
+        self.rec = os.path.join(TMP, "record.json")
+
+    def tearDown(self):
+        self.real.restore()
+        for k, v in self.saved_env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+    def guard(self, rec, world=None):
+        world = world or World()
+        if rec is not None:
+            with open(self.rec, "w") as fh:
+                fh.write(rec(world.clock.t * 1000) if callable(rec) else rec)
+            os.environ.update(EXAMPLE_JOB_ID="42", EXAMPLE_JOB_RECORD=self.rec, EXAMPLE_JOB_MODE="bench",
+                              GPU_QUEUE_MODE="example-job --bench")
+        return run_guard(world)
+
+    @staticmethod
+    def fixture(until_s=1000, **kw):
+        return lambda t0: json.dumps(tsq.record(t0 - 100000, t0 + until_s * 1000, **kw))
+
+    def test_clean_record(self):
+        code, info = self.guard(self.fixture())
+        self.assertEqual(code, 0)
+        self.assertIn("rowguard v8", info["rule"])
+        self.assertEqual(info["queue_mode"], "example-job --bench")
+        self.assertEqual(info["queue_job"]["job_id"], "42")
+        b = info["job_record"]
+        self.assertNotIn("error", b)
+        self.assertTrue(b["covered"])
+        self.assertEqual(b["services_paused"], ["stt"])
+        self.assertGreater(b["window"]["samples"], 0)
+        self.assertFalse(info["contended_job_record"])
+        self.assertFalse(info["contended"])
+        self.assertTrue(os.path.exists(os.path.join(TMP, "info.job-record.json")))
+
+    def test_contended_record_marks_a_clean_row(self):
+        code, info = self.guard(self.fixture(cpu=60.0))
+        self.assertFalse(info["contended_rowguard"])
+        self.assertTrue(info["contended_job_record"])
+        self.assertTrue(info["contended"])
+
+    def test_clean_record_never_clears_rowguard(self):
+        code, info = self.guard(self.fixture(), World(fail={"ps": "row"}))
+        self.assertTrue(info["contended_pid_rule"])
+        self.assertFalse(info["contended_job_record"])
+        self.assertTrue(info["contended"])
+
+    def test_record_ending_before_the_row(self):
+        w = World()
+        code, info = self.guard(self.fixture(until_s=1), w)
+        b = info["job_record"]
+        self.assertFalse(b["covered"])
+        self.assertIn("does not cover", b["error"])
+        self.assertGreaterEqual(b["waited_s"], 3.0)
+        self.assertFalse(info["contended"])
+
+    def test_malformed_record(self):
+        code, info = self.guard("{\"format\": \"example-job-record/1\", \"samples\": [{\"t_ms\": \"x\"}]}")
+        self.assertEqual(code, 0)
+        self.assertIn("malformed", info["job_record"]["error"])
+        self.assertFalse(info["contended_job_record"])
+        self.assertFalse(info["contended"])
+
+    def test_without_a_job(self):
+        os.environ["GPU_QUEUE_MODE"] = "lockf"
+        code, info = self.guard(None)
+        self.assertNotIn("job_record", info)
+        self.assertIsNone(info["queue_job"])
+        self.assertEqual(info["queue_mode"], "lockf")
+        self.assertFalse(info["contended"])
 
 
 if __name__ == "__main__":

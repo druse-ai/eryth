@@ -1,6 +1,7 @@
 #!/bin/bash
 # CLI regression checks (code review 2026-12-16: KV8 block keys, speculation limits, logit-dump indices, input and
-# tuning validation, result-row JSON). Short GPU runs; set LOCK to serialize with other GPU work.
+# tuning validation, result-row JSON). Short GPU runs; set LOCK to serialize with other GPU work: each run is then a GPU
+# job queued by tools/gpu_queue.py (a GPU job queue's `--bench` when installed, else `lockf -k $LOCK`).
 # usage: tools/cli_check.sh MODEL_DIR IDS_FILE [NEW_EXE] [OLD_EXE]   (old exe optional: prints its behaviour for contrast)
 # The checks up to "presets" run the raw engine (QW_PRESET=none). With ERYTH_CACHE (or ~/.cache/eryth) holding the MTP
 # head the preset checks cover drafting too. ONLY=presets runs just those (and the greedy reference).
@@ -8,10 +9,12 @@ set -uo pipefail
 export QW_PRESET=none
 M=$1; I=$2; FIX=${3:-build/eryth}; BASE=${4:-}
 T=$(mktemp -d -t cli_check)
-L=${LOCK:+lockf -k $LOCK}
+source "$(dirname "$0")/gpu_queue.inc"
+GPU_QUEUE_LOCKS=(); [ -n "${LOCK:-}" ] && GPU_QUEUE_LOCKS=("$LOCK")
+gpu_queue cli_check; L=$(printf '%q ' "${GPU_QUEUE[@]}")   # $L: the same prefix, quoted for ok's eval
 pass=0; fail=0
 ok() { if eval "$2"; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
-run() { $L "$@" --model $M --quiet --results - --warmup 0 > $T/last.out 2> $T/last.err; }
+run() { "${GPU_QUEUE[@]}" "$@" --model $M --quiet --results - --warmup 0 > $T/last.out 2> $T/last.err; }
 f() {  # fields of the last row: f preset settings.ctx ... (no quotes or brackets, so it also works inside ok's eval)
   tail -1 $T/last.out | python3 -c '
 import functools, json, sys
@@ -75,7 +78,7 @@ ok "QW_QBK=16 rejected" "! QW_QBK=16 run $FIX --ids $I --gen 2 && grep -q QW_QBK
 ok "result row is valid JSON with an escaped tag" "run $FIX --ids $I --gen 2 --ctx 4096 --tag 'a\"b\\\\c' && tail -1 $T/last.out | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"tag\"] == \"a\\\"b\\\\\\\\c\"'"
 # without --results the row goes to stdout only
 before=$(ls -l "$(dirname "$FIX")/../results.jsonl" 2>/dev/null)
-$L $FIX --model $M --ids $I --gen 2 --ctx 4096 --warmup 0 --quiet > $T/last.out 2> $T/last.err
+"${GPU_QUEUE[@]}" $FIX --model $M --ids $I --gen 2 --ctx 4096 --warmup 0 --quiet > $T/last.out 2> $T/last.err
 ok "no --results: no file written" "[ \"\$before\" = \"\$(ls -l \"\$(dirname \"\$FIX\")/../results.jsonl\" 2>/dev/null)\" ] && grep -q '\"kind\": \"eryth\"' $T/last.out"
 # drafters (optional): DF=<drafter dir>, MTP=<MTP head of the model's bit width>; the output is plain greedy's
 if [ -n "${MTP:-}" ]; then
