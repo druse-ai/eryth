@@ -100,7 +100,7 @@ tests the verify path alone.
 ### Sampled requests
 
 `tools/glimmer_sample_check.py` measures speculative sampling through `eryth serve` at the model card's settings
-(temperature 1, top_p 0.95, top_k 64), M5 Max, eryth `156bc65`, the default drafting. Rows:
+(temperature 1, top_p 0.95, top_k 64), M5 Max, eryth `0300a92`, the default drafting. Rows:
 [`bench/glimmer-sample-m5max.jsonl`](bench/glimmer-sample-m5max.jsonl).
 
 Distribution: on the last 512 tokens of each prompt, 300 drafted generations of 16 tokens (seeds 0-299), 300 plain
@@ -112,20 +112,21 @@ pass, and a seed drafted twice gives the same tokens.
 
 | prompt | TVD drafted vs plain, mean / pooled | TVD plain vs plain, mean / pooled |
 |---|---|---|
-| 2K | 0.275 / 0.130 | 0.263 / 0.120 |
-| 8K | 0.284 / 0.127 | 0.268 / 0.136 |
-| 16K | 0.324 / 0.171 | 0.328 / 0.164 |
-| 32K | 0.311 / 0.150 | 0.320 / 0.170 |
+| 2K | 0.276 / 0.134 | 0.269 / 0.122 |
+| 8K | 0.276 / 0.124 | 0.270 / 0.137 |
+| 16K | 0.325 / 0.167 | 0.327 / 0.154 |
+| 32K | 0.315 / 0.141 | 0.323 / 0.155 |
 
 Speed: the full prompt, 256 tokens, 5 rounds of plain and drafted alternating with the order rotated (seed = round):
-median decode tokens/s [min-max]. Each seed samples a different text, so drafted rounds spread widely.
+median decode tokens/s [min-max]. Each seed samples a different text, so drafted rounds spread widely. Tokens per
+joule: medians over the rounds, measured as above (* rough).
 
-| prompt (tokens) | plain | drafted | drafts accepted |
-|---|---|---|---|
-| 2K (1,792) | 34.9 [34.9-35.0] | 212.1 [171.2-224.9] (6.07x) | 88% |
-| 8K (7,936) | 34.7 [34.6-34.8] | 105.7 [95.8-117.7] (3.05x) | 62% |
-| 16K (16,128) | 34.4 [34.4-34.5] | 98.3 [60.2-110.8] (2.85x) | 58% |
-| 32K (32,512) | 34.0 [33.9-34.0] | 88.7 [68.7-97.5] (2.61x) | 57% |
+| prompt (tokens) | plain | drafted | drafts accepted | tokens per joule, plain / drafted |
+|---|---|---|---|---|
+| 2K (1,792) | 32.2 [32.2-33.0] | 209.4 [169.1-220.9] (6.49x) | 88% | 0.19 / 1.09* |
+| 8K (7,936) | 31.4 [31.1-32.4] | 101.0 [92.0-111.3] (3.21x) | 62% | 0.18 / 0.47* |
+| 16K (16,128) | 32.0 [31.7-32.4] | 93.9 [57.8-107.1] (2.94x) | 58% | 0.18 / 0.46 |
+| 32K (32,512) | 31.9 [31.7-32.1] | 86.1 [67.0-95.2] (2.70x) | 57% | 0.18 / 0.43 |
 
 ## Kept off, and why
 
