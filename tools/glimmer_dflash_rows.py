@@ -34,7 +34,7 @@ for r in rows:
          "eryth_commit": man.get("eryth_commit"), "model_sha256": man.get("model_sha256"), "drafter": (("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" if llama else "Muse-Glimmer-1.5-30B-INT4-assistant") if drafted else None),
          "drafter_sha256": ({k: v for k, v in dsha.items() if k.endswith(".gguf")} if llama
                             else {k: v for k, v in dsha.items() if not k.endswith(".gguf")}) if drafted else None, "identical_to_plain": same if drafted else None, **({"identical_to_own_plain": own} if own is not None else {}), "row": r}
-    if plogs and "decode_t0" in r:  # POWER=1: decode energy from the power logs, tokens per joule
+    if plogs and "decode_t0" in r:  # decode energy from the bench's power logs, tokens per joule
         e = power_log.energy_rows(plog_rows, r["decode_t0"], r["decode_t1"])
         n = r["decode_tps"] * r["decode_s"]
         o["energy"] = {**e, "decode_tokens": round(n), "tokens_per_j": round(n / e["energy_j"], 4) if e["energy_j"] else None,

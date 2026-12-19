@@ -17,7 +17,7 @@
 #   --dflash with no other flags (the CLI's defaults).
 #   ROWGUARD=1: every run under tools/rowguard.py (idle and thermal gates before it, foreign load during it; a refused
 #   start is retried 3 times), its verdict added to the run's row as "rowguard". PY: the Python for it [python3].
-#   LLAMA_PLAIN=1 (with LLAMA_BIN) adds "plain_llama": llama-server without drafting. POWER=1: tools/power_log.py
+#   LLAMA_PLAIN=1 (with LLAMA_BIN) adds "plain_llama": llama-server without drafting. Always: tools/power_log.py
 #   logs system power over the bench into OUT_DIR/power_<start>.jsonl (fails closed: no reading, no bench), and
 #   glimmer_dflash_rows.py adds each run's decode energy and tokens per joule.
 # Writes OUT_DIR/{manifest.json, drafter_sha256.txt, rows.jsonl (one row per run, tag "<name> r<rep> plain|dflash"),
@@ -62,12 +62,10 @@ COMMIT=${ERYTH_COMMIT:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unkno
 first=$(echo "$NAMES" | awk '{print $1}')
 python3 "$ROOT/tools/glimmer_manifest.py" "$M" "$P/$first.txt" "$COMMIT" > "$OUT/manifest.json"
 shasum -a 256 "$DF"/*.safetensors "$DF/config.json" ${DF_GGUF:+"$DF_GGUF"} > "$OUT/drafter_sha256.txt"
-if [ "${POWER:-0}" = 1 ]; then
-  PL="$OUT/power_$(date +%s).jsonl"
-  "$PY" "$ROOT/tools/power_log.py" "$PL" --until-pid $$ &
-  sleep 2
-  if grep -q '"error"' "$PL" || ! grep -q '"power_w": [0-9]' "$PL"; then echo "POWER=1: no power reading ($PL)" >&2; exit 1; fi
-fi
+PL="$OUT/power_$(date +%s).jsonl"
+"$PY" "$ROOT/tools/power_log.py" "$PL" --until-pid $$ &
+sleep 2
+if grep -q '"error"' "$PL" || ! grep -q '"power_w": [0-9]' "$PL"; then echo "no power reading ($PL)" >&2; exit 1; fi
 fail=0
 for r in $(seq "${R0:-1}" "$REPS"); do
   for n in $NAMES; do
