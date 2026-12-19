@@ -28,11 +28,19 @@ fn deltas(p: &chat::StreamParser, d: Result<chat::Deltas, String>) -> Result<Val
 fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, String> {
     let fmt = &mut st.fmt;
     let get = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
+    // the ops that depend on the format take it from "dialect" ("qwen" or "glimmer"), else from the model if it is
+    // loaded, else Qwen4
     let opn = r.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let needs_model = matches!(opn, "render" | "encode" | "decode" | "info" | "dec_add" | "dec_flush");
     if needs_model && fmt.is_none() {
         *fmt = Some(ChatFormat::load(Path::new(model))?);
     }
+    let dialect = match r.get("dialect").and_then(|v| v.as_str()) {
+        Some("glimmer") => chat::Dialect::Glimmer,
+        Some("qwen") => chat::Dialect::Qwen,
+        Some(d) => return Err(format!("unknown dialect {d:?}")),
+        None => fmt.as_ref().map(|f| f.dialect).unwrap_or(chat::Dialect::Qwen),
+    };
     Ok(match opn {
         "render" => {
             let kw = get("kwargs").as_object().cloned().unwrap_or_default();
@@ -50,10 +58,11 @@ fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, Stri
         }
         "info" => {
             let f = fmt.as_ref().unwrap();
-            json!({"stop_ids": f.stop_ids, "im_end": f.im_end})
+            let d = if f.dialect == chat::Dialect::Glimmer { "glimmer" } else { "qwen" };
+            json!({"stop_ids": f.stop_ids, "im_end": f.im_end, "dialect": d})
         }
         "normalize" => match get("messages") {
-            Value::Array(m) => match chat::normalize_messages(&m) {
+            Value::Array(m) => match chat::normalize_messages(&m, dialect) {
                 Ok(m) => json!({"messages": m}),
                 Err(e) => template_err(e),
             },
@@ -61,12 +70,15 @@ fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, Stri
         },
         "template_kwargs" => {
             let body = get("body").as_object().cloned().unwrap_or_default();
-            json!({"kwargs": chat::template_kwargs(&body)?})
+            json!({"kwargs": chat::template_kwargs(&body, dialect)?})
         }
-        "thinking_on" => json!({"on": chat::thinking_on(&get("kwargs").as_object().cloned().unwrap_or_default())}),
+        "thinking_on" => {
+            json!({"on": chat::thinking_on(&get("kwargs").as_object().cloned().unwrap_or_default(), dialect)})
+        }
         "parse" => {
             let tools = get("tools");
             let p = chat::parse_output(
+                dialect,
                 get("text").as_str().unwrap_or(""),
                 get("thinking").as_bool().unwrap_or(false),
                 Some(&tools),
@@ -84,7 +96,12 @@ fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, Stri
                 let stop = get("stop");
                 st.parsers.insert(
                     h,
-                    chat::StreamParser::new(get("thinking").as_bool().unwrap_or(false), Some(&tools), Some(&stop)),
+                    chat::StreamParser::new(
+                        dialect,
+                        get("thinking").as_bool().unwrap_or(false),
+                        Some(&tools),
+                        Some(&stop),
+                    ),
                 );
             }
             json!({"h": h})

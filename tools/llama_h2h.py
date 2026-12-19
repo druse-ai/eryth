@@ -10,6 +10,7 @@ results.jsonl. Stdlib only.
       With the canonical prompt set, pass the set's token count as --depth and its nominal length as --length, so
       the row lines up with the id-file rows of the same length (tools/prompts.py).
   llama_h2h.py ids --bin DIR --gguf FIRST.gguf --ids ids.txt [--ctx N] [--gen 128] [--ref ref_tokens.txt] [--extra ARGS] [--env A=1]
+                    [--out TOKENS.txt] [--results ROWS.jsonl --tag LABEL]
       starts llama-server on exactly these prompt token ids (the files eryth and mlx-vlm read), one warm-up request,
       then one timed greedy request with cache off and EOS ignored; speed from the server's timings and the client
       wall clock; greedy tokens compared with the mlx-vlm reference tokens when --ref is given.
@@ -144,6 +145,11 @@ def cmd_ids(a):
            **({"draft_n": tm.get("draft_n"), "draft_n_accepted": tm.get("draft_n_accepted")} if "draft_n" in tm else {}),
            "settings": {"fa": "on", "ngl": 99, "n_batch": 2048, "n_ubatch": 512, "kv": "f16", "slots": 1,
                         "temperature": 0, "cache_prompt": False, "ignore_eos": True, "warmup": "1024 prompt + 8 gen"}}
+    if a.tag:
+        row["tag"] = a.tag
+    if a.results:
+        with open(a.results, "a") as f:
+            f.write(json.dumps(row) + "\n")
     print(json.dumps(row))
 
 
@@ -166,6 +172,8 @@ def main():
     p.add_argument("--ref")
     p.add_argument("--out")
     p.add_argument("--log")
+    p.add_argument("--results", help="also append the row to this JSONL file")
+    p.add_argument("--tag", help="label stored in the row as \"tag\"")
     p.add_argument("--port", type=int, default=8110)
     p.add_argument("--ctx", type=int, help="server context (-c); default prompt + gen + 1024, rounded up to 256")
     p.add_argument("--extra", default="", help="extra llama-server args, e.g. '--spec-type draft-mtp --spec-draft-n-max 1'")

@@ -2,6 +2,8 @@
 // point of every subcommand.
 #include "cli.h"
 #include "presets.h"
+#include "models.h"
+#include "glimmer.h"
 
 // ------------------------------------------------------------------ main / CLI
 // token ids separated by whitespace and/or commas; every id must be in [0, vocab) and the whole file must parse
@@ -67,7 +69,10 @@ extern "C" int eryth_server_main(int argc, char** argv);
 #endif
 
 int main(int argc, char** argv) {
-  if (argc > 1 && std::string(argv[1]) == "serve") return serve_main(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "serve") {
+    if (const ModelUnit* u = model_unit_for(argc, argv)) return u->cli(argc, argv);  // another model's engine
+    return serve_main(argc, argv);
+  }
 #ifndef ERYTH_NO_SERVER
   {
     std::string a = argc > 1 ? argv[1] : "help";
@@ -94,9 +99,9 @@ int main(int argc, char** argv) {
       printf("%s\n", info_json(in).c_str());
       return 0;
     }
-    if (what != "generate") die("selftest-serve info NAME | generate LINE");
+    if (what != "generate" && what != "generate-glimmer") die("selftest-serve info NAME | generate[-glimmer] LINE");
     ServeReq q(argv[3]);  // LINE: the fields a generate request carries, or the request's error
-    GenReq g = gen_req(q);
+    GenReq g = gen_req(q, what == "generate" ? NTMAX - 1 : Glimmer::NTMAX - 1);  // each engine's dflash range
     if (!q.bad.empty()) { printf("{\"ok\": false, \"error\": %s}\n", jstr(q.bad).c_str()); return 1; }
     printf("{\"ok\": true, \"temperature\": %.9g, \"top_p\": %.9g, \"min_p\": %.9g, \"top_k\": %d, \"seed\": %lld, "
            "\"max_tokens\": %d, \"spec\": %d, \"mtp\": %d, \"dflash\": %d, \"draft\": %s, \"stream\": %s, \"stop_ids\": %s}\n",
@@ -128,6 +133,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "selftest-drafters") return selftest_drafters(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "presets") return presets_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-presets") return selftest_presets();
+  if (const ModelUnit* u = model_unit_for(argc, argv)) return u->cli(argc, argv);  // another model's engine
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;

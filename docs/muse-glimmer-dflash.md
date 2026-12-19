@@ -1,0 +1,132 @@
+# Muse Glimmer 1.5: drafting
+
+Greedy and sampled generates draft by default when Meta's DFlash 2 drafter for Glimmer
+(`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`) is beside the model or given with `--dflash DIR`
+(`src/glimmer_draft.mm`, `src/glimmer_spec.mm`, `src/kernels_glimmer_draft.metal`). Each round drafts from the
+DFlash 2 drafter or from prompt lookup, and one multi-row pass of the target verifies the drafts. With
+`--fast-verify 0` the greedy output is plain greedy's by construction; the default on M5 and later verifies with
+tensor ops instead and is checked against the reference (below). The server drafts the same way for every request; each prefill enters
+its last 2,048 positions' features into the drafter's ring, and a generate ends with one plain pass over its last
+token (for the next logits and that token's features). A stale ring (after a sampled generate) costs acceptance,
+never output.
+
+- **Drafter.** 5 layers (hidden 6,656, 32 q / 8 KV heads) with a dynamic 2-tap convolution around attention and
+  around the MLP, attending without a causal mask over its block and a 2,048-position window of context. The
+  context is the target's hidden state after layers 1, 13, 25, 37 and 49, concatenated, through `fc` and
+  `hidden_norm`, entered into the drafter's KV ring. It uses the target's embedding and LM head; a candidate
+  selector rescores each draft slot's top 16 logits by the token picked before it (a greedy walk).
+- **A round.** The block is the last emitted token and one mask token per draft. One command buffer enters the
+  previous round's kept features and drafts; the verify pass runs anchor and drafts through the target as one
+  multi-row pass and keeps the drafts up to the first that differs from the target's argmax, plus that argmax.
+- **Prompt lookup** (`--pld N`, default 3; `--pld 0` turns it off). When the last 3 tokens occurred earlier in
+  the prompt or the output, the tokens after their latest occurrence are a second draft source. A second
+  adaptive-width estimate (below) tracks lookup drafts; a round takes the source and count with more expected tokens
+  per ms, and a lookup round skips the drafter (its verified rows' features enter the drafter's ring before the next
+  drafter round). It gains where the output repeats text of the prompt or of itself.
+- **Verify on M5 and later (the default).** Verify passes of 6 or more rows run their matrix products as `g_nx`: the
+  pass's rows (zero-padded to 16) times 64 weight rows per threadgroup on the neural accelerators, weights dequantized
+  exactly to bf16, fp32 accumulation, K split into slices (about 1,280 threadgroups a matrix) whose fp32 partials are
+  summed in slice order. A token's values do not depend on how many rows the pass has, but they round differently from
+  the 1-row decode pass (passes of 2 to 5 rows use `g_mvn`, below), so drafted output is not identical to plain greedy
+  by construction, and `info.settings.exact` is false. Round widths come from measured GPU times, so which kernel
+  verifies a position, and so a near-tied greedy token, can differ between two runs. The default's greedy tokens are
+  checked against the reference (Exactness, below).
+- **`--fast-verify 0`** (`eryth serve --fast-verify 0`; the only mode on GPUs without tensor ops): every verify row
+  gets a 1-row decode pass's arithmetic, so drafted output is plain greedy's by construction. `g_mvn` runs `g_mv<1>`'s
+  fma chain, group sums and simd_sum, each lane summing the same 16-value chunks of K in the same order as the
+  matrix's 1-row shape (16 or 32 weights per lane); it multiplies x by the code where `g_mv<1>` multiplies x times
+  16^-k by the masked code word, equal and exact in fp32 unless a nonzero activation is below 2^-98 in magnitude
+  (`g_mv<1>`'s prescaled value then flushes to zero). Attention runs per row with its position's decode blocks.
+  `--verify-check N` tests it: N decode passes against verify passes of 1 to N rows at the same positions, logits
+  compared byte for byte, then a decode pass over the KV the verify pass wrote.
+- **Sampled requests** (temperature above 0) draft too, as speculative sampling (`glimmer_spec_sample`): each draft
+  slot draws its token from the drafter's q, a softmax of the selector scores times `qscale / temperature` (qscale: 4
+  times the output multiplier, `GL_QMUL`) over the slot's 16 candidates (`d_walk_s`; a lookup draft's q is all on the
+  looked-up token). Draft i is kept with probability min(1, p(x) / q(x)), p being the request's sampling distribution
+  at verify row i - 1 (temperature, top_k, top_p, min_p); the first refused draft is replaced by a draw from max(0,
+  p - q), renormalized, and a round whose drafts are all kept adds a draw from the last row's p. Every emitted token
+  is distributed as a draw from the verify pass's p (with tensor-op verify, its rows round differently from a decode
+  pass's); the distribution check below measures it against plain sampling. Widths come from the same estimate as
+  greedy rounds but priced by a fixed cost model, not measured times, so a seed gives the same tokens on every run.
+  `GL_DFSAMPLED=0` decodes sampled requests plainly.
+- **Adaptive width.** Each round drafts the count (0 to 15) that maximizes expected tokens per ms: acceptance per
+  draft position (the mean of its first 10 measurements, then a running rate 0.1) against the measured cost of
+  rounds with that many drafts; every 8th round tries one more draft than the best, and with `g_nx` rounds 1 and 3
+  try 15. `--df K` caps the drafts, `--df-fixed` drafts K every round.
+
+A verify pass at depth 2K on the M5 Max (`--verify-bench`, median GPU ms) with `g_mvn` costs 26.6 ms for 1 row,
+34.6 for 4, 42.5 for 5, 51.4 for 6, 70.4 for 8 and 218 for 16 (about 8.7 ms a row); with `g_nx`, 44.6 for 6, 45.8
+for 8 and 50.5 for 16. A draft of 2 to 4 tokens takes 5.4 to 7.3 ms; a lookup round drafts nothing.
+
+M5 Max (Mac17,14, 40-core GPU, 128 GB, macOS 27.2), eryth `7178ac1`, greedy, 256 tokens, 3 repeats with the order
+rotated: median decode tokens/s [min-max]. Rows with model, drafter and prompt hashes, per-position acceptance,
+draft and verify times: [`bench/glimmer-dflash-m5max.jsonl`](bench/glimmer-dflash-m5max.jsonl)
+(`tools/glimmer_dflash_rows.py`).
+
+| prompt (tokens) | plain | DFlash | `--fast-verify` | tokens per round | first / second / third draft accepted |
+|---|---|---|---|---|---|
+| 2K (1,792) | 37.3 [37.3-37.4] | 97.5 [97.5-97.6] (2.61x) | 186.3 [186.3-186.3] (4.99x) | 5.00 / 11.59 | 100% / 100% / 100% |
+| 8K (7,936) | 37.2 [37.1-37.2] | 66.3 [66.2-66.3] (1.78x) | 66.3 [66.3-66.3] (1.78x) | 2.38 / 2.38 | 80% / 56% / 29% |
+| 16K (16,128) | 36.8 [36.8-36.8] | 69.1 [69.0-69.1] (1.88x) | 69.1 [69.1-69.3] (1.88x) | 2.55 / 2.58 | 82% / 65% / 50% |
+| 32K (32,512) | 36.2 [36.2-36.2] | 68.9 [68.8-68.9] (1.90x) | 69.1 [69.0-69.1] (1.91x) | 2.96 / 3.11 | 86% / 68% / 48% |
+
+Every DFlash output is token-identical to the plain output of its repeat, and so was every `--fast-verify` one. Acceptance is DFlash's, over the rounds that drafted that position (first repeat). The 2K prompt's
+continuation repeats the prompt's text (246 of its 248 8-grams appear in it), so every draft is accepted: exact
+DFlash settles on 4 to 5 rows, where `g_mvn`'s cost per row rises, and `--fast-verify` drafts 15 a round.
+`tools/glimmer_dflash_bench.sh` runs the table. `--draft-test FILE` drafts from a token list instead (`FILE:wrong`
+makes one draft wrong every third round), which tests the verify path alone.
+
+### Sampled requests
+
+`tools/glimmer_sample_check.py` measures speculative sampling through `eryth serve` at the model card's settings
+(temperature 1, top_p 0.95, top_k 64), M5 Max, eryth `156bc65`, the default drafting. Rows:
+[`bench/glimmer-sample-m5max.jsonl`](bench/glimmer-sample-m5max.jsonl).
+
+Distribution: on the last 512 tokens of each prompt, 300 drafted generations of 16 tokens (seeds 0-299), 300 plain
+ones with the same seeds and 300 plain ones with seeds 300-599. Drafted and plain draw from different random
+streams, so the check compares distributions: the total variation distance (TVD) between the drafted and plain
+tokens at each position, against the TVD between the two plain sets (the sampling noise at 300 draws). It passes
+when the first is within 1.15x + 0.01 of the second, averaged over the 16 positions and pooled over them. All four
+pass, and a seed drafted twice gives the same tokens.
+
+| prompt | TVD drafted vs plain, mean / pooled | TVD plain vs plain, mean / pooled |
+|---|---|---|
+| 2K | 0.275 / 0.130 | 0.263 / 0.120 |
+| 8K | 0.284 / 0.127 | 0.268 / 0.136 |
+| 16K | 0.324 / 0.171 | 0.328 / 0.164 |
+| 32K | 0.311 / 0.150 | 0.320 / 0.170 |
+
+Speed: the full prompt, 256 tokens, 5 rounds of plain and drafted alternating with the order rotated (seed = round):
+median decode tokens/s [min-max]. Each seed samples a different text, so drafted rounds spread widely.
+
+| prompt (tokens) | plain | drafted | drafts accepted |
+|---|---|---|---|
+| 2K (1,792) | 34.9 [34.9-35.0] | 212.1 [171.2-224.9] (6.07x) | 88% |
+| 8K (7,936) | 34.7 [34.6-34.8] | 105.7 [95.8-117.7] (3.05x) | 62% |
+| 16K (16,128) | 34.4 [34.4-34.5] | 98.3 [60.2-110.8] (2.85x) | 58% |
+| 32K (32,512) | 34.0 [33.9-34.0] | 88.7 [68.7-97.5] (2.61x) | 57% |
+
+## Kept off, and why
+
+Drafting, measured on the M5 Max at depth 2K or 8K (`--draft-test`, `GL_VPROF` / `GL_DPROF` profiles):
+
+- **`g_mvn` variants** (`--verify-bench`, before `g_mvn` followed the 1-row shape's 32 weights per lane: ms at 4 / 8 /
+  16 rows against 34.6 / 70.4 / 218): 4 weight rows per simdgroup 48 / 96 / 312 (register spills); one row per
+  simdgroup 40.6 / 104 / 549; codes as half, or 1, 4 or 8 simdgroups per threadgroup: no change; x copied to fp32
+  first 40.4 / 82.6 / 513; x staged in threadgroup memory 39.0 / 73.2 / 156 (slower where `g_mvn` runs, at 5 rows and
+  fewer).
+- **`g_nx` shapes** (ms at 1 row, against 42.3; at 16 rows against 50.5): about 320, 2,560 or 5,120
+  threadgroups a matrix 47.8, 42.5, 43.6; 8-token tiles 41.3 (8 rows at most); 128 weight rows x K steps of
+  32 40.7, 52.1 at 16; K steps of 128 66.6. With the dequantization removed (a probe, wrong values) a pass takes
+  37 ms, so the tensor op and its staging, not the weight reads, bound it (`g_mv`'s 1-row pass: 26.6 ms).
+- **Prompt lookup N-grams of 2, 4 or 6 tokens** (1 run, tok/s at 8K and 32K against 103.7 and 81.5 for 3, verify
+  bit-identical): 88.2 / 74.8, 106.6 / 80.5, 105.0 / 78.5; with tensor-op verify 196.9 / 101.7, 241.2 / 103.2,
+  215.8 / 98.3 against 218.1 / 107.7.
+- **The drafter's trained 16-row block** (mask rows past the drafts): 3.15 tokens per round against 2.74-2.93 at 8K,
+  but 16-24 ms a draft against 6 ms for drafts + 1 rows: 35-46 against 64 tok/s (N=1). With `--fast-verify`: 59.3
+  against 66.4 tok/s at 8K, 63.1 against 69.0 at 32K (N=1).
+- **Selector scores from logits times the output multiplier** (0.196), or also soft-capped at 20: 2.66 and 2.58 tokens
+  per round at 8K against 3.15 with raw logits, all with the 16-row block. Without the selector (each slot's argmax):
+  3.11.
+- **Other q scales for sampled drafting** (`GL_QMUL`, 256 tokens, 4 rounds, speedup over plain at 2K / 8K against
+  6.0x / 3.0x for 4): 6: 5.5x / 2.7x; 8: 4.7x / 2.9x; 12: 5.8x / 3.1x, within the rounds' spread.

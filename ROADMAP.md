@@ -1,7 +1,8 @@
 # Roadmap
 
 What is planned for eryth, roughly in order. Every item keeps eryth's rule: greedy output stays exact unless an
-option says otherwise, and every published number comes with the commands and prompts to reproduce it.
+option or a documented default says otherwise (and is then checked against a reference), and every published number
+comes with the commands and prompts to reproduce it.
 
 ## Shipped
 
@@ -12,6 +13,10 @@ option says otherwise, and every published number comes with the commands and pr
   weights. Benchmarks on the public, hash-pinned prompt set on three Macs.
 - 0.2.3: hardening. Model files, options and drafter downloads are checked before use; the server bounds what one
   client can hold (connections, body memory, timeouts) and writes one status line per request.
+- 0.3.0: Muse Glimmer 1.5 (30B dense, Meta's INT4 checkpoint) as a second model, picked by `config.json`, with its own
+  Metal kernels, in the CLI, `eryth serve` and `eryth server`. Greedy and sampled requests draft with DFlash 2 and
+  prompt lookup by default (sampled ones by speculative sampling); on M5 Macs verify passes run as tensor ops. `eryth
+  drafters --model` fetches Glimmer's drafter.
 
 ## Serving
 
@@ -23,7 +28,8 @@ option says otherwise, and every published number comes with the commands and pr
 
 ## Speed
 
-- Block-drafter (DFlash) speculative decoding for sampled output; greedy requests have it, lossless.
+- Block-drafter (DFlash) speculative decoding for Qwen4's sampled output; its greedy requests and all of Muse
+  Glimmer's have it.
 - Faster long-prompt prefill and long-context decode.
 - Tune profiles for the measured Macs, and per-chip kernel search beyond launch settings.
 - Multi-Mac inference over Thunderbolt.

@@ -30,7 +30,8 @@ CALL_LS_LOOSE = ("\nLook first.\n</think>\n\n<tool_call>\n<function=list_dir>\n<
 
 
 def make_server(script=(), ctx=32768, snapshots=4, kv=None, cache_generated=False, snapshot_gb=0, max_queue=64,
-                mtp=None, mtp_weights=None, server_args=(), stderr=None, spec=0, preset=None, dflash=None, **env):
+                mtp=None, mtp_weights=None, server_args=(), stderr=None, spec=0, preset=None, dflash=None, model=None,
+                **env):
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(list(script), f)
     f.close()
@@ -38,7 +39,7 @@ def make_server(script=(), ctx=32768, snapshots=4, kv=None, cache_generated=Fals
                        "MOCK_STREAM_CHUNKS": "1", "MOCK_TOKEN_S": "0", "MOCK_NO_STREAM": "0", "MOCK_SNAP_BUDGET": "0",
                        "MOCK_NO_SNAPSHOT_BYTES": "0", "MOCK_PREFILL_S": "0", "MOCK_NO_START": "", "MOCK_GARBAGE": "",
                        "MOCK_REFUSE_SEED": "-1", "MOCK_PRESETS": "0", **{k: str(v) for k, v in env.items()}})
-    a = argparse.Namespace(model=str(MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
+    a = argparse.Namespace(model=str(model or MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
                            model_id="mock", snapshots=snapshots, snapshot_gb=snapshot_gb, spec=spec, stats_log=None,
                            kv=kv, cache_generated=cache_generated, max_queue=max_queue, mtp=mtp,
                            mtp_weights=mtp_weights, server_args=server_args, stderr=stderr, preset=preset,

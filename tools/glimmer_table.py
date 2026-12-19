@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Markdown speed table from tools/glimmer_bench.sh rows: glimmer_table.py ROWS.jsonl [ROWS.jsonl ...]
+
+Per prompt length and engine: the median over rounds, with the min-max range, of prefill tok/s, time to first token
+(the prefill wall time) and decode tok/s; how many rounds there were; how many rowguard marked contended; the
+hottest GPU temperature any of its rows reached. Contended rows are left out of the medians and counted.
+"""
+import json
+import statistics
+import sys
+
+
+def contended(g):
+    return any(g.get(k) for k in ("contended_pid_rule", "contended_disk", "contended_probe", "contended_thermal"))
+
+
+def cell(v, fmt):
+    if not v:
+        return "-"
+    return f"{fmt.format(statistics.median(v))} ({fmt.format(min(v))}-{fmt.format(max(v))})"
+
+
+def main():
+    rows = [json.loads(l) for f in sys.argv[1:] for l in open(f) if l.strip()]
+    host = rows[0]["host"] if rows else {}
+    print(f"{host.get('machine')} ({host.get('chip')}, {host.get('gpu_cores')}-core GPU, {host.get('memory_gb')} GB, "
+          f"macOS {host.get('macos')} {host.get('macos_build')}), eryth {host.get('eryth_commit')}\n")
+    print("| prompt (tokens) | engine | prefill tok/s | time to first token, s | decode tok/s | rounds (contended) | GPU max C |")
+    print("|---|---|---|---|---|---|---|")
+    for L in sorted({r["length"] for r in rows}):
+        for e in ("eryth", "llama"):
+            rs = [r for r in rows if r["length"] == L and r["engine"] == e]
+            if not rs:
+                continue
+            ok = [r for r in rs if not contended(r["rowguard"])]
+            temps = [r["rowguard"].get("thermal_max_during", {}).get("gpu_temp_c") for r in rs]
+            temps = [t for t in temps if t is not None]
+            name = "eryth" if e == "eryth" else f"llama.cpp {rs[0].get('llama_commit', '')}"
+            print(f"| {L // 1024}K ({rs[0]['prompt']:,}) | {name} | {cell([r['prefill_tps'] for r in ok], '{:.1f}')} | "
+                  f"{cell([r['prefill_s'] for r in ok], '{:.1f}')} | {cell([r['decode_tps'] for r in ok], '{:.1f}')} | "
+                  f"{len(rs)} ({len(rs) - len(ok)}) | {max(temps) if temps else '-'} |")
+
+
+if __name__ == "__main__":
+    main()

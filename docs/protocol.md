@@ -28,7 +28,7 @@ engine side around GPU work (command buffer completion), not including the pipe.
 | `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `mtp_default` (MTP drafts per pass of a greedy `generate` that names no drafter; 0 = none), `mtp_default_sampled` (the same for sampled requests), `dflash` (DFlash drafter loaded), `dflash_default` (DFlash drafts per pass at most of a greedy `generate` that names no drafter), `preset` and `settings` (see Presets below), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes` |
 | `reset` | | clears the live state (`n_tokens` 0) |
 | `prefill` | `ids` (list of int), optional `path` (`batched` or `chunk8`; default by length: under 16 tokens `chunk8`) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
-| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most, 0-7; greedy only; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
+| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most: Qwen4 0-7, greedy only; Muse Glimmer 0-15, greedy and sampled; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
 | `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
 | `truncate` | `n` | only if `n` equals the position of a snapshot or `n_tokens`; otherwise `ok: false` (the delta-net state cannot be rewound arbitrarily) |
@@ -82,10 +82,11 @@ context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--df
 | `why` | one sentence each for `draft`, `kv`, `ctx`, `kernels` |
 
 A `generate` that names no drafter (no `spec` above 0, no `mtp`, no `dflash`) drafts as the preset chose: `info`'s
-`mtp_default` or `dflash_default` for greedy requests, `mtp_default_sampled` for sampled ones. `"draft": "none"` decodes
-plainly, as does `"mtp": 0`; `"draft": "preset"` is the default. Every reply says what drafted (`draft`). Greedy tokens
-are the same in every case. Sampled tokens follow the same distribution, but a given `seed` gives different tokens with
-and without MTP drafts.
+`mtp_default` or `dflash_default` for greedy requests, `mtp_default_sampled` for sampled ones. `"draft": "none"`
+decodes plainly, as does `"mtp": 0`; `"draft": "preset"` is the default. Every reply says what drafted (`draft`).
+Greedy tokens are the same in every case (Muse Glimmer's tensor-op verify, its default on M5, is checked against the
+reference instead: `exact` false in `info`, [Glimmer drafting](muse-glimmer-dflash.md)). Sampled tokens follow the
+same distribution, but a given `seed` gives different tokens with and without drafts.
 
 ## Streaming (v1)
 

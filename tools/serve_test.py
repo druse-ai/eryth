@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end test of `eryth serve` (docs/protocol.md), stdlib only.
 
-  serve_test.py --model SNAPSHOT_DIR --ids ids.txt [--exe build/eryth] [--ctx N] [--gen 32] [--split 0.75]
+  serve_test.py --model SNAPSHOT_DIR --ids ids.txt [--exe build/eryth] [--ctx N] [--gen 32] [--split 0.75] [--engine-args "..."]
 
 Checks (all greedy unless noted):
   1. prefill A, snapshot, generate; restore, generate again -> identical tokens
@@ -248,6 +248,8 @@ def preset_checks(e, A, G, SG, g1, stop, j, info, res, check, preset):
     want = st.get("draft", "none")
     arms = [("preset", {"draft": "preset"}, want), ("default", {"_default": True}, want), ("none", {"draft": "none"}, "none")]
     arms += [("dflash", {"dflash": 3}, "dflash")] if info.get("dflash") else []
+    # the engine's widest drafting (Qwen4 7, Muse Glimmer 15) is a valid request value
+    arms += [("dflash_max", {"dflash": info["dflash_default"]}, "dflash")] if info.get("dflash_default", 0) > 3 else []
     res["preset"] = {"name": info.get("preset"), "settings": st}
     for name, kw, want in arms:
         e(cmd="restore", name="A")
@@ -301,6 +303,9 @@ def main():
     ap.add_argument("--preset", default="none", help="start the engine with this preset (default none: the engine without presets)")
     ap.add_argument("--dflash", help="DFlash drafter dir: also run the DFlash checks (8)")
     ap.add_argument("--only-preset", action="store_true", help="skip the MTP distribution checks (7): a shorter run for (8)")
+    ap.add_argument("--no-spec", action="store_true", help="skip the prompt-lookup checks (5 and its streamed case): "
+                    "engines without spec (Muse Glimmer)")
+    ap.add_argument("--engine-args", default="", help="more `eryth serve` options, space-separated (e.g. \"--fast-verify 0\")")
     ap.add_argument("--dist-n", type=int, default=600, help="sampled runs per arm in the MTP distribution check")
     a = ap.parse_args()
     ids = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
@@ -309,7 +314,7 @@ def main():
     G = a.gen
     tmp = tempfile.mkdtemp(prefix="serve_test_")
     e = Engine(a.exe, a.model, a.ctx, ["--dump-dir", tmp, "--preset", a.preset] + (["--mtp-weights", a.mtp_weights] if a.mtp_weights else []) +
-               (["--dflash", a.dflash] if a.dflash else []))
+               (["--dflash", a.dflash] if a.dflash else []) + a.engine_args.split())
     info = e(cmd="info")
     print("info", info, file=sys.stderr)
     res = {"checks": {}}
@@ -420,19 +425,20 @@ def main():
     bad = e(cmd="truncate", n=len(A) + 3, _expect_fail=True)
     check("truncate_rejects_other", not bad["ok"])
     # 5. prompt-lookup speculation (spec=3) emits the plain greedy tokens and leaves the same state
-    e(cmd="restore", name="A")
-    half = G // 2
-    p1 = e(cmd="generate", max_tokens=half, temperature=0, spec=3)
-    p2 = e(cmd="generate", max_tokens=G - half, temperature=0, spec=3)
-    check("spec_same_greedy", p1["ids"] + p2["ids"] == g1["ids"], f"drafted {p1['spec_drafted'] + p2['spec_drafted']} "
-          f"accepted {p1['spec_accepted'] + p2['spec_accepted']} passes {p1['passes'] + p2['passes']}")
-    res["gen_spec"] = {"n": p1["predicted_n"] + p2["predicted_n"], "ms": p1["predicted_ms"] + p2["predicted_ms"],
-                       "drafted": p1["spec_drafted"] + p2["spec_drafted"], "accepted": p1["spec_accepted"] + p2["spec_accepted"]}
-    e(cmd="restore", name="A")
-    ps = e(cmd="generate", max_tokens=G, temperature=0, stop_ids=[stop], spec=3)
-    check("spec_stop_ids", ps["finish"] == "stop" and ps["ids"] == g1["ids"][: j + 1], f"{ps['finish']} {len(ps['ids'])}")
-    pc = e(cmd="generate", max_tokens=G - j - 1, temperature=0)
-    check("spec_continue_after_stop", ps["ids"] + pc["ids"] == g1["ids"][: len(ps["ids"]) + len(pc["ids"])])
+    if not a.no_spec:
+        e(cmd="restore", name="A")
+        half = G // 2
+        p1 = e(cmd="generate", max_tokens=half, temperature=0, spec=3)
+        p2 = e(cmd="generate", max_tokens=G - half, temperature=0, spec=3)
+        check("spec_same_greedy", p1["ids"] + p2["ids"] == g1["ids"], f"drafted {p1['spec_drafted'] + p2['spec_drafted']} "
+              f"accepted {p1['spec_accepted'] + p2['spec_accepted']} passes {p1['passes'] + p2['passes']}")
+        res["gen_spec"] = {"n": p1["predicted_n"] + p2["predicted_n"], "ms": p1["predicted_ms"] + p2["predicted_ms"],
+                           "drafted": p1["spec_drafted"] + p2["spec_drafted"], "accepted": p1["spec_accepted"] + p2["spec_accepted"]}
+        e(cmd="restore", name="A")
+        ps = e(cmd="generate", max_tokens=G, temperature=0, stop_ids=[stop], spec=3)
+        check("spec_stop_ids", ps["finish"] == "stop" and ps["ids"] == g1["ids"][: j + 1], f"{ps['finish']} {len(ps['ids'])}")
+        pc = e(cmd="generate", max_tokens=G - j - 1, temperature=0)
+        check("spec_continue_after_stop", ps["ids"] + pc["ids"] == g1["ids"][: len(ps["ids"]) + len(pc["ids"])])
     # 6. streaming: events add up to the reply, the reply equals the plain one; cancel keeps the state exact
     def flat(r):
         return [t for ev in r["_events"] for t in ev]
@@ -442,10 +448,11 @@ def main():
     check("stream_greedy_same", sg["ids"] == g1["ids"] and flat(sg) == sg["ids"],
           f"{len(sg['_events'])} events for {len(sg['ids'])} tokens")
     check("stream_one_token_per_event", all(len(ev) == 1 for ev in sg["_events"]))
-    e(cmd="restore", name="A")
-    sp = e.stream(max_tokens=G, temperature=0, spec=3)
-    check("stream_spec_same", sp["ids"] == g1["ids"] and flat(sp) == sp["ids"],
-          f"{len(sp['_events'])} events, sizes {[len(x) for x in sp['_events']][:12]}")
+    if not a.no_spec:
+        e(cmd="restore", name="A")
+        sp = e.stream(max_tokens=G, temperature=0, spec=3)
+        check("stream_spec_same", sp["ids"] == g1["ids"] and flat(sp) == sp["ids"],
+              f"{len(sp['_events'])} events, sizes {[len(x) for x in sp['_events']][:12]}")
     e(cmd="restore", name="A")
     ss = e.stream(max_tokens=G, temperature=0.8, top_p=0.95, top_k=40, min_p=0.05, seed=1234)
     check("stream_sampled_same", ss["ids"] == s1["ids"] and flat(ss) == ss["ids"])

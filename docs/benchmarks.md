@@ -5,6 +5,8 @@ on the same prompt token ids. Each engine is measured plain (no drafting) and wi
 mixed in one table. Every value is one row of [`bench/canon-2026-12-17.jsonl`](bench/canon-2026-12-17.jsonl), which
 holds its run id, configuration, clocks, attempt count and thermal state; `tools/canon_publish.py` makes the tables
 and charts from that file. How a row is run and judged clean: [benchmark-method.md](benchmark-method.md).
+Muse Glimmer 1.5 against llama.cpp: [muse-glimmer.md](muse-glimmer.md#speed); its drafting:
+[muse-glimmer-dflash.md](muse-glimmer-dflash.md).
 
 ## What is measured
 

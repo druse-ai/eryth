@@ -33,7 +33,7 @@ int open_dump_dir(const std::string& dir) {
 }
 
 
-GenReq gen_req(ServeReq& q) {
+GenReq gen_req(ServeReq& q, int df_max) {
   GenReq g;
   g.p.temperature = (float)q.fnum("temperature", 0);
   g.p.top_p = (float)q.fnum("top_p", 1);
@@ -43,7 +43,7 @@ GenReq gen_req(ServeReq& q) {
   g.maxn = (int)q.inum("max_tokens", 256, 0, INT32_MAX);
   g.spec = (int)q.inum("spec", 0, 0, 3);
   g.mtp = (int)q.inum("mtp", -1, 0, 3);
-  g.df = (int)q.inum("dflash", -1, 0, NTMAX - 1);
+  g.df = (int)q.inum("dflash", -1, 0, df_max);
   if (const JV* v = q.field("draft"); v && (v->t != JV::STR || (v->s != "preset" && v->s != "none")))
     q.fail("draft must be \"preset\" or \"none\"");
   else g.draft = q.str("draft");
@@ -211,7 +211,7 @@ int serve_main(int argc, char** argv) {
       } else if (cmd == "generate") {
         if (e.n_tokens == 0) reply = "{\"ok\": false, \"error\": \"empty state: prefill first\"}";
         else {
-          GenReq gr = gen_req(q);
+          GenReq gr = gen_req(q, NTMAX - 1);
           Engine::SampleP p = gr.p;
           // "stream": true -> one {"event": "token", "ids": [...]} line per batch of decoded tokens (docs/protocol.md). A line
           // arriving on stdin meanwhile (the server's cancel) stops generation at the next token; it is then read and

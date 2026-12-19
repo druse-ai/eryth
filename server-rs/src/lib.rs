@@ -4,6 +4,7 @@
 
 mod chat;
 mod engine;
+mod glimmer;
 mod harness;
 mod py;
 mod server;

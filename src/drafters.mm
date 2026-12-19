@@ -8,6 +8,9 @@
 //     64); the result is checked against the SHA-256 of that tool's output tensors before it gets its final name.
 //   - DFlash 2 drafter (--with-dflash): RadixArk/Qwen4-35B-A3B-Dflash2 at the pinned revision, each file checked by
 //     size and SHA-256.
+//   - Muse Glimmer (a model whose config.json says muse_glimmer): only its DFlash 2 drafter, Meta's
+//     meta-models/Muse-Glimmer-1.5-30B-INT4-assistant at the pinned revision, the same way, into <cache>/glimmer/dflash2
+//     (one level below the dirs the Qwen4 lookup searches, so a Qwen4 model never finds it).
 // Lookup (--mtp-weights / --dflash on the command line always win): the model dir's subdirectories, then the cache
 // dir ($ERYTH_CACHE, else ~/.cache/eryth) and its subdirectories. An MTP head is a .safetensors file whose header has
 // mtp.fc_embedding.weight and whose metadata gives the model's bits; a DFlash drafter is a dir with model.safetensors
@@ -29,7 +32,18 @@ static const DfFile kDfFiles[] = {
     {"LICENSE", 11539, "233865af62bb52d7674c43c1478f1744c9022aee9561085296fdfbc7d1b384ea"},
     {"config.json", 2072, "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"},
     {"model.safetensors", 790326352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"},
+    {nullptr, 0, nullptr},
 };
+static const char* kGlDfRepo = "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant";
+static const char* kGlDfRev = "1966a87abdb368b106ae19d1382667ecf6d0b928";
+static const DfFile kGlDfFiles[] = {
+    {"LICENSE", 11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"},
+    {"USAGE_POLICY.md", 5238, "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"},
+    {"config.json", 1356, "f513e471699003d152b5bebebe8c79eae13847deb014818500339fa0d6b6cf34"},
+    {"model.safetensors", 1750416504, "65247c973f2469b9766c89d3792a57f58977aef0231b0509dab86810ba5d962e"},
+    {nullptr, 0, nullptr},
+};
+std::string glimmer_drafter_cache() { return drafter_cache() + "/glimmer/dflash2"; }
 
 static bool file_exists(const std::string& p) { struct stat sb; return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode); }
 static bool has_suffix(const std::string& s, const char* e) { size_t n = strlen(e); return s.size() >= n && !s.compare(s.size() - n, n, e); }
@@ -662,14 +676,15 @@ static std::string sha256_file(const std::string& p) {
   return h;
 }
 
-// every file of the DFlash 2 drafter at the pinned revision, each checked by size and SHA-256 before its final name
-static void get_dflash(const std::string& dir) {
+// every file of a DFlash 2 drafter at the pinned revision, each checked by size and SHA-256 before its final name
+static void get_dflash(const std::string& dir, const char* repo, const char* rev, const DfFile* files) {
   mkdirs(dir);
-  for (const DfFile& df : kDfFiles) {
+  for (const DfFile* dp = files; dp->name; ++dp) {
+    const DfFile& df = *dp;
     const std::string dst = dir + "/" + df.name;
     struct stat sb;
     if (stat(dst.c_str(), &sb) == 0 && sb.st_size == df.bytes && sha256_file(dst) == df.sha) continue;
-    const std::string url = std::string("https://huggingface.co/") + kDfRepo + "/resolve/" + kDfRev + "/" + df.name;
+    const std::string url = std::string("https://huggingface.co/") + repo + "/resolve/" + rev + "/" + df.name;
     // streamed into .part, never more than the pinned size; a wrong size or digest is fetched again, twice at most
     const std::string part = dst + ".part";
     for (int attempt = 0;; ++attempt) {
@@ -716,10 +731,22 @@ int drafters_main(int argc, char** argv) {
         "  Made on this Mac from the upstream repos: the MTP head of %s@%.12s\n"
         "  (1.7 GB of range requests, quantized to the model's bits) and, with --with-dflash, the DFlash 2 drafter\n"
         "  %s@%.12s (790 MB; the CLI drafts with it at 8 bits).\n"
+        "  Muse Glimmer: its DFlash 2 drafter, %s@%.12s (1.75 GB).\n"
         "  Stored in --out, default %s (ERYTH_CACHE), where eryth finds them without flags.\n"
         "  No weights are redistributed by eryth; licenses: THIRD_PARTY.md.",
-        usage, kMtpRepo, kMtpRev, kDfRepo, kDfRev, drafter_cache().c_str());
+        usage, kMtpRepo, kMtpRev, kDfRepo, kDfRev, kGlDfRepo, kGlDfRev, drafter_cache().c_str());
   if (!rev_ok(rev)) die("--mtp-revision %s: not a commit hash, tag or branch name", rev.c_str());
+  if (is_glimmer(model)) {  // Muse Glimmer: its DFlash 2 drafter only (no MTP head)
+    const std::string have = glimmer_drafter_for(model);
+    if (list) { printf("dflash: %s\n", have.empty() ? "none" : have.c_str()); return 0; }
+    const std::string dir = out.empty() ? glimmer_drafter_cache() : out + "/glimmer/dflash2";
+    @autoreleasepool {
+      if (!force && out.empty() && !have.empty()) fprintf(stderr, "[eryth drafters] DFlash 2: %s (found)\n", have.c_str());
+      else get_dflash(dir, kGlDfRepo, kGlDfRev, kGlDfFiles);
+    }
+    if (!out.empty()) fprintf(stderr, "[eryth drafters] --out is not searched: pass --dflash %s\n", dir.c_str());
+    return 0;
+  }
   const int bits = model_bits(model);
   if (list) {  // what eryth would load for this model, without flags
     const DrafterPaths d = find_drafters(model);
@@ -735,7 +762,7 @@ int drafters_main(int argc, char** argv) {
     else { mkdirs(root + "/mtp"); make_mtp(mtp, bits, rev, only); }
     if (with_df) {
       if (!force && !have.dflash.empty()) fprintf(stderr, "[eryth drafters] DFlash 2: %s (found)\n", have.dflash.c_str());
-      else get_dflash(root + "/dflash2");
+      else get_dflash(root + "/dflash2", kDfRepo, kDfRev, kDfFiles);
     }
   }
   if (!out.empty())

@@ -1,7 +1,7 @@
 # Design
 
-eryth runs Qwen4-35B-A3B with Metal kernels written for its layers (hyper-connections, gated delta net, QSA sparse
-attention, PLE n-gram embedding, MoE): host code in `src/*.mm`, kernels in `src/kernels.metal`. What "exact"
+The Qwen4-35B-A3B engine: kernels for hyper-connections, gated delta net, QSA sparse attention, PLE n-gram
+embedding and MoE (`src/*.mm`, `src/kernels.metal`). Muse Glimmer: [muse-glimmer.md](muse-glimmer.md). What "exact"
 means and how it is checked: [correctness](correctness.md).
 
 ## Decode pass

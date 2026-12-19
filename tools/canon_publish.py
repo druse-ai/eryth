@@ -501,37 +501,32 @@ def readme_perf(rows):
     lens = [L for L in LENGTHS if any(plain_cells(rows, head, s).get(L) for _, s in cols)]
     out = [f"![Decode and prefill tok/s on the {chip}, eryth vs mometal, filliptm and llama.cpp](docs/perf-{head}.svg)",
            "",
-           f"Decode tok/s, {short_machine(name)}, Qwen4-35B-A3B 4-bit, greedy, 128 tokens, the same prompt ids "
-           "(`eryth-prompts-v1`) for every engine.", "",
-           "**Plain decode** (no drafting; 16-bit KV, full lm_head):", "",
-           engine_table(rows, head, cols, "decode_tps"), "",
-           "**Fastest decode with drafting** (each engine's fastest drafted mode, lossy or not):", "",
-           drafted_table(rows, head, lens), ""]
+           f"{short_machine(name)}, 4-bit, greedy, 128 tokens, the same prompt ids (`eryth-prompts-v1`) for every "
+           "engine; plain decode (16-bit KV, full lm_head) and each engine's fastest drafted mode, lossy or not. "
+           "Tables: [benchmarks](docs/benchmarks.md).", ""]
     if sp:
         out.append(f"- **N=1:** one run per cell, not interleaved. Two exact plain configurations of one engine differed by a median "
                    f"of {sp[0]:.1%} (max {sp[1]:.1%}, {sp[2]} pairs)"
                    + (f"; plain eryth is {vs[0]:+.1%} to {vs[1]:+.1%} from the fastest other engine, a tie."
                       if vs else "."))
-    out += ["- **Exact:** token-identical to the engine's own plain greedy output. M5 tensor-op prefill does not "
-            "depend on chunking but parts from `--no-nax` at the 10th generated token "
-            "([correctness](docs/correctness.md#tensor-op-prefill)).",
+    out += ["- **Exact:** eryth's drafted output is token-identical to its plain greedy output.",
             "- **CPU:** eryth's default polls on one core while the GPU works (`QW_SPIN=1`: 6.01 vs 6.70 ms of GPU "
             "time per 2K decode pass on an M4 Max); `QW_SPIN=0` sleeps.",
             "- **Clocks:** eryth in the engine; mometal, filliptm and llama.cpp on the HTTP client; mlx-vlm in Python."]
-    if "†" in engine_table(rows, head, cols, "decode_tps") + drafted_table(rows, head, lens):
-        out.append("- † marks a cell with no uncontended attempt.")
-    others = [ms[m][0] for m in HEADLINE if m in ms and m != head]
-    out += ["", (", ".join(others) + ", prefill, 8-bit weights, lossy modes: " if others else
-                 "Prefill, 8-bit weights, lossy modes: ") + "[benchmarks](docs/benchmarks.md)."]
     return "\n".join(out)
 
 
 def readme_install(rows):
+    import glimmer_readme
+    # Qwen4's drafted output is identical to plain greedy by construction; Glimmer's default (tensor-op verify on M5)
+    # is checked against the reference instead (docs/muse-glimmer-dflash.md)
     gs = [g for m in machines(rows) for w in ("W4", "W8") if (g := gain(rows, m, w))]
-    if not gs:
-        return "eryth drafters --model <snapshot dir>              # drafter weights: faster decoding, identical output"
-    rng = pct((min(g[0] for g in gs), max(g[1] for g in gs)))
-    return f"eryth drafters --model <snapshot dir>              # drafter weights: {rng} faster decoding, identical output"
+    parts = [f"Qwen4 {pct((min(g[0] for g in gs), max(g[1] for g in gs)))} faster decoding, identical output"] if gs \
+        else ["faster decoding, identical output"]
+    gl = glimmer_readme.drafted_speedup()
+    if gl:
+        parts.append(f"Glimmer {gl[0]:.1f}-{gl[1]:.1f}x")
+    return "eryth drafters --model <snapshot dir>    # drafters: " + "; ".join(parts)
 
 
 def results_section(rows):
@@ -567,6 +562,8 @@ def render():
             print("wrote", os.path.relpath(out, ROOT))
     readme = os.path.join(ROOT, "README.md")
     replace_block(readme, "perf", readme_perf(rows))
+    import glimmer_readme
+    replace_block(readme, "glimmer", glimmer_readme.block())
     replace_block(readme, "install", "```\nbrew install druse-ai/tap/eryth     # or: uv tool install eryth / pip install eryth\n"
                   + readme_install(rows) + "\neryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server (docs/server.md)\n```")
     replace_block(os.path.join(ROOT, "docs/benchmarks.md"), "results", results_section(rows))

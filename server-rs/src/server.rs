@@ -15,7 +15,7 @@
 //! predicted_n, predicted_ms, cache_n) measured by the engine around GPU work, plus server-side extras
 //! (render_ms, tokenize_ms, cache_ms, wall_ms, cache source).
 
-use crate::chat::{self, ChatFormat};
+use crate::chat::{self, ChatFormat, Dialect};
 use crate::engine::{obj, Engine, EngineErr, PromptCache, Reply, Totals};
 use crate::py;
 use bytes::Bytes;
@@ -734,8 +734,8 @@ impl Worker {
         if body.get("tool_choice") == Some(&json!("none")) {
             tools = None; // the model sees no tools and no output becomes a tool call
         }
-        let kw = chat::template_kwargs(body).map_err(ReqErr::bad)?;
-        let norm = chat::normalize_messages(msgs).map_err(|e| ReqErr::bad(e.0))?;
+        let kw = chat::template_kwargs(body, self.fmt.dialect).map_err(ReqErr::bad)?;
+        let norm = chat::normalize_messages(msgs, self.fmt.dialect).map_err(|e| ReqErr::bad(e.0))?;
         let text = self.fmt.render(&Value::Array(norm), tools, true, &kw).map_err(|e| ReqErr::bad(e.0))?;
         let t_render = Instant::now();
         let prompt = self.fmt.encode(&text).map_err(ReqErr::internal)?;
@@ -764,13 +764,13 @@ impl Worker {
             gen_fields.insert("draft".into(), json!("preset"));
         }
 
-        let thinking = chat::thinking_on(&kw);
+        let (dl, thinking) = (self.fmt.dialect, chat::thinking_on(&kw, self.fmt.dialect));
         let is_stream = stream.is_some();
         let mut st = match stream {
-            Some(ctx) => Some(Stream::new(Some(ctx), thinking, tools, body.get("stop"))),
+            Some(ctx) => Some(Stream::new(Some(ctx), dl, thinking, tools, body.get("stop"))),
             // non-streaming with stop strings: stream from the engine anyway, to stop it at the stop string
             None if !stops.is_empty() && self.engine_streams != Some(false) => {
-                Some(Stream::new(None, thinking, tools, body.get("stop")))
+                Some(Stream::new(None, dl, thinking, tools, body.get("stop")))
             }
             None => None,
         };
@@ -857,7 +857,7 @@ impl Worker {
             if let Some(j) = cut {
                 out_text.truncate(j);
                 // find the token that completed the stop string
-                let s = st.get_or_insert_with(|| Stream::new(None, thinking, tools, body.get("stop")));
+                let s = st.get_or_insert_with(|| Stream::new(None, dl, thinking, tools, body.get("stop")));
                 let rest = ids[s.n_ids.min(ids.len())..].to_vec();
                 s.add(&self.fmt, &rest, false);
                 if let Some(e) = s.err.take() {
@@ -866,7 +866,7 @@ impl Worker {
                 n_emitted = s.n_emitted;
             }
             let finished = engine_stop || cut.is_some();
-            let p = chat::parse_output(&out_text, thinking, tools, finished);
+            let p = chat::parse_output(dl, &out_text, thinking, tools, finished);
             (out_text, p, cut.is_some())
         } else {
             let s = st.as_mut().unwrap();
@@ -1109,12 +1109,12 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(ctx: Option<StreamCtx>, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
+    fn new(ctx: Option<StreamCtx>, d: Dialect, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
         Stream {
             ctx,
             stop_ids: vec![],
             dec: Default::default(),
-            parser: chat::StreamParser::new(thinking, tools, stop),
+            parser: chat::StreamParser::new(d, thinking, tools, stop),
             id: format!("chatcmpl-{}", chat::random_hex(12)),
             created: now_s() as i64,
             text: String::new(),
@@ -1137,9 +1137,9 @@ impl Stream {
     /// Before a retry (nothing was sent): forget what the failed attempt saw.
     fn reset(&mut self) {
         let ctx = self.ctx.take();
-        let (thinking, tools, stop) = (self.thinking, self.tools.take(), self.stop.take());
+        let (d, thinking, tools, stop) = (self.parser.dialect, self.thinking, self.tools.take(), self.stop.take());
         let (id, created) = (std::mem::take(&mut self.id), self.created);
-        *self = Stream::new(ctx, thinking, tools.as_ref(), stop.as_ref());
+        *self = Stream::new(ctx, d, thinking, tools.as_ref(), stop.as_ref());
         self.id = id;
         self.created = created;
     }

@@ -20,6 +20,9 @@ mkdir -p build
 # one kernel source: kernels.metal, then the prefill kernels for GPUs without tensor ops (kernels_sg.metal)
 cat src/kernels.metal src/kernels_sg.metal > build/kernels.metal
 xxd -i -n kernels_metal build/kernels.metal > build/kernels_src.h
+# Muse Glimmer's kernels: their own source (src/glimmer*.mm)
+cat src/kernels_glimmer.metal src/kernels_glimmer_draft.metal > build/kernels_glimmer.metal  # + its DFlash drafter
+xxd -i -n kernels_glimmer_metal build/kernels_glimmer.metal > build/kernels_glimmer_src.h
 server=(-DERYTH_NO_SERVER)
 if [ "${ERYTH_NO_SERVER:-0}" = 1 ]; then
   echo "build.sh: WARNING: ERYTH_NO_SERVER=1: building the engine only, without 'eryth server' (not for release)" >&2
@@ -47,6 +50,8 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
     done
   done
   echo "offline kernel check passed (MODEL_BITS 4/8 x KV8/BK8 0/0, 1/1, 1/0)"
+  xcrun metal -std=metal3.2 -c build/kernels_glimmer.metal -o build/kglimmer.air  # default macros: Muse Glimmer 1.5 30B
+  echo "offline Muse Glimmer kernel check passed"
   # the tensor-op matmul library (M5 and later: the engine builds it at Metal 4.0 when the GPU has neural
   # accelerators), when this SDK knows Metal 4
   if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then
