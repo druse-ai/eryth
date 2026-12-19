@@ -17,9 +17,11 @@ if ! awk -v t="$MACOSX_DEPLOYMENT_TARGET" -v m="$MIN" 'BEGIN { split(t, a, ".");
   exit 1
 fi
 mkdir -p build
-# one kernel source: kernels.metal, then the prefill kernels for GPUs without tensor ops (kernels_sg.metal)
-cat src/kernels.metal src/kernels_sg.metal > build/kernels.metal
+# one kernel source: kernels.metal, then the prefill kernels for GPUs without tensor ops (kernels_sg.metal) and the
+# rotary-position ones (kernels_rope.metal); the vision tower's is its own
+cat src/kernels.metal src/kernels_sg.metal src/kernels_rope.metal > build/kernels.metal
 xxd -i -n kernels_metal build/kernels.metal > build/kernels_src.h
+xxd -i -n kernels_vision_metal src/kernels_vision.metal > build/kernels_vision_src.h
 server=(-DERYTH_NO_SERVER)
 if [ "${ERYTH_NO_SERVER:-0}" = 1 ]; then
   echo "build.sh: WARNING: ERYTH_NO_SERVER=1: building the engine only, without 'eryth server' (not for release)" >&2
@@ -47,6 +49,14 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
     done
   done
   echo "offline kernel check passed (MODEL_BITS 4/8 x KV8/BK8 0/0, 1/1, 1/0)"
+  # what the engine compiles when the first image arrives: the vision tower, and the kernels with positions on 3 axes
+  xcrun metal -std=metal3.2 "${shape[@]}" -DVH=1152 -DVHEADS=16 -DVD=72 -DSSQS=512 -c src/kernels_vision.metal -o build/kv.air
+  for kv in "0 0" "1 1" "1 0"; do
+    set -- $kv
+    xcrun metal -std=metal3.2 "${shape[@]}" -DMODEL_BITS=4 -DKV8=$1 -DBK8=$2 -DMROPE=1 -DNAXONLY=1 -c build/kernels.metal \
+      -o build/kr-kv$1-bk$2.air
+  done
+  echo "offline vision kernel check passed"
   # the tensor-op matmul library (M5 and later: the engine builds it at Metal 4.0 when the GPU has neural
   # accelerators), when this SDK knows Metal 4
   if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then

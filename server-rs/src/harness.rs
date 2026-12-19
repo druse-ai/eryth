@@ -53,10 +53,14 @@ fn op(st: &mut State, model: &str, r: &Map<String, Value>) -> Result<Value, Stri
             json!({"stop_ids": f.stop_ids, "im_end": f.im_end})
         }
         "normalize" => match get("messages") {
-            Value::Array(m) => match chat::normalize_messages(&m) {
-                Ok(m) => json!({"messages": m}),
-                Err(e) => template_err(e),
-            },
+            Value::Array(m) => {
+                let mut images = vec![];
+                let vision = r.get("vision") == Some(&Value::Bool(true));
+                match chat::normalize_messages(&m, vision.then_some(&mut images)) {
+                    Ok(m) => json!({"messages": m, "images": images}),
+                    Err(e) => template_err(e),
+                }
+            }
             _ => return Err("messages must be a list".into()),
         },
         "template_kwargs" => {

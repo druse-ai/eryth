@@ -7,6 +7,7 @@ mod engine;
 mod harness;
 mod py;
 mod server;
+mod vision;
 
 use std::ffi::{c_char, c_int, CStr};
 
@@ -20,6 +21,7 @@ The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
     eryth server --model DIR [--port 8104 ...]   OpenAI-compatible HTTP server (docs/server.md)
     eryth serve --model DIR [--ctx auto]         engine JSON-lines protocol on stdin/stdout (docs/protocol.md)
     eryth --model DIR --ids FILE [--gen N]       one-shot generation from token ids
+        [--image FILE]...                        the image for each <|image_pad|> in the ids (docs/vision.md)
         [--preset balanced]                      or fastest, max-context, exact; each sets context, KV cache, drafts
         [--exact-plain]                          no drafting (default: fast exact decoding with the drafter
                                                  weights found, same tokens as plain greedy decoding)

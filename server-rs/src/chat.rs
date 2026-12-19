@@ -11,7 +11,7 @@
 //! <parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`. Parameter values are strings unless the tool's
 //! schema says otherwise, as in llama.cpp's and vLLM's Qwen3-Coder XML parsers.
 
-use crate::py;
+use crate::{py, vision};
 use minijinja::value::{Kwargs, Rest, ValueKind};
 use minijinja::{Environment, Error as MjError, ErrorKind, State, Value as MjValue};
 use regex::Regex;
@@ -258,9 +258,13 @@ pub fn thinking_on(kw: &Map<String, Value>) -> bool {
 }
 
 /// OpenAI request messages -> what the template expects. Tool-call arguments become dicts (the template only
-/// reads dicts); image/audio parts stay (the template renders placeholders) but the engine has no vision tower,
-/// so they are replaced by a text note.
-pub fn normalize_messages(messages: &[Value]) -> Result<Vec<Value>, TemplateError> {
+/// reads dicts). Images: with `images` (an engine with a vision tower) their data: URLs are moved there, in order, and
+/// the template renders the bare parts as image tokens; without it, and for audio and video, a text note takes the
+/// part's place.
+pub fn normalize_messages(
+    messages: &[Value],
+    mut images: Option<&mut Vec<String>>,
+) -> Result<Vec<Value>, TemplateError> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         let Some(m) = m.as_object().filter(|m| m.contains_key("role")) else {
@@ -304,16 +308,26 @@ pub fn normalize_messages(messages: &[Value]) -> Result<Vec<Value>, TemplateErro
             m.insert("tool_calls".into(), Value::Array(new_calls));
         }
         if let Some(Value::Array(parts)) = m.get("content") {
-            let parts = parts
-                .iter()
-                .map(|p| match p.as_object() {
+            let mut new_parts = Vec::with_capacity(parts.len());
+            for p in parts {
+                new_parts.push(match p.as_object() {
                     Some(o) if !matches!(o.get("type"), None | Some(Value::Null)) && o.get("type") != Some(&json!("text")) => {
-                        json!({"type": "text", "text": format!("[{} omitted: this server has no vision]", py::str_of(&o["type"]))})
+                        match (images.as_deref_mut(), vision::part_url(o)) {
+                            (Some(images), Some(url)) => {
+                                images.push(url.map_err(TemplateError)?.to_string());
+                                json!({"type": "image"})
+                            }
+                            (with, _) => {
+                                let what = if with.is_some() { "takes text and images only" } else { "has no vision" };
+                                let t = py::str_of(&o["type"]);
+                                json!({"type": "text", "text": format!("[{t} omitted: this server {what}]")})
+                            }
+                        }
                     }
                     _ => p.clone(),
-                })
-                .collect();
-            m.insert("content".into(), Value::Array(parts));
+                });
+            }
+            m.insert("content".into(), Value::Array(new_parts));
         }
         out.push(Value::Object(m));
     }

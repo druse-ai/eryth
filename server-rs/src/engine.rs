@@ -23,6 +23,7 @@
 //! engine without the field is taken at its `snapshot` reply's "bytes"). A `snapshot` that fails for memory leaves
 //! the prompt uncached; the request goes on.
 
+use crate::vision::Prompt;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
@@ -288,6 +289,7 @@ fn lcp(a: &[u32], b: &[u32]) -> usize {
 }
 
 pub struct Snap {
+    /// vision::Prompt::keys: token ids, and for image tokens bits of the image's hash
     pub ids: Vec<u32>,
     pub bytes: u64,
 }
@@ -313,6 +315,9 @@ pub struct Load {
     pub cache_n: usize,
     pub prompt_n: i64,
     pub prompt_ms: f64,
+    /// images run through the vision tower for this request, and the time that took (part of prompt_ms)
+    pub image_n: i64,
+    pub image_ms: f64,
     pub cache_ms: f64,
     pub snapshot: Option<String>,
     pub snapshot_bytes: u64,
@@ -324,7 +329,7 @@ pub struct PromptCache {
     pub max_bytes: u64,
     /// reuse a live state holding generated tokens (not exact, see the module doc)
     pub cache_generated: bool,
-    /// token ids of the engine's live state
+    /// token ids of the engine's live state (as Snap::ids)
     pub live: Vec<u32>,
     /// the live state may be reused (false: it holds generated tokens, exact mode)
     pub live_ok: bool,
@@ -433,9 +438,10 @@ impl PromptCache {
     pub fn load(
         &mut self,
         e: &mut Engine,
-        prompt: &[u32],
+        input: &Prompt,
         gone: &dyn Fn() -> bool,
     ) -> Result<Option<Load>, EngineErr> {
+        let prompt = &input.keys[..];
         let (source, n) = self.plan(prompt);
         let t0 = Instant::now();
         match source.as_deref() {
@@ -468,12 +474,15 @@ impl PromptCache {
         let cache_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // n == prompt.len(): fully cached, the state already has the next-token logits
         let (mut prompt_n, mut prompt_ms) = (0, 0.0);
-        for piece in prompt[n..].chunks(PREFILL_PIECE) {
+        let (mut image_n, mut image_ms) = (0, 0.0);
+        let mut at = n;
+        while at < prompt.len() {
             if gone() {
                 return Ok(None);
             }
-            // always the batched path: split-invariant, so a cached prefix plus this prefill == a fresh prefill
-            let r = e.call("prefill", obj(json!({"ids": piece, "path": "batched"})));
+            let end = input.piece_end(at, PREFILL_PIECE);
+            let piece = &prompt[at..end];
+            let r = e.call("prefill", input.prefill_fields(at, end));
             self.sync(e);
             let r = r?;
             self.live.extend_from_slice(piece);
@@ -484,6 +493,9 @@ impl PromptCache {
             }
             prompt_n += r.get("prompt_n").and_then(|v| v.as_i64()).unwrap_or(piece.len() as i64);
             prompt_ms += num(&r, "prompt_ms").unwrap_or(0.0);
+            image_n += r.get("image_n").and_then(|v| v.as_i64()).unwrap_or(0);
+            image_ms += num(&r, "image_ms").unwrap_or(0.0);
+            at = end;
         }
         let (snapshot, snapshot_bytes) = self.snapshot(e, prompt)?;
         let t = &mut self.totals;
@@ -501,6 +513,8 @@ impl PromptCache {
             cache_n: n,
             prompt_n,
             prompt_ms,
+            image_n,
+            image_ms,
             cache_ms,
             snapshot,
             snapshot_bytes,

@@ -1660,8 +1660,18 @@ template <int NJ> inline void q8_store(device uchar* row, thread const float* x,
   device const float* qn [[buffer(4)]], device const float* kn [[buffer(5)]], device const float* iqn [[buffer(6)]], \
   device const float* ikn [[buffer(7)]], device const float* invf [[buffer(8)]], device bfloat* Q [[buffer(9)]], \
   device kvt* Kc [[buffer(10)]], device kvt* Vc [[buffer(11)]], device bfloat* IQ [[buffer(12)]], \
-  device bfloat* IK [[buffer(13)]], device bkt* BK [[buffer(14)]], constant StepP& P [[buffer(15)]], \
+  device bfloat* IK [[buffer(13)]], device bkt* BK [[buffer(14)]], constant StepP& P [[buffer(15)]] ROPE_ARGS(16, 17), \
   uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+// Rotary positions. Text: the token's index. With images in the context (MROPE, a library of its own: src/vision.mm) a
+// token has a time, a row and a column position, and rotary frequency i takes the i % 3rd of them (mrope_section
+// [11, 11, 10], interleaved): tab holds them for the first n tokens, later ones are text at index + delta.
+#if MROPE
+#define ROPE_ARGS(A, B) , device const int* rope_tab [[buffer(A)]], constant int2& rope_nd [[buffer(B)]]
+#define ROPE_POS(p) ((int)(p) < rope_nd.x ? rope_tab[(int)(p) * 3 + lane % 3] : (int)(p) + rope_nd.y)
+#else
+#define ROPE_ARGS(A, B)
+#define ROPE_POS(p) p
+#endif
 // x holds elements lane + 32*j; norm then rotate pairs (lane, lane+32) (half-split, rotary dim 64)
 template <int NJ> inline void norm_rope(thread float* x, device const float* m, int pos, device const float* invf, uint lane) {
   float a = 0.f;
@@ -1685,7 +1695,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
     uint t = task / NQH, h = task % NQH;
     float x[8];
     for (int j = 0; j < 8; ++j) x[j] = float(qraw[t * QPD + h * (2 * HD) + lane + 32 * j]);
-    norm_rope<8>(x, qn, P.pos0 + t, invf, lane);
+    norm_rope<8>(x, qn, ROPE_POS(P.pos0 + t), invf, lane);
     for (int j = 0; j < 8; ++j) Q[(t * NQH + h) * HD + lane + 32 * j] = bfloat(x[j]);
     return;
   }
@@ -1695,7 +1705,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
     int pos = P.pos0 + t;
     float x[8];
     for (int j = 0; j < 8; ++j) x[j] = float(kraw[t * (NKV * HD) + h * HD + lane + 32 * j]);
-    norm_rope<8>(x, kn, pos, invf, lane);
+    norm_rope<8>(x, kn, ROPE_POS(pos), invf, lane);
 #if KV8
     float v[8];
     _Pragma("unroll") for (int j = 0; j < 8; ++j) v[j] = float(vraw[t * (NKV * HD) + h * HD + lane + 32 * j]);
@@ -1714,7 +1724,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
     uint t = task / IH, h = task % IH;
     float x[4];
     for (int j = 0; j < 4; ++j) x[j] = float(iraw[t * ((IH + 1) * IHD) + h * IHD + lane + 32 * j]);
-    norm_rope<4>(x, iqn, P.pos0 + t, invf, lane);
+    norm_rope<4>(x, iqn, ROPE_POS(P.pos0 + t), invf, lane);
     for (int j = 0; j < 4; ++j) IQ[(t * IH + h) * IHD + lane + 32 * j] = bfloat(x[j]);
     return;
   }
@@ -1732,7 +1742,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
         for (int i = 0; i < CR; ++i) a += float(IK[(ulong)(b * CR + i) * IHD + lane + 32 * j]);
         x[j] = rb(a / float(CR));
       }
-      norm_rope<4>(x, ikn, b * CR, invf, lane);
+      norm_rope<4>(x, ikn, ROPE_POS(b * CR), invf, lane);
 #if BK8
       q8_store<4>(BK + (ulong)b * BKROW, x, lane, q8tmp);
 #else
@@ -3184,33 +3194,6 @@ kernel void ple_b_p(device const bfloat* vraw [[buffer(0)]], device bfloat* H [[
   if (c0 % HID == 0) ssq[(t * NHC + s) * SSQS] = a2;
 }
 
-// indexer keys of the chunk: raw keys, then the block summaries completed in it
-kernel void idx_keys_p(device const bfloat* iraw [[buffer(0)]], device bfloat* IK [[buffer(1)]], constant StepP& P [[buffer(2)]],
-                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  const int pos = P.pos0 + (int)t;
-  for (int j = 0; j < 4; ++j) IK[(ulong)pos * IHD + lane + 32 * j] = iraw[t * ((IH + 1) * IHD) + IH * IHD + lane + 32 * j];
-}
-kernel void idx_bk_p(device const bfloat* IK [[buffer(0)]], device bkt* BK [[buffer(1)]], device const float* ikn [[buffer(2)]],
-                     device const float* invf [[buffer(3)]], constant StepP& P [[buffer(4)]],
-                     uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  const int b = P.pos0 / CR + (int)tg;
-#if BK8
-  threadgroup float q8tmp[128];
-#endif
-  float x[4];
-  for (int j = 0; j < 4; ++j) {
-    float a = 0.f;
-    for (int i = 0; i < CR; ++i) a += float(IK[(ulong)(b * CR + i) * IHD + lane + 32 * j]);
-    x[j] = rb(a / float(CR));
-  }
-  norm_rope<4>(x, ikn, b * CR, invf, lane);
-#if BK8
-  q8_store<4>(BK + (ulong)b * BKROW, x, lane, q8tmp);
-#else
-  for (int j = 0; j < 4; ++j) BK[(ulong)b * IHD + lane + 32 * j] = bfloat(x[j]);
-#endif
-}
-
 // ---------------------------------------------------------------- MTP head input (Qwen4 multi-token prediction)
 // The MTP block at position p takes the target's final hyper-connection state at p (before the output mixer) and
 // the embedding of token p+1. Per token t (one threadgroup of 1024 threads):
@@ -3532,7 +3515,8 @@ kernel void df_walk(device const bfloat* A [[buffer(0)]], device const bfloat* B
 }
 #endif
 
-#if NAXONLY  // the Metal 4 library: tensor-op matmuls only
+#if MROPE  // the position variants of two kernels, see kernels_rope.metal
+#elif NAXONLY  // the Metal 4 library: tensor-op matmuls only
 #define IQN(NAME, XM, EM, GR, DENSE, BM) template [[host_name(#NAME "_n")]] kernel void qmmn<QBITS, XM, EM, GR, DENSE, BM>(QMM_ARGS);
 IQN(qmm_x, 0, 0, 0, 0, 64)
 IQN(qmm_x32, 0, 0, 0, 0, 32)
