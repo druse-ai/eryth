@@ -106,22 +106,22 @@ median (min-max), from [`bench/glimmer-speed-m5max.jsonl`](bench/glimmer-speed-m
 [`bench/glimmer-speed-m4max.jsonl`](bench/glimmer-speed-m4max.jsonl). llama.cpp runs Meta's own GGUFs of the
 checkpoint (`meta-models/Muse-Glimmer-1.5-30B-GGUF` at `916bf4e`): `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (sha256
 `ded20b3b...`) and, for drafting, `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (sha256 `f60ab6de...`).
-These rows record no energy: tokens per joule for plain decode by both engines (and every drafting mode) are in the
-drafting bench's tables, [muse-glimmer-dflash.md](muse-glimmer-dflash.md), on the same prompts.
+Decode tokens per joule: decode tokens over decode energy from SMC system power (`tools/power_log.py`, the whole
+machine); eryth polls the GPU on one CPU core (`QW_SPIN`, [design.md](design.md)), and the energy includes it.
 
-M5 Max (Mac17,14, 40-core GPU, 128 GB, macOS 27.2), eryth d62b772, llama.cpp 79513e8fb. llama.cpp's 128 tokens
+M5 Max (Mac17,14, 40-core GPU, 128 GB, macOS 27.2), eryth 0300a92, llama.cpp 79513e8fb. llama.cpp's 128 tokens
 equal eryth's in every row.
 
-| prompt (tokens) | engine | prefill tok/s | time to first token, s | decode tok/s | rounds (contended) |
-|---|---|---|---|---|---|
-| 2K (1,792) | eryth | 989.4 (989.3-989.5) | 1.8 (1.8-1.8) | 37.3 (37.3-37.3) | 3 (1) |
-| 2K (1,792) | llama.cpp | 734.3 (734.1-734.5) | 2.4 (2.4-2.4) | 34.2 (34.2-34.2) | 3 (1) |
-| 8K (7,936) | eryth | 911.0 (911.0-911.1) | 8.7 (8.7-8.7) | 37.1 (37.1-37.2) | 3 (0) |
-| 8K (7,936) | llama.cpp | 725.5 (717.6-725.8) | 10.9 (10.9-11.1) | 33.6 (33.5-33.6) | 3 (0) |
-| 16K (16,128) | eryth | 856.0 (855.9-856.0) | 18.8 (18.8-18.8) | 36.7 (36.7-36.7) | 3 (0) |
-| 16K (16,128) | llama.cpp | 705.5 (705.1-705.8) | 22.9 (22.9-22.9) | 32.6 (31.9-32.6) | 3 (0) |
-| 32K (32,512) | eryth | 768.7 (768.7-768.8) | 42.3 (42.3-42.3) | 36.0 (36.0-36.0) | 3 (1) |
-| 32K (32,512) | llama.cpp | 666.3 (666.2-666.4) | 48.8 (48.8-48.8) | 31.3 (31.3-31.3) | 3 (1) |
+| prompt (tokens) | engine | prefill tok/s | time to first token, s | decode tok/s | decode tokens per joule | rounds (contended) |
+|---|---|---|---|---|---|---|
+| 2K (1,792) | eryth | 990.3 (990.1-990.4) | 1.8 (1.8-1.8) | 37.4 (37.4-37.4) | 0.27 (0.26-0.28) | 3 (0) |
+| 2K (1,792) | llama.cpp | 734.6 (734.4-734.8) | 2.4 (2.4-2.4) | 34.2 (34.2-34.3) | 0.24 (0.24-0.25) | 3 (0) |
+| 8K (7,936) | eryth | 911.6 (911.5-911.8) | 8.7 (8.7-8.7) | 37.2 (37.2-37.2) | 0.27 (0.26-0.27) | 3 (0) |
+| 8K (7,936) | llama.cpp | 725.5 (725.3-725.7) | 10.9 (10.9-10.9) | 33.6 (33.6-33.6) | 0.24 (0.23-0.24) | 3 (1) |
+| 16K (16,128) | eryth | 856.6 (856.6-856.6) | 18.8 (18.8-18.8) | 36.7 (36.7-36.8) | 0.27 (0.26-0.28) | 3 (1) |
+| 16K (16,128) | llama.cpp | 705.4 (705.4-705.5) | 22.9 (22.9-22.9) | 32.6 (32.6-32.6) | 0.24 (0.23-0.24) | 3 (1) |
+| 32K (32,512) | eryth | 768.6 (768.5-768.7) | 42.3 (42.3-42.3) | 36.0 (36.0-36.1) | 0.25 (0.24-0.27) | 3 (0) |
+| 32K (32,512) | llama.cpp | 666.5 (666.3-666.6) | 48.8 (48.8-48.8) | 31.3 (31.3-31.3) | 0.22 (0.21-0.23) | 3 (0) |
 
 M4 Max (Mac16,6, 40-core GPU, 48 GB, macOS 26.6.2), eryth 7fde2d6, llama.cpp 79513e8fb. llama.cpp's tokens equal
 eryth's at 2K-16K; at 32K the first 86 do, and token 87 is the near-tie of the Exactness section.

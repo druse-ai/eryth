@@ -525,7 +525,7 @@ def readme_install(rows):
         else ["faster decoding, identical output"]
     gl = glimmer_readme.drafted_speedup()
     if gl:
-        parts.append(f"Glimmer {gl[0]:.1f}-{gl[1]:.1f}x")
+        parts.append(f"Glimmer {gl[0]:.1f}-{gl[1]:.1f}x ({gl[2]})")
     return "eryth drafters --model <snapshot dir>    # drafters: " + "; ".join(parts)
 
 

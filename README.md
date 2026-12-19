@@ -31,13 +31,13 @@ M4 Max MacBook Pro (40-core GPU, 48 GB, macOS 26.6.2), 4-bit, greedy, 128 tokens
 ### Muse Glimmer 1.5 30B
 
 <!-- canon:glimmer -->
-Muse Glimmer 1.5 30B (Meta's INT4), M5 Max Mac Studio (40-core GPU, 128 GB), greedy, the same prompt ids for both engines, median of 3 rotated rounds (contended ones left out). Drafted rows: 256 tokens; llama.cpp's fastest of DFlash 2 alone or with n-gram drafts. The 2K prompt's continuation repeats its own text.
+Muse Glimmer 1.5 30B (Meta's INT4), M5 Max Mac Studio (40-core GPU, 128 GB), greedy, the same prompt ids for both engines, median of 3 rotated rounds (contended ones left out). Drafted rows: 256 tokens; llama.cpp's fastest of DFlash 2 alone or with n-gram drafts. The 2K continuation repeats its prompt's text.
 
 | tok/s | 2K | 8K | 16K | 32K |
 |---|---|---|---|---|
-| eryth prefill | 989 | 911 | 856 | 769 |
-| llama.cpp Q4_K prefill | 734 | 725 | 706 | 666 |
-| eryth decode, plain | 37.3 | 37.1 | 36.7 | 36.0 |
+| eryth prefill | 990 | 912 | 857 | 769 |
+| llama.cpp Q4_K prefill | 735 | 725 | 705 | 667 |
+| eryth decode, plain | 37.4 | 37.2 | 36.7 | 36.0 |
 | llama.cpp decode | 34.2 | 33.6 | 32.6 | 31.3 |
 | llama.cpp decode, drafted (fastest mode) | 219.6 | 151.3 | 77.2 | 57.1 |
 | eryth decode, drafted (default) | 246.2 | 219.3 | 125.5 | 107.6 |
@@ -53,7 +53,7 @@ macOS 15+ on Apple Silicon:
 <!-- canon:install -->
 ```
 brew install druse-ai/tap/eryth     # or: uv tool install eryth / pip install eryth
-eryth drafters --model <snapshot dir>    # drafters: Qwen4 12-31% faster decoding, identical output; Glimmer 3.0-6.6x
+eryth drafters --model <snapshot dir>    # drafters: Qwen4 12-31% faster decoding, identical output; Glimmer 3.0-6.6x (M5)
 eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server (docs/server.md)
 ```
 <!-- /canon:install -->

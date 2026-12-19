@@ -73,7 +73,7 @@ def block():
     note = (f"Muse Glimmer 1.5 30B (Meta's INT4), {NAMES[slug]} {comp} ({h.get('gpu_cores')}-core GPU, "
             f"{h.get('memory_gb')} GB), greedy, the same prompt ids for both engines, median of 3 rotated rounds "
             "(contended ones left out). Drafted rows: 256 tokens; llama.cpp's fastest of DFlash 2 alone or with "
-            "n-gram drafts. The 2K prompt's continuation repeats its own text.")
+            "n-gram drafts. The 2K continuation repeats its prompt's text.")
     tail = []
     if match:
         tail.append(f"llama.cpp's tokens equal eryth's in {sum(match)} of {len(match)} runs")
@@ -86,7 +86,8 @@ def block():
 
 
 def drafted_speedup():
-    """(lowest, highest) over prompt lengths of median default drafted decode / median plain decode, or None."""
+    """(lowest, highest, chip) over prompt lengths of median default drafted decode / median plain decode, or None;
+    chip is "M5" or "M4", the machine of the rows."""
     slug = next((s for s in ("m5max", "m4max") if os.path.exists(os.path.join(ROOT, f"docs/bench/glimmer-dflash-{s}.jsonl"))), None)
     if slug is None:
         return None
@@ -97,7 +98,7 @@ def drafted_speedup():
         d = [r["row"]["decode_tps"] for r in df if r["prompt_ids"] == n and r["mode"] == "default"]
         if p and d:
             g.append(statistics.median(d) / statistics.median(p))
-    return (min(g), max(g)) if g else None
+    return (min(g), max(g), NAMES[slug].split()[0]) if g else None
 
 
 if __name__ == "__main__":
