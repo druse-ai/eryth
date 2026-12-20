@@ -10,6 +10,10 @@
 //!   </atem:invoke>\n</atem:function_calls>`, one call per message;
 //! - anything else -> `content`.
 //!
+//! The model often writes a plain function's name as its own namespace (`read.read`, after the template's example), in
+//! the invoke alone or in the recipient too: `NAME.NAME` means `NAME` when only `NAME` is declared. A call in a message
+//! to the user stays text: it may be quoted from a file.
+//!
 //! Several reasoning messages are joined with a blank line, and so are several content messages. Parameter values
 //! are strings unless the tool's schema says otherwise (chat::convert, as for Qwen4). The template escapes `<|` in
 //! values as `< |` (and `<image>`/`<video>` as `< image>`/`< video>`) and HTML-escapes attribute values; both are
@@ -96,12 +100,21 @@ fn unescape_value(s: &str) -> String {
     s.replace("< |", "<|").replace("< image>", "<image>").replace("< video>", "<video>")
 }
 
+/// The declared tool a name means: itself, or `NAME` for an undeclared `NAME.NAME`.
+fn declared<'a>(name: &'a str, types: &ParamTypes) -> Option<&'a str> {
+    if types.contains_key(name) {
+        return Some(name);
+    }
+    let half = &name[..name.find('.')?];
+    (types.contains_key(half) && name[half.len() + 1..] == *half).then_some(half)
+}
+
 /// A tool message's body -> (name, arguments), or None (then the body is content). The invoke must name the
-/// message's recipient, and hold nothing but parameters.
+/// message's recipient (a declared tool), and hold nothing but parameters.
 fn parse_call(body: &str, recipient: &str, types: &ParamTypes) -> Option<(String, Value)> {
     let p = patterns();
     let m = p.block.captures(body)?;
-    let name = unescape_attr(&m[1]);
+    let name = declared(&unescape_attr(&m[1]), types)?.to_string();
     if name != recipient {
         return None;
     }
@@ -176,9 +189,10 @@ pub fn items(text: &str, types: &ParamTypes, tools_on: bool, fin: bool, finished
                 };
                 let complete = ended || (fin && finished);
                 let to = recipient(header);
-                out.push(match to {
-                    "self" => Item::Reasoning(body.into()),
-                    _ if tools_on && types.contains_key(to) => {
+                let tool = if tools_on { declared(to, types) } else { None };
+                out.push(match (to, tool) {
+                    ("self", _) => Item::Reasoning(body.into()),
+                    (_, Some(to)) => {
                         if complete {
                             match parse_call(body, to, types) {
                                 Some((name, args)) => Item::Call(name, args),

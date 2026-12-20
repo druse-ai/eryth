@@ -151,6 +151,38 @@ fn calls_need_declared_tools_and_complete_markup() {
 }
 
 #[test]
+fn doubled_names() {
+    let tl = tools();
+    let c = call_msg("read_file.read_file", &[("path", "a.txt")]);
+    // doubled in the invoke alone, and in the recipient too
+    for to in ["read_file", "read_file.read_file"] {
+        let t = format!(" to=commentary<|message|>Reading.<|eom|><|start|>assistant to={to}<|message|>{c}");
+        let p = check_stream(&t, Some(&tl), true);
+        assert_eq!((p.content.as_str(), names(&p)), ("Reading.", vec!["read_file".to_string()]), "{to}");
+        assert_eq!(args(&p.calls[0]), json!({"path": "a.txt"}));
+    }
+    // only a doubled name, only of a plain function, and only of the recipient
+    for n in ["read_file.rollback", "x.read_file", "rm.rm", "git.git", "read_file.read_file.read_file"] {
+        let p = check_stream(&format!(" to={n}<|message|>{}", call_msg(n, &[])), Some(&tl), true);
+        assert!(p.calls.is_empty(), "{n}");
+    }
+    assert!(check_stream(&format!(" to=rollback<|message|>{c}"), Some(&tl), true).calls.is_empty());
+    // a declared NAME.NAME is itself
+    let ns = json!([{"type": "function", "function": {"name": "read"}},
+                    {"type": "namespace", "name": "read", "tools": [{"name": "read"}]}]);
+    let t = format!(" to=read.read<|message|>{}", call_msg("read.read", &[]));
+    assert_eq!(names(&check_stream(&t, Some(&ns), true)), ["read.read"]);
+}
+
+#[test]
+fn calls_in_a_message_to_the_user_are_text() {
+    let tl = tools();
+    let body = format!("The file says:\n{}", call_msg("read_file", &[("path", "a.txt")]));
+    let p = check_stream(&format!(" to=user<|message|>{body}"), Some(&tl), true);
+    assert_eq!((p.calls.len(), &p.content), (0, &body));
+}
+
+#[test]
 fn truncated_output_degrades() {
     let tl = tools();
     let c = call_msg("read_file", &[("path", "a.txt")]);
