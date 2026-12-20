@@ -1840,6 +1840,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let snapshot_bytes = (a.snapshot_gb * 1e9) as u64;
     let gen_config = fmt.gen_config.clone();
+    if let Some(p) = a.test_hooks.then(|| std::env::var_os("ERYTH_TEST_IMAGE_HELPER")).flatten().filter(|p| !p.is_empty()) {
+        let _ = vision::TEST_HELPER.set(p.into());
+    }
     let vision = vision::Config::load(Path::new(&a.model), a.image_max_pixels);
     let worker = Worker {
         cache: PromptCache::new(a.snapshots, snapshot_bytes, a.cache_generated),

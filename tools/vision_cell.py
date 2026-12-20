@@ -120,6 +120,9 @@ def main():
         check("tool call", ok and g.get("time") == "16:42" and "harwick" in str(g.get("destination")).lower(),
               calls or m.get("content"))
     finally:
+        if fails:
+            log.seek(0)
+            print("the server's log ends with:\n" + log.read()[-1500:], flush=True)
         srv.terminate()
         try:
             srv.wait(60)
