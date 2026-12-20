@@ -102,7 +102,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
     request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
     engine that does not, the size at snapshot time is used.
 - **Images.** `image_url` content parts with `data:` URLs (PNG, JPEG, WebP, GIF); the server never fetches a URL.
-  Limits, resizing and the timing fields: [vision](vision.md).
+  Limits, resizing and the timing fields: [vision](vision.md), [Muse Glimmer](glimmer-vision.md).
 - **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|max-context|exact|none`,
   default balanced; [presets](presets.md)) loads the drafters `eryth drafters --model DIR` made, and every request
   drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding); Muse Glimmer drafts

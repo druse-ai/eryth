@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5
 
-eryth runs Muse Glimmer 1.5 (30B dense, text) from Meta's official INT4 checkpoint
+eryth runs Muse Glimmer 1.5 (30B dense, text and [images](glimmer-vision.md)) from Meta's official INT4 checkpoint
 (`meta-models/Muse-Glimmer-1.5-30B-INT4`) with its own Metal kernels. `eryth --model DIR` picks the engine by the
 `model_type` in the snapshot's `config.json` (`src/models.mm`); the Qwen4 engine is separate.
 
@@ -8,7 +8,7 @@ eryth runs Muse Glimmer 1.5 (30B dense, text) from Meta's official INT4 checkpoi
 
 - **Weights.** `fractional_q4`: 4-bit codes, an fp16 scale and offset per 256 weights, dequantized as
   `bf16((q + offset) * scale)`, which gives the trained bf16 weights exactly. Only the language-model shards are
-  opened. Activations stay bf16 (W4A16).
+  opened until an image arrives. Activations stay bf16 (W4A16).
 - **Layers.** 52 layers, three sliding-window layers (2,048 keys, RoPE) to every global layer (full context, no
   RoPE). A local layer keeps its KV in a 4,096-slot ring; a global layer keeps every position, so the KV cache grows
   by 13 layers x 2 KV heads x 128 x 2 x 2 B = 13 KB per token.
