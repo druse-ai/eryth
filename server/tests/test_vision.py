@@ -144,6 +144,13 @@ class TestRequests(unittest.TestCase):
         self.refused([user(*[part("palette.png")] * 65)], "at most 64")
         self.turn([user(hi, part("shapes.png"))])  # none of them left the server or its cache in a bad state
 
+    def test_helper_dies(self):
+        """A helper that exits without reading its input (here more than a pipe holds) costs the request, not the server."""
+        self.serve(ERYTH_TEST_IMAGE_HELPER="/usr/bin/false")
+        for _ in range(3):
+            self.refused([user(text("Hi"), {"type": "image_url", "image_url": {"url": data(bytes(1 << 20))}})], "cannot decode")
+        self.turn([{"role": "user", "content": "Hi"}])
+
     def test_image_token_in_text(self):
         """The image token written in a message is text: it must not take an image's place."""
         self.serve()

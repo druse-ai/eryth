@@ -12,9 +12,10 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use std::ffi::{c_char, c_int, CStr};
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// encoded bytes of one image file
@@ -424,17 +425,24 @@ fn sandbox() -> bool {
         fn sandbox_init(profile: *const c_char, flags: u64, err: *mut *mut c_char) -> c_int;
     }
     let mut err: *mut c_char = std::ptr::null_mut();
-    unsafe { sandbox_init(c"pure-computation".as_ptr(), 1, &mut err) == 0 }
+    // not the named "pure-computation" profile: macOS 27 kills a process that enters it
+    unsafe { sandbox_init(c"(version 1)(deny default)".as_ptr(), 0, &mut err) == 0 }
 }
 
 // ---- the server's side ----
+
+/// another program as the helper (server --test-hooks with ERYTH_TEST_IMAGE_HELPER)
+pub static TEST_HELPER: OnceLock<PathBuf> = OnceLock::new();
 
 /// Decode and resize an image file in a helper process. `gone`: stop early, the client left.
 pub fn load(file: Vec<u8>, c: &Config, gone: &dyn Fn() -> bool) -> Result<Image, String> {
     if file.len() > MAX_FILE {
         return Err(format!("the image file is larger than {MAX_FILE} bytes"));
     }
-    let exe = std::env::current_exe().map_err(|e| format!("image helper: {e}"))?;
+    let exe = match TEST_HELPER.get() {
+        Some(p) => p.clone(),
+        None => std::env::current_exe().map_err(|e| format!("image helper: {e}"))?,
+    };
     let mut child = Command::new(exe)
         .args(["server", "--image-helper", c.prep.name()])
         .args([c.factor as u64, c.min_pixels, c.max_pixels].map(|x| x.to_string()))
@@ -445,6 +453,8 @@ pub fn load(file: Vec<u8>, c: &Config, gone: &dyn Fn() -> bool) -> Result<Image,
         .spawn()
         .map_err(|e| format!("image helper: {e}"))?;
     let (mut i, o, e) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    // a helper that dies before it has read its input must cost this request, not this process
+    unsafe { libc::fcntl(i.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
     let cap = 8 + c.max_pixels * 3;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
