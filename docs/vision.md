@@ -39,6 +39,23 @@ The server decodes in a helper process per image (`eryth server --image-helper`)
 network (macOS sandbox), a memory limit in the decoder, and at most 20 s of CPU and 30 s of wall time. If the sandbox
 can't be entered, the image is refused. The CLI uses the same helper.
 
+## What Qwen4 reads well and badly
+
+Qwen4-35B-A3B in 4 bits misreads or drops words of plain signs at some letter sizes.
+Keeping the picture and changing its size can be enough to make it right. This is the model, not the resize or the tower:
+mlx-vlm with the same weights and llama.cpp with another 4-bit file make the same kind of mistakes.
+
+Six signs of four words each, bold white on red, greedy, thinking off, read word for word by the stock model:
+
+| picture | eryth | mlx-vlm | llama.cpp |
+|---|---|---|---|
+| 640 x 320 | 0 of 6 | 0 of 6 | 0 of 6 |
+| the same at 0.5 and 1.5 times the size | 12 of 12 | 12 of 12 | 12 of 12 |
+| the same letters, cropped to a strip or padded to a square | 3 of 12 | 4 of 12 | 3 of 12 |
+
+The uncensored variant reads 0 of 6 at 640 x 320 in eryth too. No 8-bit or bf16 text model was tried, so whether 4 bits
+are the reason is open. Check text that matters, names and numbers above all, or send the picture at another size.
+
 ## How it works
 
 1. **Pixels** (`server-rs/src/vision.rs`). Both sides are rounded to multiples of 32 with 65,536 pixels at least, then
