@@ -1,6 +1,6 @@
 """Images in chat requests (docs/vision.md): what is accepted and refused, the pixels the engine gets, and the prompt
 cache with images. The mock engine checks that every image lies whole on its image tokens. Pixels are compared with
-hashes made by the reference preprocessing (tools/vision_ref.py pixels)."""
+hashes made by the reference preprocessing (tools/vision_ref.py and tools/glimmer_vision_ref.py, pixels)."""
 import base64
 import hashlib
 import json
@@ -10,7 +10,7 @@ import subprocess
 import unittest
 import zlib
 
-from util import MODEL_DIR, SERVER, needs_model
+from util import GLIMMER_MODEL_DIR, MODEL_DIR, SERVER, needs_glimmer, needs_model
 
 from backend import SERVER_CMD, HTTPError
 from test_server import body, make_server, reply_msg
@@ -42,20 +42,24 @@ def png(w, h, idat=b""):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
-def helper(raw, factor=32, lo=65536, hi=4194304):
-    return subprocess.run([*SERVER_CMD, "--image-helper", str(factor), str(lo), str(hi)], input=raw, capture_output=True)
+QWEN, GLIMMER = ("qwen", 32, 65536, 4194304), ("glimmer", 28, 784, 4096 * 784)  # preprocessing, pixels per token, limits
+
+
+def helper(raw, how=QWEN):
+    return subprocess.run([*SERVER_CMD, "--image-helper", *map(str, how)], input=raw, capture_output=True)
 
 
 class TestPixels(unittest.TestCase):
     def test_reference_pixels(self):
-        want = json.loads((PICS / "pixels.json").read_text())
-        self.assertEqual(sorted(want), sorted(p.name for p in PICS.iterdir() if p.suffix != ".json"))
-        for name, (w, h, sha) in want.items():
-            with self.subTest(name):
-                r = helper((PICS / name).read_bytes())
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(struct.unpack("<II", r.stdout[:8]), (w, h))
-                self.assertEqual(hashlib.sha256(r.stdout[8:]).hexdigest(), sha)
+        for how, file in (QWEN, "pixels.json"), (GLIMMER, "pixels-glimmer.json"):
+            want = json.loads((PICS / file).read_text())
+            self.assertEqual(sorted(want), sorted(p.name for p in PICS.iterdir() if p.suffix != ".json"))
+            for name, (w, h, sha) in want.items():
+                with self.subTest(how[0], file=name):
+                    r = helper((PICS / name).read_bytes(), how)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(struct.unpack("<II", r.stdout[:8]), (w, h))
+                    self.assertEqual(hashlib.sha256(r.stdout[8:]).hexdigest(), sha)
 
     def test_bad_files(self):
         good = (PICS / "photo.jpg").read_bytes()
@@ -63,10 +67,15 @@ class TestPixels(unittest.TestCase):
                           "cut png": (PICS / "shapes.png").read_bytes()[:900], "header only": png(64, 64),
                           "zero size": png(0, 10), "huge": png(30000, 30000), "too long a side": png(40000, 10),
                           "thin": png(1, 1000, zlib.compress(b"\0\1\2\3" * 1000)), "cut jpeg header": good[:40]}.items():
-            with self.subTest(what):
-                r = helper(raw)
-                self.assertEqual((r.returncode, r.stdout), (1, b""))
-                self.assertTrue(r.stderr.strip())
+            for how in QWEN, GLIMMER:
+                with self.subTest(what, how=how[0]):
+                    r = helper(raw, how)
+                    self.assertEqual((r.returncode, r.stdout), (1, b""))
+                    self.assertTrue(r.stderr.strip())
+
+    def test_bad_arguments(self):
+        for how in ("other", *QWEN[1:]), QWEN[1:], ("qwen", 32):
+            self.assertEqual(helper((PICS / "shapes.png").read_bytes(), how).returncode, 1)
 
 
 @needs_model
@@ -172,6 +181,36 @@ class TestRequests(unittest.TestCase):
         self.turn([user(text("Hi"), part("shapes.png"), {"type": "image_url", "image_url": {"url": "https://example.com/a"}})])
         self.assertNotIn(PAD, self.srv.last["prompt_ids"])
         self.assertFalse(self.srv.get("/props")["modalities"]["vision"])
+
+
+@needs_glimmer
+class TestGlimmer(unittest.TestCase):
+    """Muse Glimmer: 28 pixels per token, and the marks its template leaves to the processor."""
+    def test_turns(self):
+        pad = json.loads((GLIMMER_MODEL_DIR / "config.json").read_text())["image_token_id"]
+        tok = json.loads((GLIMMER_MODEL_DIR / "tokenizer.json").read_text())["added_tokens"]
+        mark = {t["content"]: t["id"] for t in tok}
+        self.assertEqual(mark["<|patch|>"], pad)
+        answer = " to=user<|message|>Shapes.<|eot|>"
+        self.srv = make_server([answer] * 3, model=GLIMMER_MODEL_DIR, MOCK_VISION=1)
+        try:
+            msgs = [user(part("shapes.png"), part("text.png"), text("Compare."))]
+            r = self.srv.complete(body(msgs))
+            ids, images = self.srv.last["prompt_ids"], self.srv.last["gen"]["images"]
+            self.assertEqual([i[1:3] for i in images], [[644, 476], [812, 308]])
+            self.assertEqual(ids.count(pad), 23 * 17 + 29 * 11)
+            for at, w, h, _ in images:
+                self.assertEqual((ids[at - 1], ids[at + w // 28 * (h // 28)]), (mark["<|image_start|>"], mark["<|image_end|>"]))
+            msgs += [reply_msg(r), user(text("And now?"))]
+            r = self.srv.complete(body(msgs))
+            self.assertEqual((r["timings"]["image_n"], r["timings"]["image_encoded_n"]), (2, 0))
+            # the image token spelled in a message never takes an image's place
+            with self.assertRaises(HTTPError) as e:
+                self.srv.complete(body([user(text("<|patch|>"), part("shapes.png"))]))
+            self.assertEqual(e.exception.code, 400)
+        finally:
+            self.srv.engine.stop()
+            os.unlink(self.srv.script_path)
 
 
 if __name__ == "__main__":

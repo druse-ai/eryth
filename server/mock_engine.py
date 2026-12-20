@@ -119,21 +119,23 @@ def main():
     live, snaps, n_cmds, n_gen = [], {}, 0, 0   # snaps: name -> ids, oldest first
     live_im, snap_im = [], {}                   # the images in them
     with open(os.path.join(a.model, "config.json")) as f:
-        image_tok = json.load(f).get("image_token_id")
+        cfg = json.load(f)
+    image_tok, vc = cfg.get("image_token_id"), cfg.get("vision_config") or {}
+    side = vc.get("patch_size", 16) * (vc.get("spatial_merge_size") or vc.get("merge_size") or 2)  # pixels per token
 
     def take_images(c, ids):
         """The images of a prefill as eryth checks them: in order, whole, on image tokens."""
         out, at = [], 0
         for im in c.get("images") or []:
             w, h = im["width"], im["height"]
-            if len(base64.b64decode(im["rgb"], validate=True)) != w * h * 3 or len(im["hash"]) != 64 or w % 32 or h % 32:
+            if len(base64.b64decode(im["rgb"], validate=True)) != w * h * 3 or len(im["hash"]) != 64 or w % side or h % side:
                 raise ValueError("images: bad size")
-            n = w // 32 * (h // 32)
+            n = w // side * (h // side)
             if im["at"] < at or im["at"] + n > len(ids) or set(ids[im["at"]:im["at"] + n]) != {image_tok}:
                 raise ValueError("images: not on image tokens")
             at = im["at"] + n
             out.append([len(live) + im["at"], w, h, im["hash"]])
-        if sum(w // 32 * (h // 32) for _, w, h, _ in out) != ids.count(image_tok):
+        if sum(w // side * (h // side) for _, w, h, _ in out) != ids.count(image_tok):
             raise ValueError("images: image tokens without an image")
         return out
 

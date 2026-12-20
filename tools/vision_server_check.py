@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Image questions through `eryth server` on the real model (stdlib only): one image, several images, several turns, a
-second server that has nothing cached, drafted against plain, streaming. Greedy, thinking off; the answers are checked
+second server that has nothing cached, drafted against plain, streaming. Greedy, no or little thinking; the answers are checked
 for words the pictures in fixtures/vision make certain.
 
   vision_server_check.py --model SNAPSHOT_DIR [--exe build/eryth] [--port 8399]        (under the GPU lock)
@@ -30,6 +30,9 @@ def user(text, *names):
 class Server:
     def __init__(self, a, *extra):
         self.url = f"http://127.0.0.1:{a.port}"
+        # Muse Glimmer always reasons first
+        self.opts = {"max_tokens": 1000, "reasoning_effort": "low"} if a.glimmer else \
+            {"max_tokens": 160, "chat_template_kwargs": {"enable_thinking": False}}
         self.p = subprocess.Popen([a.exe, "server", "--model", a.model, "--port", str(a.port), "--ctx", "16384", *extra],
                                   stdout=subprocess.DEVNULL)
         for _ in range(600):
@@ -44,7 +47,7 @@ class Server:
         sys.exit("the server did not come up")
 
     def ask(self, messages, **kw):
-        b = {"messages": messages, "temperature": 0, "max_tokens": 160, "chat_template_kwargs": {"enable_thinking": False}, **kw}
+        b = {"messages": messages, "temperature": 0, **self.opts, **kw}
         q = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(b).encode(), {"Content-Type": "application/json"})
         with urllib.request.urlopen(q, timeout=600) as r:
             if not kw.get("stream"):
@@ -68,6 +71,7 @@ def main():
     ap.add_argument("--exe", default="build/eryth")
     ap.add_argument("--port", type=int, default=8399)
     a = ap.parse_args()
+    a.glimmer = json.loads((Path(a.model) / "config.json").read_text())["model_type"] == "muse_glimmer"
     fails = 0
 
     def check(name, ok, note=""):
@@ -81,7 +85,7 @@ def main():
         one = [user("Which shapes are in this picture, and what colour is each?", "shapes.png")]
         t1, m1 = s.ask(one)
         check("one image", has(t1, "circle", "red", "triangle", "green", "blue"), json.dumps(t1))
-        check("its timings", (m1["image_n"], m1["image_tokens"], m1["image_encoded_n"]) == (1, 300, 1))
+        check("its timings", (m1["image_n"], m1["image_tokens"], m1["image_encoded_n"]) == (1, 391 if a.glimmer else 300, 1))
         check("streaming gives the same answer", s.ask(one, stream=True)[0] == t1)
         two = one + [{"role": "assistant", "content": t1}, user("What does this sign say?", "text.png")]
         t2, m2 = s.ask(two)

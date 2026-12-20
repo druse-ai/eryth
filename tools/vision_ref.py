@@ -51,7 +51,7 @@ def processor(max_pixels=MAX):
 
 
 def eryth_rgb(binary, path, max_pixels=MAX):
-    r = subprocess.run([binary, "server", "--image-helper", str(FACTOR), str(MIN), str(max_pixels)],
+    r = subprocess.run([binary, "server", "--image-helper", "qwen", str(FACTOR), str(MIN), str(max_pixels)],
                        input=path.read_bytes(), capture_output=True)
     if r.returncode:
         sys.exit(f"{path.name}: {r.stderr.decode()}")

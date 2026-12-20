@@ -17,6 +17,9 @@ the output multiplier and the soft cap, so logits are not rounded to bf16 before
       the reference argmax with every engine token, the first divergence, the logprob gap (reference top minus the
       engine token) and, with eryth --dump-logits, |dlogprob| over the reference's top-20 tokens the engine also has
 
+      --features NAME.npy, once per image token of the prompt: the image's rows (glimmer_vision_ref.py tower), which take
+      the place of the token's embedding
+
 Prints one JSON line. Needs torch, transformers 5.27.1 (or later with muse_glimmer), safetensors, numpy.
 """
 import argparse
@@ -190,12 +193,21 @@ def cmd_tf(a):
     cfg = config(w)
     prompt = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
     toks = [int(x) for x in open(a.tokens).read().split()]
+    feats = [torch.from_numpy(np.load(f)) for f in a.features or []]
+    pad = json.load(open(os.path.join(a.model, "config.json")))["image_token_id"] if feats else None
+    if feats:
+        if prompt.count(pad) != len(feats):
+            sys.exit(f"{prompt.count(pad)} image tokens in the prompt, {len(feats)} --features")
+        it = iter(feats)
+        prompt = [t for x in prompt for t in ([x] * len(next(it)) if x == pad else [x])]
     seq = prompt + toks[:-1]
     n, P = len(seq), len(prompt)
     t0 = time.time()
     uniq, inv = torch.unique(torch.tensor(seq), return_inverse=True)
     emb = w.deq(PRE + "embed_tokens", rows=uniq)[inv.to(a.device)][None]
     h = MuseGlimmerRMSNorm(eps=cfg.rms_norm_eps, with_scale=False)(emb)
+    if feats:
+        h[0, torch.tensor(prompt + toks[:-1]) == pad] = torch.cat(feats).to(h)
     pe = pos_emb(cfg, n, a.device)
     for l in range(cfg.num_hidden_layers):
         lay = w.layer(cfg, l)
@@ -249,6 +261,7 @@ def main():
             p.add_argument("--ids", required=True)
             p.add_argument("--tokens", required=True)
             p.add_argument("--logits")
+            p.add_argument("--features", action="append")
     a = ap.parse_args()
     {"layers": cmd_layers, "tf": cmd_tf}[a.cmd](a)
 

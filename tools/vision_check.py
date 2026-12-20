@@ -69,8 +69,19 @@ def main():
     ap.add_argument("--gen", type=int, default=64)
     a = ap.parse_args()
     cfg = json.loads((Path(a.model) / "config.json").read_text())
-    start, pad, end = cfg["vision_start_token_id"], cfg["image_token_id"], cfg["vision_end_token_id"]
-    # token ids of <|im_start|>user\n, <|im_end|>\n<|im_start|>assistant\n, from the server's own formatting
+    pad = cfg["image_token_id"]
+    if cfg["model_type"] == "muse_glimmer":  # the marks of an image, a user message and the start of a reply; the preprocessing
+        marks, eot = ("<|image_start|>", "<|image_end|>"), "<|eot|>"
+        begin, tail = "<|start|>user<|message|>", "<|eot|><|start|>assistant to=user<|message|>"
+        side, helper = 28, ("glimmer", "28", "784", "3211264")
+        modes = [(f"dflash {k}", {"dflash": k}) for k in (3, 7, 15)] if a.dflash else []
+    else:
+        marks, eot = ("<|vision_start|>", "<|vision_end|>"), "<|im_end|>"
+        begin, tail = "<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        side, helper = 32, ("qwen", "32", "65536", "4194304")
+        modes = [("lookup", {"spec": 3})] + ([(f"mtp {k}", {"mtp": k}) for k in (1, 2, 3)] if a.mtp_weights else [])
+        modes += [(f"dflash {k}", {"dflash": k}) for k in (3, 7)] if a.dflash else []
+    # token ids from the server's own formatting
     h = subprocess.Popen([a.exe, "server", "--harness", "--model", a.model], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def enc(s):
@@ -78,11 +89,13 @@ def main():
         h.stdin.flush()
         return json.loads(h.stdout.readline())["ids"]
 
+    (start,), (end,) = enc(marks[0]), enc(marks[1])
+
     def image(name):
-        r = subprocess.run([a.exe, "server", "--image-helper", "32", "65536", "4194304"], input=(PICS / name).read_bytes(),
+        r = subprocess.run([a.exe, "server", "--image-helper", *helper], input=(PICS / name).read_bytes(),
                            capture_output=True, check=True).stdout
         w, hh = struct.unpack("<II", r[:8])
-        n = w // 32 * (hh // 32)
+        n = w // side * (hh // side)
         im = {"at": 1, "width": w, "height": hh, "hash": hashlib.sha256(r).hexdigest(), "rgb": base64.b64encode(r[8:]).decode()}
         return [start] + [pad] * n + [end], [im]
 
@@ -94,11 +107,10 @@ def main():
         return ids, ims
 
     text = lambda s: (enc(s), [])
-    stop = enc("<|im_end|>")
-    tail = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    head, ask = text("<|im_start|>user\n"), text("Describe the pictures in detail." + tail)
+    stop = enc(eot)
+    head, ask = text(begin), text("Describe the pictures in detail." + tail)
     A, B, C = image("shapes.png"), image("text.png"), image("photo.jpg")  # A and C have the same size
-    plain = text("<|im_start|>user\nWrite a short story about a lighthouse keeper." + tail)
+    plain = text(begin + "Write a short story about a lighthouse keeper." + tail)
 
     fails, rows = 0, {}
 
@@ -141,8 +153,6 @@ def main():
         # drafters
         e.state(join(head, A, B, ask))
         want = gen()["ids"]
-        modes = [("lookup", {"spec": 3})] + ([(f"mtp {k}", {"mtp": k}) for k in (1, 2, 3)] if a.mtp_weights else [])
-        modes += [(f"dflash {k}", {"dflash": k}) for k in (3, 7)] if a.dflash else []
         for name, k in modes:
             e.state(join(head, A, B, ask))
             r = e("generate", max_tokens=a.gen, stop_ids=stop, **k)
@@ -153,8 +163,8 @@ def main():
         e.state(join(head, A))
         ids, (im,) = B
         for what, bad in (("too few tokens", (ids[:-2], [im])), ("not on image tokens", (ids, [{**im, "at": 0}])),
-                          ("wrong size", (ids, [{**im, "width": im["width"] + 32}])), ("short pixels", (ids, [{**im, "rgb": im["rgb"][:-4]}])),
-                          ("odd size", (ids, [{**im, "width": im["width"] * 2, "height": im["height"] // 2 + 16}]))):
+                          ("wrong size", (ids, [{**im, "width": im["width"] + side}])), ("short pixels", (ids, [{**im, "rgb": im["rgb"][:-4]}])),
+                          ("odd size", (ids, [{**im, "width": im["width"] * 2, "height": im["height"] // 2 + side // 2}]))):
             check(f"refuses an image: {what}", e.raw(cmd="prefill", ids=bad[0], images=bad[1]).get("ok") is False)
         e.prefill(join(B, ask))
         check("state unchanged by refused images", e.logits() == full)

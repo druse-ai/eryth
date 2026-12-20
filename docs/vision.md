@@ -1,6 +1,7 @@
 # Images
 
-eryth takes still images in the prompt of models with a vision tower (Qwen4-35B-A3B), through the server and the CLI.
+eryth takes still images in the prompt of models with a vision tower, through the server and the CLI. This page
+describes Qwen4-35B-A3B; [Muse Glimmer 1.5](glimmer-vision.md) shares the requests, limits and protocol.
 A text-only context doesn't use any of this: the tower's kernels and buffers are made when the first image arrives.
 
 ## Use
@@ -29,7 +30,7 @@ An image file is untrusted input.
 | sources | `data:` URLs only. `http(s)`, `file` and other URLs get a 400: a server that fetches any URL can be used to reach the network behind it |
 | formats | PNG, JPEG, WebP, GIF (the first frame); EXIF orientation is applied, transparency is put on white |
 | file | 32 MB, 64 megapixels, 32,768 pixels per side, aspect ratio 200, checked before pixels are decoded |
-| after resizing | `--image-max-pixels`, default 4,194,304 (4,096 tokens); the model's own limit is 16,777,216 |
+| after resizing | `--image-max-pixels`, default 4,194,304 (4,096 tokens); the model's own limit is 16,777,216 (Muse Glimmer: 4,096 tokens of 28 x 28) |
 | request | 64 images, 64 megapixels after resizing |
 
 The server decodes in a helper process per image (`eryth server --image-helper`), which has no access to files or the
@@ -59,7 +60,7 @@ can't be entered, the image is refused. The CLI uses the same helper.
 | field | |
 |---|---|
 | `at` | index in this message's `ids` of the image's first token |
-| `width`, `height` | pixels, multiples of 32; the image covers `width / 32 * height / 32` image tokens |
+| `width`, `height` | pixels, multiples of 32 (Muse Glimmer: 28); the image covers `width / 32 * height / 32` image tokens |
 | `rgb` | base64 of `width * height * 3` bytes, row by row |
 | `hash` | 64 characters that identify the content |
 
