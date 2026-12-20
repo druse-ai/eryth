@@ -141,6 +141,7 @@ GMat Glimmer::mat(const std::string& n, int rows, int K) {
 void Glimmer::init(const std::string& dir, int ctx) {
   std::string err = glimmer_shape(dir, S);
   if (!err.empty()) die("%s", err.c_str());
+  model_dir = dir;
   if (!df_dir.empty()) df_config();
   dev = MTLCreateSystemDefaultDevice();
   if (!dev) die("no Metal device");
@@ -150,7 +151,7 @@ void Glimmer::init(const std::string& dir, int ctx) {
   if (CMAX < 32 || CMAX > S.WIN || CMAX % 32) die("GL_CMAX must be a multiple of 32 in [32, sliding_window]");
   maxctx = (ctx + 31) / 32 * 32;  // decode attention reads whole 8-key slot groups
   ring = S.WIN + CMAX;  // a chunk's keys go in before its attention runs; window + chunk keeps every key it needs
-  // the safetensors files that hold the language model (the vision encoder's shard is not opened)
+  // the safetensors files that hold the language model (the vision encoder's shard is opened by the first image)
   JV idx;
   {
     std::string s = read_file(dir + "/model.safetensors.index.json", 64u << 20);

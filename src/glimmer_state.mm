@@ -193,22 +193,32 @@ void Glimmer::snap_copy(const Snap& s, bool save) {
   wait_ok(c, "snapshot copy");
 }
 
+bool Glimmer::evict_snap() {
+  if (snaps.empty()) return false;
+  int vi = 0;
+  for (int i = 1; i < (int)snaps.size(); ++i) if (snaps[i].used < snaps[vi].used) vi = i;
+  fprintf(stderr, "[eryth] evicting snapshot %s (%zu bytes): GPU memory budget\n", snaps[vi].name.c_str(), snap_bytes(snaps[vi]));
+  evicted.push_back(snaps[vi].name);
+  snaps.erase(snaps.begin() + vi);
+  return true;
+}
+
+bool Glimmer::snap_is_prefix(const Snap& s) const {
+  return s.n <= n_tokens && std::equal(s.toks.begin(), s.toks.end(), live_toks.begin()) && s.imgs.size() <= live_imgs.size() &&
+         std::equal(s.imgs.begin(), s.imgs.end(), live_imgs.begin()) &&
+         (s.imgs.size() == live_imgs.size() || live_imgs[s.imgs.size()].pos >= s.n);
+}
+
 size_t Glimmer::take_snapshot(const std::string& name) {
   drop_snap(name);
   if (n_tokens == 0) return 0;
   size_t need = 0;
   for (int li = 0; li < S.NLAYER; ++li) need += snap_layer_bytes(*this, li, n_tokens);
   if (has_df) need += dRK.length + dRV.length;
-  while ((size_t)dev.currentAllocatedSize + need > snap_budget() && !snaps.empty()) {
-    int vi = 0;
-    for (int i = 1; i < (int)snaps.size(); ++i) if (snaps[i].used < snaps[vi].used) vi = i;
-    fprintf(stderr, "[eryth] evicting snapshot %s (%zu bytes): GPU memory budget\n", snaps[vi].name.c_str(), snap_bytes(snaps[vi]));
-    evicted.push_back(snaps[vi].name);
-    snaps.erase(snaps.begin() + vi);
-  }
+  while ((size_t)dev.currentAllocatedSize + need > snap_budget() && evict_snap()) {}
   if ((size_t)dev.currentAllocatedSize + need > snap_budget()) return 0;
   Snap s;
-  s.name = name; s.n = n_tokens; s.df_n = df_n; s.toks = live_toks; s.nextlog = nextlog; s.used = ++use_clock;
+  s.name = name; s.n = n_tokens; s.df_n = df_n; s.toks = live_toks; s.imgs = live_imgs; s.nextlog = nextlog; s.used = ++use_clock;
   s.kv = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
   if (!s.kv) return 0;
   snap_copy(s, true);
@@ -223,7 +233,7 @@ Glimmer::Snap* Glimmer::find_snap(const std::string& name) {
 
 void Glimmer::restore_snapshot(Snap& s) {
   snap_copy(s, false);
-  n_tokens = s.n; live_toks = s.toks; nextlog = s.nextlog; df_n = s.df_n;
+  n_tokens = s.n; live_toks = s.toks; live_imgs = s.imgs; nextlog = s.nextlog; df_n = s.df_n;
   s.used = ++use_clock;
 }
 

@@ -73,6 +73,9 @@ int glimmer_main(int argc, char** argv) {
   @autoreleasepool {
     std::string model, ids_path, out_path, results, tag, dump_path, dump_logits;
     std::vector<int> dump_layers;
+    std::vector<std::string> image_files;
+    std::string dump_vision;
+    uint64_t image_max = 0;  // 0: the server's default
     int gen = 128, ctx = 0, warmup = 1024, profile = 0, decode_at = -1, prefill_at = -1, verify_bench = 0, verify_check = 0;
     std::string draft_test, dflash;
     int fastv = 1;  // tensor-op verify passes where the GPU has tensor ops (M5 and later); 0: bit-identical verify
@@ -84,6 +87,13 @@ int glimmer_main(int argc, char** argv) {
       auto nx = [&]() { if (i + 1 >= argc) die("missing value for %s", a.c_str()); return std::string(argv[++i]); };
       if (a == "--model") model = nx();
       else if (a == "--ids") ids_path = nx();
+      else if (a == "--image") image_files.push_back(nx());  // one per image token in the ids
+      else if (a == "--image-max-pixels") {
+        long long x; JV v; v.t = JV::NUM; v.s = nx();
+        if (!v.is_int(65536, 16777216, &x)) die("--image-max-pixels must be an integer in [65536, 16777216]");
+        image_max = (uint64_t)x;
+      }
+      else if (a == "--dump-vision") dump_vision = nx();  // DIR: each image's features, DIR/NAME.bin, bf16 [tokens, hidden]
       else if (a == "--gen") gen = atoi(nx().c_str());
       else if (a == "--ctx") ctx = atoi(nx().c_str());
       else if (a == "--warmup") warmup = atoi(nx().c_str());
@@ -116,16 +126,32 @@ int glimmer_main(int argc, char** argv) {
       else if (a == "--verify-check") verify_check = atoi(nx().c_str());  // N: verify rows == decode passes, bit for bit
       else if (a == "--quiet") {}
       else die("unknown arg %s (Muse Glimmer CLI: --model DIR --ids FILE [--gen N] [--ctx N] [--warmup N] [--out FILE] "
-               "[--results FILE] [--tag S] [--dump-layers FILE --dump-at L,L,..] [--dump-logits FILE])", a.c_str());
+               "[--image FILE]... [--image-max-pixels N] [--dump-vision DIR] [--results FILE] [--tag S] [--dump-layers FILE --dump-at L,L,..] [--dump-logits FILE])", a.c_str());
     }
-    if (model.empty() || ids_path.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] ...");
+    if (model.empty() || (ids_path.empty() && dump_vision.empty())) die("usage: eryth --model DIR --ids FILE [--gen N] ...");
     if (gen < 1) die("--gen must be >= 1");
     Glimmer e;
     {
       std::string err = glimmer_shape(model, e.S);
       if (!err.empty()) die("%s", err.c_str());
     }
-    std::vector<int> prompt = read_ids_file(ids_path, e.S.VOCAB);
+    const std::vector<ImageIn> loaded = load_images(model, image_files, image_max);
+    std::vector<ImageIn> imgs = loaded;
+    e.model_dir = model;
+    if (!imgs.empty() && !e.vision_error().empty()) die("--image: %s", e.vision_error().c_str());
+    if (!dump_vision.empty() && imgs.empty()) die("--dump-vision needs --image FILE");
+    std::vector<int> prompt = ids_path.empty() ? std::vector<int>{e.S.bos} : read_ids_file(ids_path, e.S.VOCAB);
+    if (!imgs.empty() && !ids_path.empty()) {  // each image token of the ids stands for one image: repeat it per feature row
+      std::vector<int> x;
+      size_t k = 0;
+      for (int t : prompt) {
+        if (t != e.image_token()) { x.push_back(t); continue; }
+        if (k < imgs.size()) { imgs[k].at = (int)x.size(); x.insert(x.end(), e.image_tokens(imgs[k]), t); }
+        ++k;
+      }
+      if (k != imgs.size()) die("--image: %zu images, but the ids hold %zu image tokens (%d)", imgs.size(), k, e.image_token());
+      prompt = x;
+    }
     if (prompt.empty()) die("--ids: no tokens");
     if (sr.K < 1 || sr.K > Glimmer::NTMAX - 1) die("--df must be in [1, %d]", Glimmer::NTMAX - 1);
     if (!draft_test.empty()) {
@@ -152,6 +178,20 @@ int glimmer_main(int argc, char** argv) {
     page_in(e.st);
     fprintf(stderr, "[eryth] glimmer loaded in %.2fs: %d layers, %.2f GB on the GPU\n", now_s() - tl, e.S.NLAYER,
             e.dev.currentAllocatedSize / 1e9);
+    if (!dump_vision.empty()) {
+      if (const std::string err = e.vision_load(); !err.empty()) die("--image: %s", err.c_str());
+      for (size_t i = 0; i < imgs.size(); ++i) {
+        const int n = e.image_tokens(imgs[i]);
+        id<MTLBuffer> b = e.mk((size_t)n * e.S.HID * 2, true);
+        const double t = now_s();
+        @autoreleasepool { e.vision_run(imgs[i], b, 0); }
+        fprintf(stderr, "[eryth] %s: %dx%d, %d tokens, %.0f ms\n", image_files[i].c_str(), imgs[i].w, imgs[i].h, n, (now_s() - t) * 1e3);
+        const std::string p = dump_vision + "/" + image_files[i].substr(image_files[i].find_last_of('/') + 1) + ".bin";
+        FILE* f = fopen(p.c_str(), "wb");
+        if (!f || fwrite(b.contents, 1, b.length, f) != b.length || fclose(f)) die("--dump-vision %s: %s", p.c_str(), strerror(errno));
+      }
+      if (ids_path.empty()) return 0;
+    }
     if (!dump_path.empty()) {
       if (dump_layers.empty()) die("--dump-layers needs --dump-at");
       std::vector<int> want;
@@ -170,6 +210,12 @@ int glimmer_main(int argc, char** argv) {
       std::vector<int> w(prompt.begin(), prompt.begin() + std::min((size_t)warmup, prompt.size()));
       e.prefill(w, 0);
     }
+    if (!imgs.empty()) {
+      double ms = 0;
+      if (decode_at >= 0) die("--decode-at and --prefill-at are for timing text: not with --image");
+      if (const std::string err = e.add_images(prompt, imgs, &ms); !err.empty()) die("--image: %s", err.c_str());
+      fprintf(stderr, "[eryth] %zu images through the vision tower in %.3fs\n", imgs.size(), ms / 1e3);
+    }
     const int disp0 = e.ndisp;
     const double enc0 = e.enc_s, t0 = now_s();
     e.prof = profile_prefill;
@@ -177,6 +223,7 @@ int glimmer_main(int argc, char** argv) {
       e.cap_buf = e.capP; e.cap_from = std::max(0, (int)prompt.size() - e.D.W); e.cap_base = e.cap_from;
     }
     const int first = prefill_at >= 0 ? e.prefill(prompt, prefill_at) : decode_at >= 0 ? 0 : e.prefill(prompt, 0);
+    e.drop_features();
     double inject_s = 0;
     if (e.has_df) {
       const double ti = now_s();

@@ -2,9 +2,13 @@
 // when the first image arrives, into a library of its own (src/vision.mm), so text requests never pay for it.
 // Activations are fp32 between ops and the weights bf16 as stored; the reference (transformers, fp32) is matched to
 // the tolerances in docs/vision.md, not bit for bit.
-// Macros: VH hidden size, VHEADS heads, VD head dim, VOUT = HID, and HID, NHC, SSQS of the text model.
+// Macros: VH hidden size, VHEADS heads, VD head dim, VEPS the LayerNorms' epsilon, and HID, NHC, SSQS of the text model.
+// Muse Glimmer's tower (kernels_glimmer_vision.metal) uses these kernels too.
 #include <metal_stdlib>
 using namespace metal;
+#ifndef VEPS
+#define VEPS 1e-6f
+#endif
 
 static_assert(VH == VHEADS * VD && VD % 8 == 0 && VH % 32 == 0, "vis_ln, vis_rope, vis_attn");
 
@@ -37,7 +41,7 @@ kernel void vis_add(device float* A [[buffer(0)]], device const float* B [[buffe
   A[i] += B[i];
 }
 
-// LayerNorm over VH, eps 1e-6; one simdgroup per row
+// LayerNorm over VH; one simdgroup per row
 kernel void vis_ln(device const float* X [[buffer(0)]], device const bfloat* W [[buffer(1)]], device const bfloat* B [[buffer(2)]],
                    device float* Y [[buffer(3)]], uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   device const float* x = X + (ulong)t * VH;
@@ -45,7 +49,7 @@ kernel void vis_ln(device const float* X [[buffer(0)]], device const bfloat* W [
   for (uint d = lane; d < VH; d += 32) s += x[d];
   const float mean = simd_sum(s) / float(VH);
   for (uint d = lane; d < VH; d += 32) { const float e = x[d] - mean; v += e * e; }
-  const float r = precise::rsqrt(simd_sum(v) / float(VH) + 1e-6f);
+  const float r = precise::rsqrt(simd_sum(v) / float(VH) + VEPS);
   for (uint d = lane; d < VH; d += 32) Y[(ulong)t * VH + d] = (x[d] - mean) * r * float(W[d]) + float(B[d]);
 }
 
@@ -77,7 +81,8 @@ kernel void vis_rope(device const float* QKV [[buffer(0)]], device const float2*
 
 // Full attention of 8 query rows of one head over all patches of the image, 32 keys at a time. The softmax runs along:
 // each row keeps the largest score so far and scales its sums down when a larger one comes, so no score is stored.
-// P.x: patches, P.y: the stride in patches of K and V (P.x rounded up to 32, the extra rows zero).
+// P.x: patches, P.y: the stride in patches of K and V. Rows that are read past P.x must be finite. For attention in a
+// window of P.x patches, bind the buffers at its first patch.
 kernel void vis_attn(device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]], device const float* V [[buffer(2)]],
                      device float* O [[buffer(3)]], constant uint2& P [[buffer(4)]], threadgroup float* S [[threadgroup(0)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -147,7 +152,8 @@ kernel void vis_attn(device const float* Q [[buffer(0)]], device const float* K 
   for (int i = 0; i < NV; ++i) {
     simdgroup_store(o[i], S, 8);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = lane; e < 64; e += 32) O[((ulong)tg.y * 8 + e / 8) * VH + h * VD + i * 8 + e % 8] = S[e] * R[e / 8];
+    for (uint e = lane; e < 64; e += 32)
+      if (tg.y * 8 + e / 8 < n) O[((ulong)tg.y * 8 + e / 8) * VH + h * VD + i * 8 + e % 8] = S[e] * R[e / 8];
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

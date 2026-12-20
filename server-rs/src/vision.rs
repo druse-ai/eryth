@@ -5,8 +5,8 @@
 //! the resized pixels to stdout. It has no access to files or the network (macOS sandbox), a decoder memory limit, a
 //! CPU limit and a deadline. Nothing here fetches anything: only data: URLs are accepted.
 //!
-//! The resize is the one of the model's reference preprocessing (transformers' Qwen2VLImageProcessor on torchvision:
-//! smart_resize, then torch's antialiased bicubic on 8-bit pixels), bit for bit (server/tests/test_vision.py).
+//! The resize is the one of the model's reference preprocessing in transformers (Prep: the size rule, then torch's
+//! antialiased bicubic or Lanczos on 8-bit pixels), bit for bit (server/tests/test_vision.py).
 
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
@@ -35,9 +35,29 @@ const HELPER_WALL: Duration = Duration::from_secs(30);
 /// resized images kept for the next request of the same conversation
 const CACHE_BYTES: usize = 64 << 20;
 
+/// The reference preprocessing a model family uses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Prep {
+    /// Qwen2VLImageProcessor: a pixel count in [min, max], bicubic
+    Qwen,
+    /// MuseGlimmerImageProcessor: the grid of at most max / factor^2 tokens nearest to the aspect ratio, Lanczos
+    Glimmer,
+}
+
+impl Prep {
+    const ALL: [(&str, Prep); 2] = [("qwen", Prep::Qwen), ("glimmer", Prep::Glimmer)];
+    fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(_, p)| *p == self).unwrap().0
+    }
+    fn named(s: &str) -> Option<Prep> {
+        Self::ALL.iter().find(|(n, _)| *n == s).map(|(_, p)| *p)
+    }
+}
+
 /// What the model's files say about its images.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    pub prep: Prep,
     /// the token that stands for an image in the chat template's text
     pub pad: u32,
     /// the vision tower's patch side times its merge size: one token is factor x factor pixels
@@ -54,6 +74,9 @@ impl Config {
             serde_json::from_slice(&std::fs::read(model.join(name)).ok()?).ok()
         };
         let c = read("config.json")?;
+        if c.get("model_type").and_then(|t| t.as_str()) == Some("muse_glimmer") {
+            return Config::glimmer(&c, &read("processor_config.json")?, cap);
+        }
         let v = c.get("vision_config")?;
         let n = |o: &Value, k: &str, d: u64| o.get(k).map_or(Some(d), |x| x.as_u64());
         let (patch, merge) = (n(v, "patch_size", 16)?, n(v, "spatial_merge_size", 2)?);
@@ -74,7 +97,43 @@ impl Config {
         let size = p.get("size").cloned().unwrap_or(json!({}));
         let min_pixels = n(&size, "shortest_edge", 65536)?;
         let max_pixels = n(&size, "longest_edge", 16777216)?.min(cap).max(min_pixels);
-        Some(Config { pad, factor: (patch * merge) as u32, min_pixels, max_pixels })
+        Some(Config { prep: Prep::Qwen, pad, factor: (patch * merge) as u32, min_pixels, max_pixels })
+    }
+
+    fn glimmer(c: &Value, p: &Value, cap: u64) -> Option<Config> {
+        let (v, p) = (c.get("vision_config")?, p.get("image_processor")?);
+        let n = |o: &Value, k: &str| o.get(k).and_then(|x| x.as_u64());
+        let half = |k: &str| p.get(k).and_then(|a| a.as_array()).is_some_and(|a| {
+            a.len() == 3 && a.iter().all(|x| x.as_f64() == Some(0.5))
+        });
+        let (patch, merge, tokens) = (n(v, "patch_size")?, n(v, "merge_size")?, n(p, "max_image_tokens")?);
+        let lanczos = n(p, "resample") == Some(1); // Pillow's number for it
+        if (patch, merge) != (14, 2)
+            || (n(p, "patch_size")?, n(p, "merge_size")?) != (patch, merge)
+            || !(1..=16384).contains(&tokens)
+            || !lanczos
+            || !half("image_mean")
+            || !half("image_std")
+        {
+            return None;
+        }
+        let token = (patch * merge).pow(2);
+        Some(Config {
+            prep: Prep::Glimmer,
+            pad: n(c, "image_token_id")? as u32,
+            factor: (patch * merge) as u32,
+            min_pixels: token,
+            max_pixels: tokens.min(cap / token).max(1) * token,
+        })
+    }
+
+    /// The rendered chat as the tokenizer gets it: Glimmer's template writes one `<|patch|>` per image, and its
+    /// reference processor puts the marks around it.
+    pub fn mark(&self, text: String) -> String {
+        match self.prep {
+            Prep::Qwen => text,
+            Prep::Glimmer => text.replace("<|patch|>", "<|image_start|><|patch|><|image_end|>"),
+        }
     }
 }
 
@@ -141,22 +200,73 @@ pub fn smart_resize(w: u32, h: u32, factor: u32, min: u64, max: u64) -> Result<(
     Ok((wb as u32, hb as u32))
 }
 
-/// One axis of torch's antialiased bicubic on 8-bit pixels: for every output position the first input position and the
-/// 16-bit fixed-point weights, and their precision in bits.
-fn axis_weights(input: usize, output: usize) -> (Vec<(usize, Vec<i32>)>, u32) {
-    let filter = |x: f64| {
-        const A: f64 = -0.5;
-        let x = x.abs();
-        if x < 1.0 {
-            ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
-        } else if x < 2.0 {
-            (((x - 5.0) * x + 8.0) * x - 4.0) * A
-        } else {
-            0.0
+/// MuseGlimmerImageProcessor's smart_resize: of the token grids around the image's own size (shrunk to `max` pixels if
+/// it has more), the one nearest to its aspect ratio. Of two that are as near (a square image has them often) the larger
+/// one, as llama.cpp does; transformers takes whichever its hash set yields first. -> (w, h)
+pub fn grid_resize(w: u32, h: u32, factor: u32, max: u64) -> Result<(u32, u32), String> {
+    let (wf, hf, f) = (w as f64, h as f64, factor as f64);
+    if w == 0 || h == 0 {
+        return Err("the image is empty".into());
+    }
+    if wf.max(hf) / wf.min(hf) > 200.0 {
+        return Err(format!("the image is {w}x{h}: its aspect ratio must be at most 200"));
+    }
+    let tokens = (max / (factor as u64).pow(2)) as f64;
+    let (mut gh, mut gw) = (hf / f, wf / f);
+    let ratio = gw / gh;
+    if gh * gw > tokens {
+        gh = (tokens / ratio).sqrt();
+        gw = gh * ratio;
+    }
+    let mut best: Option<(f64, f64, f64)> = None; // distance, rows, columns
+    for r in [gh.floor(), gh.ceil()] {
+        for c in [gw.floor(), gw.ceil()] {
+            if r < 1.0 || c < 1.0 || r * c > tokens {
+                continue;
+            }
+            let d = (r / c - hf / wf).abs();
+            if best.is_none_or(|(bd, br, bc)| d < bd || (d == bd && r * c > br * bc)) {
+                best = Some((d, r, c));
+            }
         }
+    }
+    let (r, c) = match best {
+        Some((_, r, c)) => (r, c),
+        None => (gh.round_ties_even().max(1.0), gw.round_ties_even().max(1.0)),
     };
+    Ok((c as u32 * factor, r as u32 * factor))
+}
+
+/// A resize filter and its radius, as torch (and Pillow) have them.
+type Filter = (fn(f64) -> f64, f64);
+const BICUBIC: Filter = (bicubic, 2.0);
+const LANCZOS: Filter = (lanczos, 3.0);
+
+fn bicubic(x: f64) -> f64 {
+    const A: f64 = -0.5;
+    let x = x.abs();
+    if x < 1.0 {
+        ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
+    } else if x < 2.0 {
+        (((x - 5.0) * x + 8.0) * x - 4.0) * A
+    } else {
+        0.0
+    }
+}
+
+fn lanczos(x: f64) -> f64 {
+    let sinc = |x: f64| {
+        let x = x * std::f64::consts::PI;
+        if x == 0.0 { 1.0 } else { x.sin() / x }
+    };
+    if (-3.0..3.0).contains(&x) { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+}
+
+/// One axis of torch's antialiased resize of 8-bit pixels: for every output position the first input position and the
+/// 16-bit fixed-point weights, and their precision in bits.
+fn axis_weights(input: usize, output: usize, (filter, radius): Filter) -> (Vec<(usize, Vec<i32>)>, u32) {
     let scale = input as f64 / output as f64;
-    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
+    let support = if scale >= 1.0 { radius * scale } else { radius };
     let inv = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
     let max_taps = support.ceil() as usize * 2 + 1;
     let mut wt_max = 0f64;
@@ -183,13 +293,13 @@ fn axis_weights(input: usize, output: usize) -> (Vec<(usize, Vec<i32>)>, u32) {
     (rows.into_iter().map(|(lo, w)| (lo, w.into_iter().map(fixed).collect())).collect(), precision)
 }
 
-/// torch.nn.functional.interpolate(mode="bicubic", antialias=True) of an 8-bit RGB image: width first, then height,
+/// torch.nn.functional.interpolate(antialias=True) of an 8-bit RGB image with a filter: width first, then height,
 /// rounded to 8 bits after each; an axis that keeps its size is left alone.
-pub fn resize_bicubic(src: Vec<u8>, w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+fn resize(src: Vec<u8>, w: usize, h: usize, nw: usize, nh: usize, filter: Filter) -> Vec<u8> {
     let px = |acc: i32, p: u32| (acc >> p).clamp(0, 255) as u8;
     let mut cur = src;
     if nw != w {
-        let (t, p) = axis_weights(w, nw);
+        let (t, p) = axis_weights(w, nw, filter);
         let mut out = vec![0u8; nw * h * 3];
         for (row, o) in cur.chunks_exact(w * 3).zip(out.chunks_exact_mut(nw * 3)) {
             for ((lo, wt), d) in t.iter().zip(o.chunks_exact_mut(3)) {
@@ -207,7 +317,7 @@ pub fn resize_bicubic(src: Vec<u8>, w: usize, h: usize, nw: usize, nh: usize) ->
         cur = out;
     }
     if nh != h {
-        let (t, p) = axis_weights(h, nh);
+        let (t, p) = axis_weights(h, nh, filter);
         let stride = nw * 3;
         let mut out = vec![0u8; stride * nh];
         let mut acc = vec![0i32; stride];
@@ -265,13 +375,16 @@ fn decode(file: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, rgb))
 }
 
-fn process(file: &[u8], factor: u32, min: u64, max: u64) -> Result<(u32, u32, Vec<u8>), String> {
+fn process(file: &[u8], prep: Prep, factor: u32, min: u64, max: u64) -> Result<(u32, u32, Vec<u8>), String> {
     let (w, h, rgb) = decode(file)?;
-    let (nw, nh) = smart_resize(w, h, factor, min, max)?;
-    Ok((nw, nh, resize_bicubic(rgb, w as usize, h as usize, nw as usize, nh as usize)))
+    let ((nw, nh), filter) = match prep {
+        Prep::Qwen => (smart_resize(w, h, factor, min, max)?, BICUBIC),
+        Prep::Glimmer => (grid_resize(w, h, factor, max)?, LANCZOS),
+    };
+    Ok((nw, nh, resize(rgb, w as usize, h as usize, nw as usize, nh as usize, filter)))
 }
 
-/// `server --image-helper FACTOR MIN MAX`: one image file on stdin; on stdout its resized width and height (32-bit
+/// `server --image-helper PREP FACTOR MIN MAX`: one image file on stdin; on stdout its resized width and height (32-bit
 /// little-endian) and pixels, or on stderr why not (exit code 1).
 pub fn helper_main(args: &[String]) -> i32 {
     unsafe {
@@ -284,11 +397,12 @@ pub fn helper_main(args: &[String]) -> i32 {
         eprintln!("the image helper could not enter its sandbox");
         return 1;
     }
-    let n: Vec<u64> = args.iter().filter_map(|a| a.parse().ok()).collect();
+    let prep = args.first().and_then(|a| Prep::named(a));
+    let n: Vec<u64> = args.iter().skip(1).filter_map(|a| a.parse().ok()).collect();
     let mut file = vec![];
-    let r = match (n.as_slice(), std::io::stdin().lock().take(MAX_FILE as u64 + 1).read_to_end(&mut file)) {
+    let r = match (prep.zip(Some(n.as_slice())), std::io::stdin().lock().take(MAX_FILE as u64 + 1).read_to_end(&mut file)) {
         (_, Ok(len)) if len > MAX_FILE => Err(format!("the image file is larger than {MAX_FILE} bytes")),
-        (&[factor, min, max], Ok(_)) => process(&file, factor as u32, min, max),
+        (Some((prep, &[factor, min, max])), Ok(_)) => process(&file, prep, factor as u32, min, max),
         _ => Err("image helper: bad arguments or input".into()),
     };
     match r {
@@ -322,7 +436,7 @@ pub fn load(file: Vec<u8>, c: &Config, gone: &dyn Fn() -> bool) -> Result<Image,
     }
     let exe = std::env::current_exe().map_err(|e| format!("image helper: {e}"))?;
     let mut child = Command::new(exe)
-        .args(["server", "--image-helper"])
+        .args(["server", "--image-helper", c.prep.name()])
         .args([c.factor as u64, c.min_pixels, c.max_pixels].map(|x| x.to_string()))
         .env_clear()
         .stdin(Stdio::piped())

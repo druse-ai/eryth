@@ -71,8 +71,7 @@ extern "C" int eryth_image_load(const char* model, const char* path, uint64_t ma
 extern "C" void eryth_image_free(uint8_t* rgb, uint32_t w, uint32_t h);
 #endif
 
-// --image: the files decoded and resized as the server does it (server-rs/src/vision.rs)
-static std::vector<ImageIn> load_images(const std::string& model, const std::vector<std::string>& files, uint64_t max_pixels) {
+std::vector<ImageIn> load_images(const std::string& model, const std::vector<std::string>& files, uint64_t max_pixels) {
   std::vector<ImageIn> v;
 #ifdef ERYTH_NO_SERVER
   (void)model; (void)max_pixels;

@@ -5,9 +5,11 @@
 #include "common.h"
 #include "json.h"
 #include "store.h"
+#include "vision.h"
 #include <array>
 #include <functional>
 #include <map>
+#include <memory>
 
 // The text model's shapes, read from config.json (text_config). The upper-case fields go to the kernel compile as
 // macros of the same name.
@@ -27,7 +29,10 @@ bool is_glimmer(const std::string& dir);                        // config.json m
 // one INT4 linear: packed codes [rows, K/2], fp16 scale and offset [rows, K/256]
 struct GMat { id<MTLBuffer> wb, sb, ob; size_t w = 0, s = 0, o = 0; int rows = 0, K = 0; };
 
+struct GVision;  // the vision tower (glimmer_vision.mm)
+
 struct Glimmer {
+  std::string model_dir;
   static constexpr int NTMAX = 16;  // rows of a verify pass, at most (the drafter's block)
   GShape S;
   id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib;
@@ -171,7 +176,7 @@ struct Glimmer {
   int n_tokens = 0;
   std::vector<int> live_toks;
   std::vector<float> nextlog;
-  void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); df_n = 0; }
+  void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); live_imgs.clear(); df_n = 0; }
   void live_prefill(const std::vector<int>& toks);  // append toks (prefill at position n_tokens)
   // decode up to maxn tokens after the live state, greedy (temperature 0, pipelined) or sampled; every returned token
   // is fed into the state. on_tokens (may be null) gets each new batch and returns true to stop.
@@ -190,17 +195,36 @@ struct Glimmer {
   std::vector<int> live_generate(int maxn, const SampleP& p, const std::vector<int>& stop_ids, bool& hit_stop);
   // snapshots: copies of the KV the live state's tokens need (globals: positions 0..n-1; locals: the ring)
   // kv: the target's KV, then (drafter loaded) the drafter's whole ring, which holds positions up to df_n
-  struct Snap { std::string name; int n = 0, df_n = 0; std::vector<int> toks; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
+  struct Snap { std::string name; int n = 0, df_n = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
   std::vector<Snap> snaps;
   std::vector<std::string> evicted;
   uint64_t use_clock = 0;
   size_t snap_bytes(const Snap& s) const { return (s.kv ? s.kv.length : 0) + s.nextlog.size() * 4 + s.toks.size() * 4; }
   size_t snap_budget() const;
+  bool evict_snap();  // drop the least recently used one; false: there is none
+  bool snap_is_prefix(const Snap& s) const;  // of the live state: the same tokens and images
   size_t take_snapshot(const std::string& name);  // 0: does not fit the budget
   Snap* find_snap(const std::string& name);
   void restore_snapshot(Snap& s);
   void drop_snap(const std::string& name);
   void snap_copy(const Snap& s, bool save);  // blit the KV between the live buffers and s.kv
+  // ---- images (glimmer_vision.mm, docs/glimmer-vision.md)
+  std::shared_ptr<GVision> vis;  // the tower; the first image maps its weights and compiles its kernels
+  std::string vis_err; bool vis_checked = false;
+  std::vector<ImgSpan> live_imgs;                // the images in the live state
+  id<MTLBuffer> img_feat = nil, img_rows = nil;  // features for the prefill in progress, and a chunk's rows in them
+  std::vector<int> img_at;                       // feature row of token img_pos0 + i of that prefill, -1: text
+  int img_pos0 = 0;
+  const std::string& vision_error();  // "": this model takes images, else why not
+  int image_token();                  // -1: it takes none
+  int image_tokens(const ImageIn& im);
+  std::string vision_load();
+  void vision_run(const ImageIn& im, id<MTLBuffer> out, int out_row);
+  // Before a prefill of ids at n_tokens: run its images through the tower and add them to the live state. Returns ""
+  // or why they were refused (the state is then unchanged). drop_features() after the prefill.
+  std::string add_images(const std::vector<int>& ids, const std::vector<ImageIn>& imgs, double* ms);
+  void drop_features();
+  void merge_images(int nt, int pos0);
   int hist_tok(int slot) const { return ((const int*)tok.contents)[1 + slot % 4095]; }
 };
 

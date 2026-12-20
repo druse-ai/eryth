@@ -36,5 +36,8 @@ int rope_positions(const std::vector<ImgSpan>& imgs, std::vector<int>& tab);
 // The `images` field of a prefill message: "" or what is wrong with it.
 std::string parse_images(const JV* v, std::vector<ImageIn>& out);
 
+// --image: the files decoded and resized as the server does it (main.mm, server-rs/src/vision.rs); max_pixels 0: its default
+std::vector<ImageIn> load_images(const std::string& model, const std::vector<std::string>& files, uint64_t max_pixels);
+
 struct Vision;  // the tower's kernels and tensors (vision.mm)
 int selftest_vision(int argc, char** argv);
