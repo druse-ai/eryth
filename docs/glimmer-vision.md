@@ -44,4 +44,6 @@ The reference is transformers' `muse_glimmer` with torchvision. Its 5.28.0.dev0 
 | split prefill, snapshots, truncate, refused images, text after images, DFlash with images | as for [Qwen4](vision.md#checks) | `tools/vision_check.py --model M --dflash DIR` |
 | server on the real model | as for Qwen4 | `tools/vision_server_check.py --model M` |
 
+A prefill of one token runs the decode kernels, which round differently, so the split check leaves two tokens or more.
+
 Video is not accepted ([why](vision.md#video)).

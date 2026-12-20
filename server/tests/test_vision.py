@@ -204,10 +204,11 @@ class TestGlimmer(unittest.TestCase):
             msgs += [reply_msg(r), user(text("And now?"))]
             r = self.srv.complete(body(msgs))
             self.assertEqual((r["timings"]["image_n"], r["timings"]["image_encoded_n"]), (2, 0))
-            # the image token spelled in a message never takes an image's place
-            with self.assertRaises(HTTPError) as e:
-                self.srv.complete(body([user(text("<|patch|>"), part("shapes.png"))]))
-            self.assertEqual(e.exception.code, 400)
+            # the image token spelled in a message is text: the template breaks it up, and it gets no marks
+            self.srv.complete(body([user(text("<|patch|>"), part("shapes.png"))]))
+            ids, images = self.srv.last["prompt_ids"], self.srv.last["gen"]["images"]
+            self.assertEqual((ids.count(pad), ids.count(mark["<|image_start|>"]), len(images)), (23 * 17, 1, 1))
+            self.assertEqual(ids[images[0][0]], pad)
         finally:
             self.srv.engine.stop()
             os.unlink(self.srv.script_path)
