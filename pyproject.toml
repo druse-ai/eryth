@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eryth"
-version = "0.2.3"
+version = "0.3.0"
 description = "Metal inference engine for LLMs on Apple Silicon from druse.ai"
 readme = "README.md"
 license = "MIT"

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reference renderings for test_template.py, made with transformers itself (not by our code).
 
-    python make_ref.py <model snapshot dir> > ref.json
+    python make_ref.py <model snapshot dir> > ref.json                          # Qwen4, cases.py
+    python make_ref.py <Glimmer snapshot dir> cases_glimmer > ref_glimmer.json  # Muse Glimmer, cases_glimmer.py
 
 Needs a venv with transformers (only the tokenizer is loaded, no weights, no GPU). For every case in cases.py:
 apply_chat_template(..., tokenize=False) text and tokenize=True ids, add_generation_prompt=True. Tool-call
@@ -16,7 +17,7 @@ import transformers
 from transformers import AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
-from cases import CASES  # noqa: E402
+import importlib  # noqa: E402
 
 
 def decode_args(messages):
@@ -32,6 +33,7 @@ def decode_args(messages):
 
 def main():
     d = Path(sys.argv[1])
+    CASES = importlib.import_module(sys.argv[2] if len(sys.argv) > 2 else "cases").CASES
     tok = AutoTokenizer.from_pretrained(str(d))
     ref = {"transformers": transformers.__version__,
            "template_sha256": hashlib.sha256((d / "chat_template.jinja").read_bytes()).hexdigest(), "cases": {}}

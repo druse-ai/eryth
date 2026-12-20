@@ -33,7 +33,7 @@ int open_dump_dir(const std::string& dir) {
 }
 
 
-GenReq gen_req(ServeReq& q) {
+GenReq gen_req(ServeReq& q, int df_max) {
   GenReq g;
   g.p.temperature = (float)q.fnum("temperature", 0);
   g.p.top_p = (float)q.fnum("top_p", 1);
@@ -43,7 +43,7 @@ GenReq gen_req(ServeReq& q) {
   g.maxn = (int)q.inum("max_tokens", 256, 0, INT32_MAX);
   g.spec = (int)q.inum("spec", 0, 0, 3);
   g.mtp = (int)q.inum("mtp", -1, 0, 3);
-  g.df = (int)q.inum("dflash", -1, 0, NTMAX - 1);
+  g.df = (int)q.inum("dflash", -1, 0, df_max);
   if (const JV* v = q.field("draft"); v && (v->t != JV::STR || (v->s != "preset" && v->s != "none")))
     q.fail("draft must be \"preset\" or \"none\"");
   else g.draft = q.str("draft");
@@ -67,7 +67,7 @@ std::string info_json(const ServeInfo& i) {
          n(i.gpu_alloc) + ", \"snapshot_budget_bytes\": " + n(i.snap_budget) + ", \"snapshots\": " + sn + "]" +
          ", \"dflash\": " + (i.dflash ? "true" : "false") + ", \"dflash_default\": " + n(i.dflash_default) +
          ", \"mtp_default_sampled\": " + n(i.mtp_default_sampled) + ", \"preset\": " + jstr(i.preset) +
-         ", \"settings\": " + i.settings + "}";
+         ", \"settings\": " + i.settings + ", \"vision\": " + (i.vision ? "true" : "false") + "}";
 }
 
 int serve_main(int argc, char** argv) {
@@ -180,6 +180,7 @@ int serve_main(int argc, char** argv) {
         in.mtp_default = mtp_g; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize; in.snap_budget = e.snap_budget();
         for (auto& sn : e.snaps) in.snaps.push_back(sn.name);
         in.dflash = e.has_df; in.dflash_default = df_g; in.mtp_default_sampled = mtp_s;
+        in.vision = e.vision_error().empty();
         in.preset = ps.name; in.settings = preset_json(ps, e.maxctx);
         reply = info_json(in);
       } else if (cmd == "reset") {
@@ -189,29 +190,40 @@ int serve_main(int argc, char** argv) {
         reply = "{\"ok\": true, \"n_tokens\": 0}";
       } else if (cmd == "prefill") {
         std::vector<int> ids = ints("ids");
+        std::vector<ImageIn> imgs;
+        if (bad.empty()) bad = parse_images(q.field("images"), imgs);
+        double img_ms = 0;
         bool oor = false;
         for (int x : ids) if (x < 0 || x >= e.S.VOCAB) oor = true;
         if (!bad.empty()) reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
         else if (oor) reply = "{\"ok\": false, \"error\": \"token id out of range\"}";
         else if (e.n_tokens + (int)ids.size() > e.maxctx)
           reply = "{\"ok\": false, \"error\": \"context full: n_tokens + ids > ctx\"}";
+        else if (const std::string ie = e.add_images(ids, imgs, &img_ms); !ie.empty())
+          reply = "{\"ok\": false, \"error\": " + jstr(ie) + "}";
         else {
           // optional "path": "chunk8" (8-token passes, bit-identical to decode) or "batched"; default: by length
           std::string path = str("path");
           int saved = e.prefill_mode;
           if (path == "chunk8") e.prefill_mode = 1; else if (path == "batched") e.prefill_mode = 2;
+          if (!imgs.empty()) e.prefill_mode = 2;  // the features are merged in the batched path only
           e.live_prefill(ids);
+          e.drop_features();
           e.prefill_mode = saved;
           double ms = (now_s() - t0) * 1e3;
           pf_n += (long)ids.size(), pf_ms += ms;
           snprintf(buf, sizeof(buf), "{\"ok\": true, \"n_tokens\": %d, \"prompt_n\": %zu, \"prompt_ms\": %.3f, \"prompt_tps\": %.2f}",
                    e.n_tokens, ids.size(), ms, ms > 0 ? ids.size() / (ms / 1e3) : 0.0);
           reply = buf;
+          if (!imgs.empty()) {
+            snprintf(buf, sizeof(buf), ", \"image_n\": %zu, \"image_ms\": %.3f}", imgs.size(), img_ms);
+            reply.replace(reply.size() - 1, 1, buf);
+          }
         }
       } else if (cmd == "generate") {
         if (e.n_tokens == 0) reply = "{\"ok\": false, \"error\": \"empty state: prefill first\"}";
         else {
-          GenReq gr = gen_req(q);
+          GenReq gr = gen_req(q, NTMAX - 1);
           Engine::SampleP p = gr.p;
           // "stream": true -> one {"event": "token", "ids": [...]} line per batch of decoded tokens (docs/protocol.md). A line
           // arriving on stdin meanwhile (the server's cancel) stops generation at the next token; it is then read and
@@ -294,7 +306,9 @@ int serve_main(int argc, char** argv) {
         Engine::Snap* hitp = nullptr;
         if (n != e.n_tokens)
           for (auto& s : e.snaps)
-            if (s.n == n && n <= e.n_tokens && std::equal(s.toks.begin(), s.toks.end(), e.live_toks.begin())) hitp = &s;
+            if (s.n == n && n <= e.n_tokens && std::equal(s.toks.begin(), s.toks.end(), e.live_toks.begin()) &&
+                s.imgs.size() <= e.live_imgs.size() && std::equal(s.imgs.begin(), s.imgs.end(), e.live_imgs.begin()) &&
+                (s.imgs.size() == e.live_imgs.size() || e.live_imgs[s.imgs.size()].pos >= n)) hitp = &s;
         if (n == e.n_tokens) {
           snprintf(buf, sizeof(buf), "{\"ok\": true, \"n_tokens\": %d}", e.n_tokens);
           reply = buf;

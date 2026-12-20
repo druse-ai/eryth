@@ -2,6 +2,8 @@
 // point of every subcommand.
 #include "cli.h"
 #include "presets.h"
+#include "models.h"
+#include "glimmer.h"
 
 // ------------------------------------------------------------------ main / CLI
 // token ids separated by whitespace and/or commas; every id must be in [0, vocab) and the whole file must parse
@@ -62,20 +64,57 @@ void page_in(Engine& e) {
 
 #ifndef ERYTH_NO_SERVER
 // server-rs (Rust, linked in by build.sh): `eryth server` (the OpenAI-compatible server, which runs this binary's
-// `serve` as its engine), --version and --help
+// `serve` as its engine), `eryth report`, --version and --help
 extern "C" int eryth_server_main(int argc, char** argv);
+extern "C" int eryth_image_load(const char* model, const char* path, uint64_t max_pixels, uint32_t* w, uint32_t* h, uint8_t** rgb,
+                                char* err, size_t errn);
+extern "C" void eryth_image_free(uint8_t* rgb, uint32_t w, uint32_t h);
 #endif
 
+std::vector<ImageIn> load_images(const std::string& model, const std::vector<std::string>& files, uint64_t max_pixels) {
+  std::vector<ImageIn> v;
+#ifdef ERYTH_NO_SERVER
+  (void)model; (void)max_pixels;
+  if (!files.empty()) die("--image needs a build with the server part (it decodes the image files)");
+#else
+  for (const std::string& f : files) {
+    uint32_t w = 0, h = 0; uint8_t* p = nullptr; char err[512] = "";
+    if (eryth_image_load(model.c_str(), f.c_str(), max_pixels, &w, &h, &p, err, sizeof(err))) die("--image %s: %s", f.c_str(), err);
+    ImageIn im;
+    im.w = (int)w; im.h = (int)h; im.rgb.assign(p, p + (size_t)w * h * 3); im.hash = f;
+    eryth_image_free(p, w, h);
+    v.push_back(std::move(im));
+  }
+#endif
+  return v;
+}
+// Each image token of the ids stands for one image: repeat it once per feature row and note where the image starts.
+static std::vector<int> expand_images(Engine& e, const std::vector<int>& ids, std::vector<ImageIn>& imgs) {
+  std::vector<int> out;
+  size_t k = 0;
+  for (int t : ids) {
+    if (t != e.image_token()) { out.push_back(t); continue; }
+    if (k < imgs.size()) { imgs[k].at = (int)out.size(); out.insert(out.end(), e.image_tokens(imgs[k]), t); }
+    ++k;
+  }
+  if (k != imgs.size()) die("--image: %zu images, but the ids hold %zu image tokens (%d)", imgs.size(), k, e.image_token());
+  return out;
+}
+
 int main(int argc, char** argv) {
-  if (argc > 1 && std::string(argv[1]) == "serve") return serve_main(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "serve") {
+    if (const ModelUnit* u = model_unit_for(argc, argv)) return u->cli(argc, argv);  // another model's engine
+    return serve_main(argc, argv);
+  }
 #ifndef ERYTH_NO_SERVER
   {
     std::string a = argc > 1 ? argv[1] : "help";
-    if (a == "server" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
+    if (a == "server" || a == "report" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
       return eryth_server_main(argc, argv);
   }
 #endif
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
+  if (argc > 1 && std::string(argv[1]) == "selftest-vision") return selftest_vision(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
   if (argc > 1 && std::string(argv[1]) == "selftest-dist") return selftest_dist();
   if (argc > 1 && std::string(argv[1]) == "selftest-nan") return selftest_nan(argc > 2 ? argv[2] : nullptr);
@@ -94,9 +133,9 @@ int main(int argc, char** argv) {
       printf("%s\n", info_json(in).c_str());
       return 0;
     }
-    if (what != "generate") die("selftest-serve info NAME | generate LINE");
+    if (what != "generate" && what != "generate-glimmer") die("selftest-serve info NAME | generate[-glimmer] LINE");
     ServeReq q(argv[3]);  // LINE: the fields a generate request carries, or the request's error
-    GenReq g = gen_req(q);
+    GenReq g = gen_req(q, what == "generate" ? NTMAX - 1 : Glimmer::NTMAX - 1);  // each engine's dflash range
     if (!q.bad.empty()) { printf("{\"ok\": false, \"error\": %s}\n", jstr(q.bad).c_str()); return 1; }
     printf("{\"ok\": true, \"temperature\": %.9g, \"top_p\": %.9g, \"min_p\": %.9g, \"top_k\": %d, \"seed\": %lld, "
            "\"max_tokens\": %d, \"spec\": %d, \"mtp\": %d, \"dflash\": %d, \"draft\": %s, \"stream\": %s, \"stop_ids\": %s}\n",
@@ -128,6 +167,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "selftest-drafters") return selftest_drafters(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "presets") return presets_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-presets") return selftest_presets();
+  if (const ModelUnit* u = model_unit_for(argc, argv)) return u->cli(argc, argv);  // another model's engine
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;
@@ -139,11 +179,21 @@ int main(int argc, char** argv) {
     std::string tf_path, tf_out;  // --tf: teacher-force these ids after the prompt, logits of every row to --tf-out
     int gen = 128, spec = 0, nsg = 0, warmup = 1024, mtpk = 0, vbench = 0;
     bool bw = false, quiet = false, prof = false, nonax = false;
+    std::vector<std::string> image_files;
+    std::string dump_vision;
+    uint64_t image_max = 0;  // 0: the server's default
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       auto nx = [&]() { if (i + 1 >= argc) die("missing value for %s", a.c_str()); return std::string(argv[++i]); };
       if (a == "--model") model = nx();
       else if (a == "--ids") ids_path = nx();
+      else if (a == "--image") image_files.push_back(nx());
+      else if (a == "--image-max-pixels") {
+        long long x; JV v; v.t = JV::NUM; v.s = nx();
+        if (!v.is_int(65536, 16777216, &x)) die("--image-max-pixels must be an integer in [65536, 16777216]");
+        image_max = (uint64_t)x;
+      }
+      else if (a == "--dump-vision") dump_vision = nx();
       else if (a == "--gen") gen = atoi(nx().c_str());
       else if (a == "--preset") rq.preset = nx();
       else if (a == "--spec") { rq.spec = atoi(nx().c_str()); if (rq.spec < 0) die("--spec and --mtp must be >= 0"); }
@@ -193,10 +243,11 @@ int main(int argc, char** argv) {
       else die("unknown arg %s", a.c_str());
     }
     if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--preset fastest|balanced|max-context|exact|none]\n"
+                           "  [--image FILE]... (one per image token in the ids) [--image-max-pixels N] [--dump-vision DIR]\n"
                            "  flags that override the preset: [--ctx N|auto] [--kv 8|16] [--spec K] [--mtp K] [--mtp-weights FILE|off]\n"
                            "  [--dflash DIR|off [--df K] [--draft auto]] [--nsg N] [--out FILE] [--dump-logits FILE]\n"
                            "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--exact-plain] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
-                           "  eryth presets [--model DIR] [--json] | eryth drafters --model DIR | eryth serve ... | eryth chip\n"
+                           "  eryth presets [--model DIR] [--json] | eryth drafters --model DIR | eryth serve ... | eryth chip | eryth report\n"
                            "  eryth tune --model DIR [autotune.py args]");
     rq.mtpw = mtpw; rq.dfdir = dfdir; rq.df = dfk; rq.draft_auto = dfauto; rq.draft_test = !draft_test.empty();
     rq.plain = !fastx; rq.rsplit = fastrs; rq.puniq = fastpu; rq.nonax = nonax;
@@ -222,6 +273,7 @@ int main(int argc, char** argv) {
       die("--dump-logits records plain decoding only: drop --mtp K, --df K and --draft auto (drafter weights may stay)");
     if (!dump_logits.empty() && (prof || vbench > 0 || !tf_path.empty()))
       die("--dump-logits records a decode run: not with --profile, --verify-bench or --tf");
+    std::vector<ImageIn> imgs = load_images(model, image_files, image_max);
     apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
     Engine e;
     e.kvbits = kv;
@@ -271,7 +323,24 @@ int main(int argc, char** argv) {
     if (e.fhead) e.fhead_build();
     if (bw) { bw_test(e); if (ids_path.empty()) return 0; }
     preset_log(ps, e.maxctx);
+    if (!imgs.empty() && !e.vision_error().empty()) die("--image: %s", e.vision_error().c_str());
+    if (!dump_vision.empty()) {  // the features of each --image, as merged into the prompt: DIR/NAME.bin, bf16 [tokens, hidden]
+      if (imgs.empty()) die("--dump-vision needs --image FILE");
+      e.vision_compile();
+      for (size_t i = 0; i < imgs.size(); ++i) {
+        const int n = e.image_tokens(imgs[i]);
+        id<MTLBuffer> b = e.mk((size_t)n * e.S.HID * 2, true);
+        const double t = now_s();
+        @autoreleasepool { e.vision_run(imgs[i], b, 0); }
+        fprintf(stderr, "[eryth] %s: %dx%d, %d tokens, %.0f ms\n", image_files[i].c_str(), imgs[i].w, imgs[i].h, n, (now_s() - t) * 1e3);
+        const std::string p = dump_vision + "/" + image_files[i].substr(image_files[i].find_last_of('/') + 1) + ".bin";
+        FILE* f = fopen(p.c_str(), "wb");
+        if (!f || fwrite(b.contents, 1, b.length, f) != b.length || fclose(f)) die("--dump-vision %s: %s", p.c_str(), strerror(errno));
+      }
+      if (ids_path.empty()) return 0;
+    }
     std::vector<int> prompt = read_ids(ids_path, e.S.VOCAB);
+    if (!imgs.empty()) prompt = expand_images(e, prompt, imgs);
     if ((long)prompt.size() + gen + 8 > e.maxctx) die("prompt %zu + gen %d exceeds the context %d", prompt.size(), gen, e.maxctx);
     if (spec > 3) die("--spec max 3 (verify passes of up to 4 tokens)");
     const std::vector<int> eos = e.S.stop_ids;
@@ -316,6 +385,12 @@ int main(int argc, char** argv) {
       e.reset();
       if (!quiet) fprintf(stderr, "[eryth] warm-up prefill %zu tokens %.2fs\n", w.size(), now_s() - tw0);
     }
+    if (!imgs.empty()) {
+      double ms = 0;
+      if (const std::string err = e.add_images(prompt, imgs, &ms); !err.empty()) die("--image: %s", err.c_str());
+      e.prefill_mode = 2;  // the features are merged in the batched path only
+      fprintf(stderr, "[eryth] %zu images through the vision tower in %.3fs\n", imgs.size(), ms / 1e3);
+    }
     std::string prefill_path = (e.prefill_mode == 2 || (e.prefill_mode == 0 && (int)prompt.size() >= e.PMIN)) &&
                                !e.dump_layers && e.probe_layer < 0 ? "batched" : "chunk8";
     double t0 = now_s();
@@ -352,6 +427,7 @@ int main(int argc, char** argv) {
     ps.draft = dfauto ? "auto" : mtpk > 0 ? "mtp" : e.df_k > 0 ? "dflash" : spec > 0 ? "lookup" : "none";
     ps.k = mtpk > 0 ? mtpk : e.df_k > 0 ? e.df_k : spec;
     int first = e.prefill(prompt, 0, fl != nullptr || mtpk > 0 || vbench > 0 || e.df_k > 0 || !tf_path.empty());
+    e.drop_features();
     double t1 = now_s();
     e.dump_layers = false;
     if (!dump_layers.empty()) {

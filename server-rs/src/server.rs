@@ -1,23 +1,24 @@
 //! OpenAI-compatible chat server for the eryth Metal engine (it replaced the Python server of eryth 0.1).
 //!
-//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /props, GET /health (503 until
-//! the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
+//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /props, GET /report
+//! (docs/report.md), GET /health (503 until the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
 //! (protocol v1; its `info` says "stream": true or "protocol" >= 1); with a protocol v0 engine the whole answer is
 //! sent as deltas at the end and the stream metrics (`ttft_ms`, `stream_per_second`) are null, `engine_streamed`
 //! false. The 200 and SSE headers go out with the first generated token (or the final reply), so an error before
 //! that is a plain JSON error with its status.
 //!
 //! The server owns the chat template, tokenization, reasoning/tool-call parsing and the prompt cache; the engine
-//! (docs/protocol.md) only sees token ids. Requests run one at a time, in arrival order, on one worker thread
-//! that owns the engine; HTTP runs on a single-threaded tokio runtime and hands each request to the worker over
+//! (docs/protocol.md) only sees token ids. Generation requests run one at a time, in arrival order, on one worker
+//! thread that owns the engine; HTTP runs on a single-threaded tokio runtime and hands each request to the worker over
 //! a channel, with a per-request reply channel (the seam for token streaming).
 //! Replies carry llama-server-style `timings` (prompt_n = tokens prefilled for this request, prompt_ms,
 //! predicted_n, predicted_ms, cache_n) measured by the engine around GPU work, plus server-side extras
 //! (render_ms, tokenize_ms, cache_ms, wall_ms, cache source).
 
-use crate::chat::{self, ChatFormat};
+use crate::args::{parse_args, Args, Parsed, USAGE};
+use crate::chat::{self, ChatFormat, Dialect};
 use crate::engine::{obj, Engine, EngineErr, PromptCache, Reply, Totals};
-use crate::py;
+use crate::{py, vision};
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
@@ -34,54 +35,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
-pub const USAGE: &str = "\
-usage: eryth server --model DIR [--preset fastest|balanced|max-context|exact|none] [--host HOST] [--port PORT]
-                    [--ctx N|auto] [--kv {8,16}] [--spec N | --mtp K] [--mtp-weights FILE|off] [--dflash DIR|off]
-                    [--exact-plain] [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--model-id ID]
-                    [--snapshots K] [--snapshot-gb GB] [--stats-log FILE] [--cache-generated] [--max-queue N]
-                    [--max-connections N] [--http-timeout S] [--keep-alive S] [--log-requests | --no-log-requests]
-
-OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
-POST /v1/chat/completions, GET /v1/models, GET /props (the preset and its settings), GET /health (503 until the
-engine has loaded).
-
-options:
-  --model DIR         model snapshot dir (chat_template.jinja, tokenizer.json, weights)
-  --preset NAME       engine settings in one word (README, Presets; `eryth presets` shows what each means on this
-                      Mac); default: the engine's, balanced. --ctx, --kv and the draft flags below override it
-  --engine CMD        engine command (shell words); 'serve --model M --ctx N' is appended.
-                      Default: this eryth binary
-  --engine-args ARGS  extra engine args after --ctx (shell words)
-  --engine-log FILE   append engine stderr here (default: our stderr)
-  --ctx N|auto        engine KV context in tokens, or auto (native 1M capped by the GPU working set; default)
-  --kv {8,16}         engine KV cache bits: 16 = bf16 (engine default), 8 = q8_0 (~42% fewer bytes/token)
-  --host HOST         default 127.0.0.1
-  --port PORT         default 8104
-  --model-id ID       id reported by /v1/models (default: the model dir name)
-  --snapshots K       prompt snapshots kept (newest K, default 4)
-  --snapshot-gb GB    also evict snapshots beyond this many GB (0 = off, default)
-  --spec N            prompt-lookup draft length passed to generate, up to 3 (0 = no drafts); replaces the preset's
-                      drafts
-  --mtp K             MTP speculative decoding: up to K (1-3) drafts per pass from the model's MTP head (0 = no
-                      drafts); replaces the preset's drafts. Greedy output is the plain greedy output, sampled
-                      output follows the model's distribution
-  --mtp-weights FILE  the MTP head for the engine, or off (default: found by the preset; `eryth drafters --model DIR`)
-  --dflash DIR        the DFlash drafter for the engine, or off (default: found by the preset)
-  --exact-plain       no drafting unless --mtp K (the exact preset, or no drafter loaded with another preset)
-  --stats-log FILE    append one JSON line per request (timings, cache) here
-  --cache-generated   also reuse the engine state holding a reply's generated tokens for the next turn
-                      (faster agent turns, but NOT exact: decode and prefill arithmetic differ, so the next
-                      answer can differ from a fresh engine's); default: exact caching, prompts only
-  --max-queue N       requests waiting beyond this get HTTP 503 (default 64)
-  --max-connections N connections beyond this get HTTP 503 (default 256)
-  --http-timeout S    close a connection that stalls this long while its request is read (or between requests), or
-                      while it should read our reply (default 60; waiting for the model does not count)
-  --keep-alive S      close a connection that has sent no new request for this long, or has not finished sending
-                      a request's headers in this long (default 300)
-  --log-requests      one status line per request on stderr (time, prompt, cache, prefill and decode speed,
-                      drafter acceptance, finish, clients that leave). Default: on when stderr is a terminal;
-  --no-log-requests   env ERYTH_LOG=0|1 decides when neither flag is given";
-
 /// request body bytes (a 1M-token prompt is ~4-8 MB of JSON)
 const MAX_BODY: usize = 64 << 20;
 /// bytes of all request bodies being read, queued or worked on together: beyond this, HTTP 503
@@ -94,222 +47,6 @@ const BODY_DEADLINE: u32 = 10;
 const RESTART_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 /// SSE deltas waiting for a client that does not read: beyond this, generation stops
 const MAX_BACKLOG: usize = 1 << 16;
-
-#[derive(Clone, Debug)]
-pub struct Args {
-    pub model: String,
-    pub engine: Option<String>,
-    pub engine_args: String,
-    pub engine_log: Option<String>,
-    pub ctx: String,
-    pub kv: Option<u32>,
-    pub host: String,
-    pub port: u16,
-    pub model_id: Option<String>,
-    pub snapshots: usize,
-    pub snapshot_gb: f64,
-    /// None: the engine's default (balanced)
-    pub preset: Option<String>,
-    /// drafts for every request; with neither set, the engine's preset picks the drafter
-    pub spec: Option<i64>,
-    pub mtp: Option<i64>,
-    pub mtp_weights: Option<String>,
-    pub dflash: Option<String>,
-    pub stats_log: Option<String>,
-    pub cache_generated: bool,
-    /// --exact-plain: the engine drafts only when asked (--mtp K)
-    pub exact_plain: bool,
-    pub max_queue: usize,
-    pub max_connections: usize,
-    pub http_timeout: f64,
-    /// --keep-alive: idle time between requests (and time for a request's headers) before a connection is closed
-    pub keep_alive: f64,
-    /// --log-requests / --no-log-requests (None: ERYTH_LOG, else whether stderr is a terminal)
-    pub log_requests: Option<bool>,
-    /// /test/* endpoints for server/tests (the Python tests read the server's internals through them)
-    pub test_hooks: bool,
-    /// JSON-lines access to the chat formatting for server/tests, no HTTP, no engine
-    pub harness: bool,
-}
-
-impl Args {
-    /// --spec or --mtp was given (0 included): the preset's drafter is not used
-    fn draft_flags(&self) -> bool {
-        self.spec.is_some() || self.mtp.is_some()
-    }
-
-    /// what the engine gets after --ctx
-    fn engine_flags(&self) -> Vec<String> {
-        let mut v = Vec::new();
-        let mut add = |f: &str, x: String| v.extend([f.to_string(), x]);
-        if let Some(p) = &self.preset {
-            add("--preset", p.clone());
-        }
-        // with draft flags, weights no request would use are not loaded
-        let off = |unused: bool| (self.draft_flags() && unused).then(|| "off".to_string());
-        if let Some(d) = self.dflash.clone().or_else(|| off(true)) {
-            add("--dflash", d);
-        }
-        if let Some(w) = self.mtp_weights.clone().or_else(|| off(self.mtp.unwrap_or(0) == 0)) {
-            add("--mtp-weights", w);
-        }
-        if let Some(k) = self.kv {
-            add("--kv", k.to_string());
-        }
-        if self.exact_plain {
-            v.push("--exact-plain".into());
-        }
-        v.extend(shlex::split(&self.engine_args).unwrap_or_default());
-        v
-    }
-}
-
-pub const PRESETS: [&str; 5] = ["fastest", "balanced", "max-context", "exact", "none"];
-
-pub enum Parsed {
-    Run(Box<Args>),
-    Help,
-}
-
-pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
-    let mut a = Args {
-        model: String::new(),
-        engine: None,
-        engine_args: String::new(),
-        engine_log: None,
-        ctx: "auto".into(),
-        kv: None,
-        host: "127.0.0.1".into(),
-        port: 8104,
-        model_id: None,
-        snapshots: 4,
-        snapshot_gb: 0.0,
-        preset: None,
-        spec: None,
-        mtp: None,
-        mtp_weights: None,
-        dflash: None,
-        stats_log: None,
-        cache_generated: false,
-        exact_plain: false,
-        max_queue: 64,
-        max_connections: 256,
-        http_timeout: 60.0,
-        keep_alive: 300.0,
-        log_requests: None,
-        test_hooks: false,
-        harness: false,
-    };
-    let mut have_model = false;
-    let mut i = 0;
-    while i < argv.len() {
-        let (flag, inline) = match argv[i].split_once('=') {
-            Some((f, v)) if argv[i].starts_with("--") => (f.to_string(), Some(v.to_string())),
-            _ => (argv[i].clone(), None),
-        };
-        let mut val = || -> Result<String, String> {
-            if let Some(v) = inline.clone() {
-                return Ok(v);
-            }
-            i += 1;
-            argv.get(i).cloned().ok_or_else(|| format!("argument {flag}: expected one argument"))
-        };
-        let bad = |f: &str, v: &str| format!("argument {f}: invalid value: {v:?}");
-        match flag.as_str() {
-            "-h" | "--help" => return Ok(Parsed::Help),
-            "--model" => {
-                a.model = val()?;
-                have_model = true;
-            }
-            "--engine" => a.engine = Some(val()?),
-            "--engine-args" => a.engine_args = val()?,
-            "--engine-log" => a.engine_log = Some(val()?),
-            "--ctx" => a.ctx = val()?,
-            "--kv" => {
-                let v = val()?;
-                a.kv = Some(match v.as_str() {
-                    "8" => 8,
-                    "16" => 16,
-                    _ => return Err(bad("--kv", &v)),
-                });
-            }
-            "--host" => a.host = val()?,
-            "--port" => {
-                let v = val()?;
-                a.port = v.parse().map_err(|_| bad("--port", &v))?;
-            }
-            "--model-id" => a.model_id = Some(val()?),
-            "--snapshots" => {
-                let v = val()?;
-                a.snapshots = v.parse().map_err(|_| bad("--snapshots", &v))?;
-            }
-            "--snapshot-gb" => {
-                let v = val()?;
-                a.snapshot_gb = v.parse().map_err(|_| bad("--snapshot-gb", &v))?;
-            }
-            "--preset" => {
-                let v = val()?;
-                if !PRESETS.contains(&v.as_str()) {
-                    return Err(format!("argument --preset: {v:?} is not one of {}", PRESETS.join(", ")));
-                }
-                a.preset = Some(v);
-            }
-            "--spec" => {
-                let v = val()?;
-                // the engine takes up to 3 and refuses every request with more
-                a.spec = Some(v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--spec", &v))?);
-            }
-            "--mtp" => {
-                let v = val()?;
-                a.mtp = Some(v.parse().ok().filter(|k| (0..=3).contains(k)).ok_or_else(|| bad("--mtp", &v))?);
-            }
-            "--dflash" => a.dflash = Some(val()?),
-            "--mtp-weights" => a.mtp_weights = Some(val()?),
-            "--stats-log" => a.stats_log = Some(val()?),
-            "--cache-generated" => a.cache_generated = true,
-            "--exact-plain" | "--no-fast-exact" => a.exact_plain = true,
-            "--max-queue" => {
-                let v = val()?;
-                a.max_queue = v.parse().map_err(|_| bad("--max-queue", &v))?;
-            }
-            "--max-connections" => {
-                let v = val()?;
-                a.max_connections =
-                    v.parse().ok().filter(|n| (1..=65536).contains(n)).ok_or_else(|| bad("--max-connections", &v))?;
-            }
-            "--http-timeout" => {
-                let v = val()?;
-                a.http_timeout =
-                    v.parse().ok().filter(|s| (0.1..=86400.0).contains(s)).ok_or_else(|| bad("--http-timeout", &v))?;
-            }
-            "--keep-alive" => {
-                let v = val()?;
-                a.keep_alive =
-                    v.parse().ok().filter(|s| (0.1..=86400.0).contains(s)).ok_or_else(|| bad("--keep-alive", &v))?;
-            }
-            "--log-requests" => a.log_requests = Some(true),
-            "--no-log-requests" => a.log_requests = Some(false),
-            "--test-hooks" => a.test_hooks = true,
-            "--harness" => a.harness = true,
-            f => return Err(format!("unrecognized arguments: {f}")),
-        }
-        i += 1;
-    }
-    if !have_model && !a.harness {
-        return Err("the following arguments are required: --model".into());
-    }
-    let (spec, mtp) = (a.spec.unwrap_or(0), a.mtp.unwrap_or(0));
-    if mtp > 0 && a.mtp_weights.is_none() && a.exact_plain {
-        return Err("argument --mtp: with --exact-plain, needs --mtp-weights FILE (eryth drafters --model DIR)".into());
-    }
-    if mtp > 0 && a.mtp_weights.as_deref() == Some("off") {
-        return Err("argument --mtp: needs the MTP head, and --mtp-weights is off".into());
-    }
-    if mtp > 0 && spec != 0 {
-        return Err("arguments --mtp and --spec are exclusive".into());
-    }
-    Ok(Parsed::Run(Box::new(a)))
-}
 
 pub fn log(s: &str) {
     let mut buf = [0u8; 16];
@@ -402,6 +139,8 @@ pub struct Status {
     pub totals: Totals,
     pub snapshots: usize,
     pub snapshot_bytes: u64,
+    /// the engine and the model's files take images
+    pub vision: bool,
 }
 
 pub struct Shared {
@@ -486,6 +225,9 @@ pub struct Worker {
     restarts: u64,
     stats_log: Option<std::fs::File>,
     last: Value,
+    /// how the model wants its images; None: no vision tower
+    vision: Option<vision::Config>,
+    images: vision::Cache,
     shared: Arc<Shared>,
     /// protocol v1 token events: from info ("stream", or "protocol" >= 1), None = not known yet
     engine_streams: Option<bool>,
@@ -547,10 +289,16 @@ impl Worker {
         s.info = Value::Object(self.info.clone());
         s.ctx = if self.info.is_empty() { None } else { Some(self.ctx) };
         s.restarts = self.restarts;
+        s.vision = self.takes_images();
         s.totals = self.cache.totals.clone();
         s.snapshots = self.cache.snaps.len();
         s.snapshot_bytes = self.cache.snapshot_bytes();
         self.shared.engine_pid.store(self.engine.pid().map(|p| p as i32).unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// The engine says it has the model's vision tower, and we know how to prepare images for it.
+    fn takes_images(&self) -> bool {
+        self.vision.is_some() && self.info.get("vision") == Some(&Value::Bool(true))
     }
 
     // ---- engine lifecycle ----
@@ -734,12 +482,27 @@ impl Worker {
         if body.get("tool_choice") == Some(&json!("none")) {
             tools = None; // the model sees no tools and no output becomes a tool call
         }
-        let kw = chat::template_kwargs(body).map_err(ReqErr::bad)?;
-        let norm = chat::normalize_messages(msgs).map_err(|e| ReqErr::bad(e.0))?;
+        let kw = chat::template_kwargs(body, self.fmt.dialect).map_err(ReqErr::bad)?;
+        let mut urls = vec![];
+        let norm = chat::normalize_messages(msgs, self.fmt.dialect, self.takes_images().then_some(&mut urls))
+            .map_err(|e| ReqErr::bad(e.0))?;
         let text = self.fmt.render(&Value::Array(norm), tools, true, &kw).map_err(|e| ReqErr::bad(e.0))?;
+        let text = match &self.vision {
+            Some(c) if !urls.is_empty() => c.mark(text),
+            _ => text,
+        };
         let t_render = Instant::now();
-        let prompt = self.fmt.encode(&text).map_err(ReqErr::internal)?;
+        let ids = self.fmt.encode(&text).map_err(ReqErr::internal)?;
         let t_tok = Instant::now();
+        let images = match &self.vision {
+            Some(c) if !urls.is_empty() => self.images.load(&urls, c, &gone).map_err(ReqErr::bad)?,
+            _ => vec![],
+        };
+        drop(urls);
+        let t_img = Instant::now();
+        let n_images = images.len();
+        let input = vision::Prompt::new(ids, images, self.vision.as_ref()).map_err(ReqErr::bad)?;
+        let prompt = &input.ids;
         if prompt.len() as i64 >= self.ctx {
             // llama-server's wording, so clients that detect context overflow there detect it here
             return Err(ReqErr {
@@ -764,20 +527,20 @@ impl Worker {
             gen_fields.insert("draft".into(), json!("preset"));
         }
 
-        let thinking = chat::thinking_on(&kw);
+        let (dl, thinking) = (self.fmt.dialect, chat::thinking_on(&kw, self.fmt.dialect));
         let is_stream = stream.is_some();
         let mut st = match stream {
-            Some(ctx) => Some(Stream::new(Some(ctx), thinking, tools, body.get("stop"))),
+            Some(ctx) => Some(Stream::new(Some(ctx), dl, thinking, tools, body.get("stop"))),
             // non-streaming with stop strings: stream from the engine anyway, to stop it at the stop string
             None if !stops.is_empty() && self.engine_streams != Some(false) => {
-                Some(Stream::new(None, thinking, tools, body.get("stop")))
+                Some(Stream::new(None, dl, thinking, tools, body.get("stop")))
             }
             None => None,
         };
         let mut result = None;
         for attempt in 0..2 {
             // an error, and whether the engine's state may be the cause: then start over from an empty one
-            let r = match self.cache.load(&mut self.engine, &prompt, &gone) {
+            let r = match self.cache.load(&mut self.engine, &input, &gone) {
                 Err(e) => Err((e, true)),
                 // gone during prefill: the live state is the part of the prompt that is in, as cached
                 Ok(None) => return Err(ReqErr::internal("ClientGone: gone during prefill")),
@@ -857,7 +620,7 @@ impl Worker {
             if let Some(j) = cut {
                 out_text.truncate(j);
                 // find the token that completed the stop string
-                let s = st.get_or_insert_with(|| Stream::new(None, thinking, tools, body.get("stop")));
+                let s = st.get_or_insert_with(|| Stream::new(None, dl, thinking, tools, body.get("stop")));
                 let rest = ids[s.n_ids.min(ids.len())..].to_vec();
                 s.add(&self.fmt, &rest, false);
                 if let Some(e) = s.err.take() {
@@ -866,7 +629,7 @@ impl Worker {
                 n_emitted = s.n_emitted;
             }
             let finished = engine_stop || cut.is_some();
-            let p = chat::parse_output(&out_text, thinking, tools, finished);
+            let p = chat::parse_output(dl, &out_text, thinking, tools, finished);
             (out_text, p, cut.is_some())
         } else {
             let s = st.as_mut().unwrap();
@@ -908,6 +671,14 @@ impl Worker {
         });
         let mut timings = timings;
         let t = timings.as_object_mut().unwrap();
+        if n_images > 0 {
+            // images in the prompt and their tokens; those not cached: how many went through the tower, and its time
+            t.insert("image_n".into(), json!(n_images));
+            t.insert("image_tokens".into(), json!(input.images.iter().map(|(s, e, _)| e - s).sum::<usize>()));
+            t.insert("image_decode_ms".into(), json!(round1((t_img - t_tok).as_secs_f64() * 1000.0)));
+            t.insert("image_encoded_n".into(), json!(load.image_n));
+            t.insert("image_encode_ms".into(), json!(round1(load.image_ms)));
+        }
         let draft = gen.get("draft").and_then(|v| v.as_str()); // what drafted: mtp, dflash, lookup or none
         if let Some(d) = draft {
             t.insert("draft".into(), json!(d));
@@ -1109,12 +880,12 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(ctx: Option<StreamCtx>, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
+    fn new(ctx: Option<StreamCtx>, d: Dialect, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
         Stream {
             ctx,
             stop_ids: vec![],
             dec: Default::default(),
-            parser: chat::StreamParser::new(thinking, tools, stop),
+            parser: chat::StreamParser::new(d, thinking, tools, stop),
             id: format!("chatcmpl-{}", chat::random_hex(12)),
             created: now_s() as i64,
             text: String::new(),
@@ -1137,9 +908,9 @@ impl Stream {
     /// Before a retry (nothing was sent): forget what the failed attempt saw.
     fn reset(&mut self) {
         let ctx = self.ctx.take();
-        let (thinking, tools, stop) = (self.thinking, self.tools.take(), self.stop.take());
+        let (d, thinking, tools, stop) = (self.parser.dialect, self.thinking, self.tools.take(), self.stop.take());
         let (id, created) = (std::mem::take(&mut self.id), self.created);
-        *self = Stream::new(ctx, thinking, tools.as_ref(), stop.as_ref());
+        *self = Stream::new(ctx, d, thinking, tools.as_ref(), stop.as_ref());
         self.id = id;
         self.created = created;
     }
@@ -1475,6 +1246,8 @@ struct Http {
     keep_alive: Duration,
     /// BODY_BUDGET in steps of BODY_STEP
     budget: Arc<Semaphore>,
+    /// GET /report: the engine command (without `serve`) and the model dir
+    report: (Vec<String>, PathBuf),
 }
 
 impl Http {
@@ -1631,8 +1404,22 @@ impl Http {
                                 "default_generation_settings": {"n_ctx": s.ctx},
                                 "preset": info("preset"), "settings": info("settings"), "bits": info("bits"),
                                 "kv_bits": info("kv_bits"), "mtp": info("mtp"), "dflash": info("dflash"),
-                                "draft_default": draft}),
+                                "draft_default": draft, "modalities": {"vision": s.vision, "audio": false}}),
                     )
+                }
+                "/report" => {
+                    // docs/report.md: the report without the sweep, plus the preset and settings this server runs
+                    let st = {
+                        let s = self.shared.status.lock().unwrap();
+                        let info = |k: &str| s.info.get(k).cloned().unwrap_or(Value::Null);
+                        json!({"preset": info("preset").as_str(), "settings": info("settings").as_object(),
+                               "ctx": s.ctx, "ready": s.ready})
+                    };
+                    let (engine, model) = self.report.clone();
+                    match tokio::task::spawn_blocking(move || crate::report::server_report(&engine, &model, st)).await {
+                        Ok((code, v)) => send_json(code, &v),
+                        Err(e) => send_error(&ReqErr::internal(format!("report: {e}"))),
+                    }
                 }
                 "/test/last" | "/test/state" if self.test_hooks => {
                     send_json(200, &self.hook(&path[6..], Map::new()).await)
@@ -1677,6 +1464,11 @@ impl Http {
         if let Err(e) = check(&body, &self.gen_config, self.spec, self.mtp) {
             return refuse(&e);
         }
+        if self.shared.status.lock().unwrap().vision {
+            if let Err(e) = vision::check(body.get("messages")) {
+                return refuse(&ReqErr::bad(e));
+            }
+        }
         let stream = body.get("stream").map(py::truthy).unwrap_or(false);
         let include_usage =
             body.get("stream_options").and_then(|o| o.get("include_usage")).map(py::truthy).unwrap_or(false);
@@ -1699,7 +1491,7 @@ impl Http {
     }
 }
 
-fn default_engine(self_is_engine: bool) -> Vec<String> {
+pub(crate) fn default_engine(self_is_engine: bool) -> Vec<String> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("eryth"));
     if self_is_engine {
         return vec![exe.to_string_lossy().into_owned()];
@@ -1723,6 +1515,9 @@ fn kill_engine_group(shared: &Shared) {
 
 /// `eryth server ...`: returns the process exit code.
 pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
+    if argv.first().is_some_and(|a| a == "--image-helper") {
+        return vision::helper_main(&argv[1..]);
+    }
     let a = match parse_args(argv) {
         Ok(Parsed::Help) => {
             println!("{USAGE}");
@@ -1760,6 +1555,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         },
         None => default_engine(self_is_engine),
     };
+    let report = (cmd.clone(), std::fs::canonicalize(&a.model).unwrap_or_else(|_| PathBuf::from(&a.model)));
     let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), a.engine_flags());
     let stats_log = match &a.stats_log {
         Some(p) => match std::fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -1788,6 +1584,10 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let snapshot_bytes = (a.snapshot_gb * 1e9) as u64;
     let gen_config = fmt.gen_config.clone();
+    if let Some(p) = a.test_hooks.then(|| std::env::var_os("ERYTH_TEST_IMAGE_HELPER")).flatten().filter(|p| !p.is_empty()) {
+        let _ = vision::TEST_HELPER.set(p.into());
+    }
+    let vision = vision::Config::load(Path::new(&a.model), a.image_max_pixels);
     let worker = Worker {
         cache: PromptCache::new(a.snapshots, snapshot_bytes, a.cache_generated),
         a: a.clone(),
@@ -1799,6 +1599,8 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         restarts: 0,
         stats_log,
         last: Value::Null,
+        vision,
+        images: Default::default(),
         shared: shared.clone(),
         engine_streams: None,
         n_req: 0,
@@ -1834,6 +1636,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
             timeout: Duration::from_secs_f64(a.http_timeout),
             keep_alive: Duration::from_secs_f64(a.keep_alive),
             budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
+            report,
         });
         let slots = Arc::new(Semaphore::new(a.max_connections));
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
@@ -1879,88 +1682,5 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_lines_follow_flag_then_env_then_terminal() {
-        assert!(status_wanted(None, None, true));
-        assert!(!status_wanted(None, None, false));
-        assert!(!status_wanted(None, Some("0"), true));
-        assert!(status_wanted(None, Some("1"), false));
-        assert!(!status_wanted(None, Some("off"), true));
-        assert!(status_wanted(None, Some(""), true)); // empty: unset
-        assert!(status_wanted(Some(true), Some("0"), false));
-        assert!(!status_wanted(Some(false), Some("1"), true));
-    }
-
-    #[test]
-    fn request_line_format() {
-        let resp = json!({"usage": {"prompt_tokens": 16384}, "choices": [{"finish_reason": "stop"}],
-            "timings": {"cache_n": 16000, "prompt_n": 384, "prompt_per_second": 2803.4, "predicted_n": 128,
-                        "predicted_per_second": 208.24, "draft_n": 100, "draft_n_accepted": 71, "wall_ms": 4213.0}});
-        assert_eq!(
-            request_line(12, &resp, "mtp2"),
-            "#12 prompt 16384 (cache 16000) prefill 2803 t/s · decode 128 @ 208.2 t/s · mtp2 acc 0.71 · stop · 4.2 s"
-        );
-        // fully cached, no drafting, stopped because the client left
-        let resp = json!({"usage": {"prompt_tokens": 39}, "choices": [{"finish_reason": "length"}],
-            "timings": {"cache_n": 39, "prompt_n": 0, "predicted_n": 7, "predicted_per_second": 50.0,
-                        "cancelled": "client", "wall_ms": 150.0}});
-        assert_eq!(request_line(3, &resp, ""), "#3 prompt 39 (cache 39) · decode 7 @ 50.0 t/s · client gone · 0.1 s");
-    }
-
-    struct Fake {
-        up: bool,
-        tries: usize,
-        works: bool,
-    }
-    impl EngineUp for Fake {
-        fn up(&self) -> bool {
-            self.up
-        }
-        fn restart(&mut self) -> Result<(), String> {
-            self.tries += 1;
-            self.up = self.works;
-            if self.works { Ok(()) } else { Err("no".into()) }
-        }
-    }
-    const PAUSES: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
-
-    #[test]
-    fn a_due_restart_comes_before_queued_jobs() {
-        let (tx, rx) = mpsc::channel();
-        for i in 0..100 {
-            tx.send(i).unwrap();
-        }
-        let mut e = Fake { up: false, tries: 0, works: true };
-        let mut retry = Some((Instant::now() - Duration::from_millis(1), PAUSES.0));
-        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(0));
-        assert_eq!((e.tries, e.up, retry), (1, true, None));
-    }
-
-    #[test]
-    fn jobs_are_taken_until_the_restart_is_due() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(7).unwrap();
-        let mut e = Fake { up: false, tries: 0, works: true };
-        let mut retry = None;
-        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(7));
-        assert_eq!(e.tries, 0);
-    }
-
-    #[test]
-    fn a_failed_restart_waits_twice_as_long() {
-        let (tx, rx) = mpsc::channel();
-        for i in 0..3 {
-            tx.send(i).unwrap();
-        }
-        let mut e = Fake { up: false, tries: 0, works: false };
-        let mut retry = Some((Instant::now() - Duration::from_millis(1), Duration::from_secs(40)));
-        assert_eq!(next_job_with(&mut e, &rx, &mut retry, PAUSES), Some(0));
-        assert_eq!(e.tries, 1);
-        let (due, pause) = retry.unwrap();
-        assert_eq!(pause, PAUSES.1);
-        assert!(due > Instant::now() + Duration::from_secs(50));
-    }
-}
+#[path = "server_tests.rs"]
+mod tests;

@@ -17,9 +17,16 @@ if ! awk -v t="$MACOSX_DEPLOYMENT_TARGET" -v m="$MIN" 'BEGIN { split(t, a, ".");
   exit 1
 fi
 mkdir -p build
-# one kernel source: kernels.metal, then the prefill kernels for GPUs without tensor ops (kernels_sg.metal)
-cat src/kernels.metal src/kernels_sg.metal > build/kernels.metal
+# one kernel source: kernels.metal, then the prefill kernels for GPUs without tensor ops (kernels_sg.metal) and the
+# rotary-position ones (kernels_rope.metal); the vision tower's is its own
+cat src/kernels.metal src/kernels_sg.metal src/kernels_rope.metal > build/kernels.metal
 xxd -i -n kernels_metal build/kernels.metal > build/kernels_src.h
+xxd -i -n kernels_vision_metal src/kernels_vision.metal > build/kernels_vision_src.h
+# Muse Glimmer's kernels: their own source (src/glimmer*.mm)
+cat src/kernels_glimmer.metal src/kernels_glimmer_draft.metal > build/kernels_glimmer.metal  # + its DFlash drafter
+cat src/kernels_vision.metal src/kernels_glimmer_vision.metal > build/kernels_glimmer_vision.metal  # its vision tower
+xxd -i -n kernels_glimmer_vision_metal build/kernels_glimmer_vision.metal > build/kernels_glimmer_vision_src.h
+xxd -i -n kernels_glimmer_metal build/kernels_glimmer.metal > build/kernels_glimmer_src.h
 server=(-DERYTH_NO_SERVER)
 if [ "${ERYTH_NO_SERVER:-0}" = 1 ]; then
   echo "build.sh: WARNING: ERYTH_NO_SERVER=1: building the engine only, without 'eryth server' (not for release)" >&2
@@ -46,7 +53,22 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
         -o build/k$b-kv$1-bk$2.air
     done
   done
-  echo "offline kernel check passed (MODEL_BITS 4/8 x KV8/BK8 0/0, 1/1, 1/0)"
+  # 4-bit weights with 8-bit router and shared-expert gates (mlx-lm's mixed conversions)
+  xcrun metal -std=metal3.2 "${shape[@]}" -DMODEL_BITS=4 -DGATE_BITS=8 -DKV8=0 -DBK8=0 -DNSG=2 -c build/kernels.metal \
+    -o build/k4-g8.air
+  echo "offline kernel check passed (MODEL_BITS 4/8 x KV8/BK8 0/0, 1/1, 1/0; 4-bit with 8-bit gates)"
+  # what the engine compiles when the first image arrives: the vision tower, and the kernels with positions on 3 axes
+  xcrun metal -std=metal3.2 "${shape[@]}" -DVH=1152 -DVHEADS=16 -DVD=72 -DSSQS=512 -c src/kernels_vision.metal -o build/kv.air
+  for kv in "0 0" "1 1" "1 0"; do
+    set -- $kv
+    xcrun metal -std=metal3.2 "${shape[@]}" -DMODEL_BITS=4 -DKV8=$1 -DBK8=$2 -DMROPE=1 -DNAXONLY=1 -c build/kernels.metal \
+      -o build/kr-kv$1-bk$2.air
+  done
+  echo "offline vision kernel check passed"
+  xcrun metal -std=metal3.2 -c build/kernels_glimmer.metal -o build/kglimmer.air  # default macros: Muse Glimmer 1.5 30B
+  xcrun metal -std=metal3.2 -DVH=1536 -DVHEADS=16 -DVD=96 -DVEPS=1e-5f -DHID=6656 -DEPS=1e-5f -DNHC=1 -DSSQS=26 \
+    -c build/kernels_glimmer_vision.metal -o build/kgv.air
+  echo "offline Muse Glimmer kernel check passed"
   # the tensor-op matmul library (M5 and later: the engine builds it at Metal 4.0 when the GPU has neural
   # accelerators), when this SDK knows Metal 4
   if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then
@@ -54,6 +76,8 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
       xcrun metal -std=metal4.0 "${shape[@]}" -DMODEL_BITS=$b -DNAX=1 -DNAXONLY=1 -DNSG=2 -c build/kernels.metal \
         -o build/kn$b.air
     done
+    xcrun metal -std=metal4.0 "${shape[@]}" -DMODEL_BITS=4 -DGATE_BITS=8 -DNAX=1 -DNAXONLY=1 -DNSG=2 -c build/kernels.metal \
+      -o build/kn4-g8.air
     echo "offline tensor-op kernel check passed (Metal 4.0, MODEL_BITS 4/8)"
   else
     echo "skipped the offline tensor-op kernel check (this SDK has no Metal 4.0)"

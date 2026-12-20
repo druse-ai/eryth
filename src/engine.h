@@ -4,6 +4,8 @@
 #include "common.h"
 #include "json.h"
 #include "shape.h"
+#include "vision.h"
+#include <memory>
 #include "store.h"
 
 // ------------------------------------------------------------------ engine
@@ -23,15 +25,18 @@ struct Layer {
   bool router_dense;
   id<MTLBuffer> rd_buf; size_t rd_off = 0;
   QMat router_q, sgate, eg, eu, ed, sg_, su, sd;
+  bool gate_alt = false;  // router and shared-expert gates at gate_bits, not the model's bits
 };
 
 struct Engine {
+  std::string model_dir;
   Shape S;  // the model's shapes (config.json), set in init before any weight is read
   id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib;
   Store st;
   bool vlm = false;  // mlx-vlm key layout
   std::string pre;   // "model." or "language_model.model."
   int bits = 4, nsg = 2, maxctx = 32768;
+  int gate_bits = 0;  // the gates' bit width where a snapshot keeps them wider than the model's (0: none do)
   std::vector<Layer> L;
   QMat embed, lmhead, mix_down, mix_up; size_t mix_norm = 0;
   // PLE
@@ -168,6 +173,7 @@ struct Engine {
     std::vector<int> toks;
     std::vector<float> nextlog;
     id<MTLBuffer> rec, kv;      // rec: delta states + delta conv + PLE conv; kv: private KV for [s, n)
+    std::vector<ImgSpan> imgs;  // the images in toks
     uint64_t used = 0;          // last created/restored (eviction order: least recently used first)
   };
   std::vector<Snap> snaps;
@@ -211,6 +217,30 @@ struct Engine {
   // the snapshot's size in bytes, or 0 if it does not fit in the memory budget even after evicting all others
   size_t take_snapshot(const std::string& name);
   void restore_snapshot(Snap& x0);
+
+  // ------------------------------------------------------------ images (vision.mm, docs/vision.md)
+  std::shared_ptr<Vision> vis;  // the tower; its kernels are compiled for the first image
+  std::string vis_err; bool vis_checked = false;
+  NSDictionary* kernel_macros = nil;  // what compile() built the kernels with
+  std::map<std::string, id<MTLComputePipelineState>> P3;  // the kernels that use positions, with 3 axes
+  std::vector<ImgSpan> live_imgs;     // the images in the live state
+  id<MTLBuffer> rope_tab = nil;       // positions of its first rope_nd[0] tokens; nil: no images, text kernels
+  int rope_nd[2] = {0, 0};            // later tokens: index + rope_nd[1]
+  id<MTLBuffer> img_feat = nil, img_rows = nil;  // features for the prefill in progress, and a chunk's rows in them
+  std::vector<int> img_at;            // feature row of token img_pos0 + i of that prefill, -1: text
+  int img_pos0 = 0;
+  const std::string& vision_error();  // "": this model takes images, else why not
+  int image_token();
+  int image_tokens(const ImageIn& im);
+  void vision_compile();
+  void vision_run(const ImageIn& im, id<MTLBuffer> out, int out_row);
+  // Before a batched prefill of ids at n_tokens: run its images through the tower and add them to the live state.
+  // Returns "" or why they were refused (the state is then unchanged). drop_features() after the prefill.
+  std::string add_images(const std::vector<int>& ids, const std::vector<ImageIn>& imgs, double* ms);
+  void drop_features();
+  void set_positions();  // rope_tab from live_imgs
+  std::string rope_kernel(const std::string& k, int i);
+  void merge_images(int C, int pos0);
 
   // ------------------------------------------------------------ encoding helpers
   id<MTLComputeCommandEncoder> enc;
@@ -443,6 +473,9 @@ struct Engine {
   // probability min(1, p(d) / q(d)); otherwise draw the replacement from max(0, p - q), renormalised. The emitted token
   // is then distributed exactly as p. qv is q as a dense probability vector.
   static bool spec_accept(const Dist& p, const std::vector<double>& qv, int d, std::mt19937_64& rng, int* repl);
+  // spec_accept with q given sparsely: nq (token, probability) pairs, zero elsewhere (Muse Glimmer's drafter)
+  static bool spec_accept_sparse(const Dist& p, const int* qidx, const float* qp, int nq, int d, std::mt19937_64& rng,
+                                 int* repl);
   static std::vector<double> dense(const Dist& d, int vocab);
 
   // serve-mode streaming (docs/protocol.md, generate "stream"): when set, live_generate hands over tokens as they become

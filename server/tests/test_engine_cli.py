@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from backend import BIN
+from test_drafters import glimmer_config
 
 
 def run(*args, env=None, timeout=60):
@@ -333,6 +334,13 @@ class TestServeRequests(unittest.TestCase):
                               "stream": False, "stop_ids": []})
         self.assertEqual(self.generate({"temperature": -1})[0], 1)
 
+    def test_dflash_range_per_engine(self):
+        # Qwen4 drafts at most 7 per pass, Muse Glimmer 15
+        for what, top in (("generate", 7), ("generate-glimmer", 15)):
+            for v, ok in ((top, True), (top + 1, False)):
+                r = run("selftest-serve", what, json.dumps({"cmd": "generate", "dflash": v}))
+                self.assertEqual((r.returncode == 0, json.loads(r.stdout)["ok"]), (ok, ok), (what, v, r))
+
     def test_info_with_a_long_model_name(self):
         for name in ("m" * 600, 'a "quoted" \\ name \u00e9 ' * 40):
             r = run("selftest-serve", "info", name)
@@ -396,3 +404,30 @@ class TestServeStatusLines(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGlimmerOptions(unittest.TestCase):
+    """The Muse Glimmer CLI's checks that run before any weights load (a config.json alone)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.model = Path(self.tmp.name) / "glimmer"
+        self.model.mkdir()
+        (self.model / "config.json").write_text(json.dumps(glimmer_config()))
+        self.ids = Path(self.tmp.name) / "ids.txt"
+
+    def test_malformed_ids_are_refused(self):
+        # a lone "-" once looped forever; words were skipped as separators
+        for text in ("1 - 2", "1 2 x 3", "1;2", "-", "5 -1"):
+            self.ids.write_text(text)
+            r = run("--model", self.model, "--ids", self.ids, timeout=20)
+            self.assertEqual(r.returncode, 1, (text, r))
+            self.assertTrue("malformed" in r.stderr or "outside the vocabulary" in r.stderr, (text, r.stderr))
+
+    def test_drafting_refuses_prefill_at(self):
+        # --prefill-at with a drafter once wrote drafter features past the end of their buffer
+        self.ids.write_text("1 2 3, 4\n5")
+        r = run("--model", self.model, "--ids", self.ids, "--dflash", self.tmp.name, "--prefill-at", "3000")
+        self.assertEqual(r.returncode, 1, r)
+        self.assertIn("drafting refuses", r.stderr)

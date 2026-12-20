@@ -135,7 +135,7 @@ size_t Engine::take_snapshot(const std::string& name) {
   const size_t need = rec_bytes() + nextlog.size() * 4 + live_toks.size() * 4;
   while (!fits(need)) if (!evict_lru(nullptr)) return 0;
   Snap s;
-  s.name = name; s.n = s.s = n_tokens; s.toks = live_toks; s.nextlog = nextlog; s.used = ++snap_tick;
+  s.name = name; s.n = s.s = n_tokens; s.toks = live_toks; s.imgs = live_imgs; s.nextlog = nextlog; s.used = ++snap_tick;
   s.rec = mk(rec_bytes());
   id<MTLCommandBuffer> cb = [queue commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -161,6 +161,7 @@ void Engine::restore_snapshot(Snap& x0) {
   pending_commit = 0;
   mtp_pend = has_mtp && x.n > 0 ? 1 : 0;
   n_tokens = x.n; live_toks = x.toks; nextlog = x.nextlog;
+  live_imgs = x.imgs; set_positions();
   if (!live_toks.empty()) memcpy(hist.contents, live_toks.data(), live_toks.size() * 4);
 }
 
