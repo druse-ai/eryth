@@ -715,8 +715,30 @@ mod tests {
     }
 
     #[test]
+    fn grid_resize_matches_the_reference() {
+        // transformers' MuseGlimmerImageProcessor (tools/glimmer_vision_ref.py sizes) as (w, h)
+        let r = |w, h| grid_resize(w, h, 28, 4096 * 784);
+        assert_eq!(r(640, 480), Ok((644, 476)));
+        assert_eq!(r(3000, 2250), Ok((2044, 1540))); // 73 x 55 tokens
+        assert_eq!(r(10, 300), Ok((28, 308)));
+        assert_eq!(r(500, 500), Ok((504, 504))); // 17 x 17 and 18 x 18 are as near: the larger one
+        assert_eq!(r(5, 5), Ok((28, 28)));
+        assert!(r(5000, 5000).unwrap().0 <= 64 * 28);
+        assert!(r(2010, 10).is_err());
+        assert!(r(0, 10).is_err());
+    }
+
+    #[test]
+    fn glimmer_marks_its_images() {
+        let c = Config { prep: Prep::Glimmer, pad: 9, factor: 28, min_pixels: 784, max_pixels: 784 };
+        assert_eq!(c.mark("a<|patch|>b<|patch|>".into()),
+                   "a<|image_start|><|patch|><|image_end|>b<|image_start|><|patch|><|image_end|>");
+        assert_eq!(Config { prep: Prep::Qwen, ..c }.mark("a<|patch|>".into()), "a<|patch|>");
+    }
+
+    #[test]
     fn prompts_expand_and_split_at_images() {
-        let c = Config { pad: 9, factor: 32, min_pixels: 1, max_pixels: 1 << 20 };
+        let c = Config { prep: Prep::Qwen, pad: 9, factor: 32, min_pixels: 1, max_pixels: 1 << 20 };
         let (a, b) = (image(64, 64, 1), image(64, 64, 2));
         let p = Prompt::new(vec![1, 9, 2, 9, 3], vec![a.clone(), b], Some(&c)).unwrap();
         assert_eq!(p.ids, [1, 9, 9, 9, 9, 2, 9, 9, 9, 9, 3]);

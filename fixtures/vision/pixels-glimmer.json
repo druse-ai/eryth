@@ -1,0 +1,16 @@
+{
+  "alpha.png": [84, 84, "dd6f386f3d436ac35c196f55e1fb0bd69ffc5f310de5fa2d4bfd61c363026fef"],
+  "chart.png": [1008, 700, "2e703fe27b6c1affe0fc0c68dd27b00ebbd53c4fd9ca3f61f12b4022f8ff3551"],
+  "gray.png": [112, 84, "346d1d9cce3f652a29d5af0b2f2c9e578314e4d831ea755f7b091d72bd06254b"],
+  "large.png": [2044, 1540, "f9881d4c953782562dc6cdbbc7f4266382a8cd33dbd19bdc820950e61f44b090"],
+  "noise.png": [84, 112, "60cca367174d12647681c07602afab5aad797ceab035beb093b32cf02c1e1a5d"],
+  "palette.png": [336, 252, "2ede9fb410664dbf08d391bbc44a93972ffe5f4608622d237aa716180b8fbd2c"],
+  "shapes.png": [644, 476, "439ececf0fabbd532878198ba3522d097b89400e4db6cdc430f3ce456f8744b0"],
+  "text.png": [812, 308, "ae87771beeb075c7c1d325755280a0edaa324efe05bdf5f5ab4abe56d89331b6"],
+  "thin.png": [28, 420, "79b7b9ee9d365026f007eb4c3a691b20790ab0cc578c0f15b88d4a39da05e313"],
+  "photo.jpg": [644, 476, "64e2b6e8bdad045f66a964516757a3324341e9201cafe604aae74809d93ba139"],
+  "rotated.jpg": [812, 308, "cb0a65aef89b35aab47bf7f10d0abe7cef2806e64c7d7ec2a87e350f632830d4"],
+  "lossless.webp": [812, 308, "ae87771beeb075c7c1d325755280a0edaa324efe05bdf5f5ab4abe56d89331b6"],
+  "lossy.webp": [336, 252, "229d49b5cdb1be4d15fcef05e7f3513b7a12cb286c8c587fbb858840aa25de88"],
+  "two-frames.gif": [336, 252, "2ede9fb410664dbf08d391bbc44a93972ffe5f4608622d237aa716180b8fbd2c"]
+}
