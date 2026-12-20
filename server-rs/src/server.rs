@@ -79,8 +79,9 @@ options:
                       while it should read our reply (default 60; waiting for the model does not count)
   --keep-alive S      close a connection that has sent no new request for this long, or has not finished sending
                       a request's headers in this long (default 300)
-  --image-max-pixels N  shrink larger images in requests to N pixels, 1024 per token (default 4194304; the model's
-                      own limit is 16777216, and the time an image takes grows with the square of its pixels)
+  --image-max-pixels N  shrink larger images in requests to N pixels (default 4194304; a token is 1024 of them with
+                      Qwen4, 784 with Muse Glimmer, and Qwen4's own limit is 16777216, Glimmer's 4096 tokens; the
+                      time an image takes grows faster than its pixels)
   --log-requests      one status line per request on stderr (time, prompt, cache, prefill and decode speed,
                       drafter acceptance, finish, clients that leave). Default: on when stderr is a terminal;
   --no-log-requests   env ERYTH_LOG=0|1 decides when neither flag is given";
@@ -764,6 +765,10 @@ impl Worker {
         let norm = chat::normalize_messages(msgs, self.fmt.dialect, self.takes_images().then_some(&mut urls))
             .map_err(|e| ReqErr::bad(e.0))?;
         let text = self.fmt.render(&Value::Array(norm), tools, true, &kw).map_err(|e| ReqErr::bad(e.0))?;
+        let text = match &self.vision {
+            Some(c) if !urls.is_empty() => c.mark(text),
+            _ => text,
+        };
         let t_render = Instant::now();
         let ids = self.fmt.encode(&text).map_err(ReqErr::internal)?;
         let t_tok = Instant::now();

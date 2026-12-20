@@ -140,7 +140,7 @@ int glimmer_serve_main(int argc, char** argv) {
         in.model = mname; in.bits = 4; in.vocab = e.S.VOCAB; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = 16;
         in.bk_bits = 16; in.kv_bytes_per_token = kv_tok; in.nax = e.nax; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize;
         in.snap_budget = e.snap_budget(); in.preset = "none";
-        in.dflash = e.has_df; in.dflash_default = e.has_df ? 15 : 0;
+        in.dflash = e.has_df; in.dflash_default = e.has_df ? 15 : 0; in.vision = e.vision_error().empty();
         const bool fv = e.has_df && e.nax && e.fast_verify;
         const std::string src = e.pld >= 2 ? "DFlash 2 and prompt lookup" : "DFlash 2";
         std::string ovr = "[";  // options that turn off a default speedup
@@ -173,18 +173,24 @@ int glimmer_serve_main(int argc, char** argv) {
       } else if (cmd == "prefill") {
         std::vector<int> ids = q.ints("ids");
         const std::string path = q.str("path");
+        std::vector<ImageIn> imgs;
+        if (bad.empty()) bad = parse_images(q.field("images"), imgs);
+        double img_ms = 0;
         bool oor = false;
         for (int x : ids) if (x < 0 || x >= e.S.VOCAB) oor = true;
         if (!bad.empty()) reply = fail(bad);
         else if (!path.empty() && path != "batched" && path != "chunk8") reply = fail("path must be \"batched\" or \"chunk8\"");
         else if (oor) reply = fail("token id out of range");
         else if (e.n_tokens + (int)ids.size() > e.maxctx) reply = fail("context full: n_tokens + ids > ctx");
+        else if (const std::string ie = e.add_images(ids, imgs, &img_ms); !ie.empty()) reply = fail(ie);
         else {
           e.live_prefill(ids);  // one path: the batched prefill at any length (chunk8 is accepted and means the same)
+          e.drop_features();
           const double ms = (now_s() - t0) * 1e3;
           pf_n += (long)ids.size(), pf_ms += ms;
           buf = strf("{\"ok\": true, \"n_tokens\": %d, \"prompt_n\": %zu, \"prompt_ms\": %.3f, \"prompt_tps\": %.2f}",
                    e.n_tokens, ids.size(), ms, ms > 0 ? ids.size() / (ms / 1e3) : 0.0);
+          if (!imgs.empty()) buf.replace(buf.size() - 1, 1, strf(", \"image_n\": %zu, \"image_ms\": %.3f}", imgs.size(), img_ms));
           reply = buf;
         }
       } else if (cmd == "generate") {
@@ -255,7 +261,7 @@ int glimmer_serve_main(int argc, char** argv) {
         Glimmer::Snap* hitp = nullptr;
         if (n != e.n_tokens)
           for (auto& s : e.snaps)
-            if (s.n == n && n <= e.n_tokens && std::equal(s.toks.begin(), s.toks.end(), e.live_toks.begin())) hitp = &s;
+            if (s.n == n && e.snap_is_prefix(s)) hitp = &s;
         if (!bad.empty()) reply = fail(bad);
         else if (n == e.n_tokens) { buf = strf("{\"ok\": true, \"n_tokens\": %d}", e.n_tokens); reply = buf; }
         else if (!hitp) reply = fail("truncate needs n == n_tokens or the position of a snapshot of this prefix");

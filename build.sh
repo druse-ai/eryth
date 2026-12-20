@@ -24,6 +24,8 @@ xxd -i -n kernels_metal build/kernels.metal > build/kernels_src.h
 xxd -i -n kernels_vision_metal src/kernels_vision.metal > build/kernels_vision_src.h
 # Muse Glimmer's kernels: their own source (src/glimmer*.mm)
 cat src/kernels_glimmer.metal src/kernels_glimmer_draft.metal > build/kernels_glimmer.metal  # + its DFlash drafter
+cat src/kernels_vision.metal src/kernels_glimmer_vision.metal > build/kernels_glimmer_vision.metal  # its vision tower
+xxd -i -n kernels_glimmer_vision_metal build/kernels_glimmer_vision.metal > build/kernels_glimmer_vision_src.h
 xxd -i -n kernels_glimmer_metal build/kernels_glimmer.metal > build/kernels_glimmer_src.h
 server=(-DERYTH_NO_SERVER)
 if [ "${ERYTH_NO_SERVER:-0}" = 1 ]; then
@@ -64,6 +66,8 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
   done
   echo "offline vision kernel check passed"
   xcrun metal -std=metal3.2 -c build/kernels_glimmer.metal -o build/kglimmer.air  # default macros: Muse Glimmer 1.5 30B
+  xcrun metal -std=metal3.2 -DVH=1536 -DVHEADS=16 -DVD=96 -DVEPS=1e-5f -DHID=6656 -DEPS=1e-5f -DNHC=1 -DSSQS=26 \
+    -c build/kernels_glimmer_vision.metal -o build/kgv.air
   echo "offline Muse Glimmer kernel check passed"
   # the tensor-op matmul library (M5 and later: the engine builds it at Metal 4.0 when the GPU has neural
   # accelerators), when this SDK knows Metal 4

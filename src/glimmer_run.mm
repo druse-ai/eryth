@@ -252,6 +252,7 @@ int Glimmer::prefill(const std::vector<int>& toks, int pos0) {
     enc = [cb computeCommandEncoder];
     bind(ids, 0, 0); bmat(embed, 1); bind(H, 0, 4); bind(X, 0, 5); bind(small, L[0].n_in * 4, 6);
     go("g_embed", MTLSizeMake(nt, 1, 1), MTLSizeMake(S.HID / 8, 1, 1));
+    merge_images(nt, pos0 + c0);
     if (!dump_at.empty()) {  // the embedding output is the input of layer 0: dump slot "layer -1"
       [enc endEncoding];
       id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
