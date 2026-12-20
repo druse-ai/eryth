@@ -73,11 +73,13 @@ def main():
     if cfg["model_type"] == "muse_glimmer":  # the marks of an image, a user message and the start of a reply; the preprocessing
         marks, eot = ("<|image_start|>", "<|image_end|>"), "<|eot|>"
         begin, tail = "<|start|>user<|message|>", "<|eot|><|start|>assistant to=user<|message|>"
+        last = 2  # a pass of one token runs the decode kernels, which round differently, with or without images
         side, helper = 28, ("glimmer", "28", "784", "3211264")
         modes = [(f"dflash {k}", {"dflash": k}) for k in (3, 7, 15)] if a.dflash else []
     else:
         marks, eot = ("<|vision_start|>", "<|vision_end|>"), "<|im_end|>"
         begin, tail = "<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        last = 1
         side, helper = 32, ("qwen", "32", "65536", "4194304")
         modes = [("lookup", {"spec": 3})] + ([(f"mtp {k}", {"mtp": k}) for k in (1, 2, 3)] if a.mtp_weights else [])
         modes += [(f"dflash {k}", {"dflash": k}) for k in (3, 7)] if a.dflash else []
@@ -130,7 +132,7 @@ def main():
         check("images change the logits", full != e.state(join(head, C, B, ask)))
         check("split prefill: one image per piece", e.state(join(head, A), B, ask) == full)
         check("split prefill: text and images apart", e.state(head, A, B, ask) == full)
-        check("split prefill: last token alone", e.state(join(head, A, B, (ask[0][:-1], [])), (ask[0][-1:], [])) == full)
+        check(f"split prefill: last {last} alone", e.state(join(head, A, B, (ask[0][:-last], [])), (ask[0][-last:], [])) == full)
         # snapshots: after image A, go on with B, come back, go on with something else, come back again
         e.state(join(head, A))
         e("snapshot", name="a")
