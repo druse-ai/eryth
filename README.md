@@ -1,7 +1,7 @@
 # eryth
 
 eryth is a Metal inference engine for Qwen4-35B-A3B on Apple Silicon, from Druse AI: kernels written for this one
-model, MLX 4-bit and 8-bit weights, up to the native 1M-token context. By default it drafts with the model's MTP head
+model, MLX 4-bit and 8-bit weights (also 4-bit conversions that keep the router and shared-expert gates at 8 bits), up to the native 1M-token context. By default it drafts with the model's MTP head
 or a DFlash 2 drafter and verifies the drafts, so greedy output equals plain decoding (`--exact-plain`) token for
 token. One native binary, with an OpenAI-compatible streaming server.
 

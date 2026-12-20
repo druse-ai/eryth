@@ -46,7 +46,10 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
         -o build/k$b-kv$1-bk$2.air
     done
   done
-  echo "offline kernel check passed (MODEL_BITS 4/8 x KV8/BK8 0/0, 1/1, 1/0)"
+  # 4-bit weights with 8-bit router and shared-expert gates (mlx-lm's mixed conversions)
+  xcrun metal -std=metal3.2 "${shape[@]}" -DMODEL_BITS=4 -DGATE_BITS=8 -DKV8=0 -DBK8=0 -DNSG=2 -c build/kernels.metal \
+    -o build/k4-g8.air
+  echo "offline kernel check passed (MODEL_BITS 4/8 x KV8/BK8 0/0, 1/1, 1/0; 4-bit with 8-bit gates)"
   # the tensor-op matmul library (M5 and later: the engine builds it at Metal 4.0 when the GPU has neural
   # accelerators), when this SDK knows Metal 4
   if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then
@@ -54,6 +57,8 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
       xcrun metal -std=metal4.0 "${shape[@]}" -DMODEL_BITS=$b -DNAX=1 -DNAXONLY=1 -DNSG=2 -c build/kernels.metal \
         -o build/kn$b.air
     done
+    xcrun metal -std=metal4.0 "${shape[@]}" -DMODEL_BITS=4 -DGATE_BITS=8 -DNAX=1 -DNAXONLY=1 -DNSG=2 -c build/kernels.metal \
+      -o build/kn4-g8.air
     echo "offline tensor-op kernel check passed (Metal 4.0, MODEL_BITS 4/8)"
   else
     echo "skipped the offline tensor-op kernel check (this SDK has no Metal 4.0)"

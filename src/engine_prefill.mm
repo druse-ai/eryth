@@ -54,7 +54,7 @@ void Engine::qmm(const char* k, int bm, id<MTLBuffer> X, size_t xo, const QMat& 
   if (profile) pname_override = name + "." + std::to_string(q.N) + "x" + std::to_string(q.K) + "_";
   dispatch(name, MTLSizeMake((q.N + cols - 1) / cols, ty, q2.ks), MTLSizeMake(thr, 1, 1), false);
   if (q2.ks > 1) {
-    uint32_t em = !strncmp(k, "qmm_hc", 6) || !strcmp(k, "qmm_f") || !strcmp(k, "qmm_fd") ? 1 : 0;
+    uint32_t em = !strncmp(k, "qmm_hc", 6) || !strcmp(k, "qmm_f") || !strcmp(k, "qmm_fd") || !strcmp(k, "qmm_fg") ? 1 : 0;
     bind(pPart, 0, 0); bind(Y, yo, 1); bytes(&q2, sizeof(q2), 2); bytes(&em, 4, 3);
     go_threads("ksum_p", q.M * q.N, 256);
   }
@@ -175,9 +175,9 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     QMat rd; rd.buf = rd.sbuf = rd.bbuf = l.rd_buf; rd.w = rd.s = rd.b = l.rd_off; rd.rows = S.NE; rd.K = S.HID; rd.bits = 16;
     qmm("qmm_fd", 64, pMixed, 0, rd, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
   } else {
-    qmm("qmm_f", 64, pMixed, 0, l.router_q, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
+    qmm(l.gate_alt ? "qmm_fg" : "qmm_f", 64, pMixed, 0, l.router_q, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
   }
-  qmm("qmm_f", 64, pMixed, 0, l.sgate, nullptr, pLog, S.NE * 4, qp(C, 1, S.HID, S.HID, S.NE + 1));
+  qmm(l.gate_alt ? "qmm_fg" : "qmm_f", 64, pMixed, 0, l.sgate, nullptr, pLog, S.NE * 4, qp(C, 1, S.HID, S.HID, S.NE + 1));
   // expert tiles of 64 pairs once the chunk averages enough pairs per expert (fewer weight re-reads)
   int bm_e = C * S.TOPK / S.NE >= (getenv("QW_BMG64") ? atoi(getenv("QW_BMG64")) : 1 << 30) ? 64 : 32;
   uint32_t c = C, bmg = bm_e;
