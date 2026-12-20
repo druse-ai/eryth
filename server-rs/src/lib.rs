@@ -2,6 +2,7 @@
 //! the engine's main() hands `eryth server ...`, `--version` and `--help` to `eryth_server_main`. The server runs
 //! the engine as a child process (`<this binary> serve ...`) and speaks docs/protocol.md to it.
 
+mod args;
 mod chat;
 mod engine;
 mod glimmer;
