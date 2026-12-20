@@ -16,6 +16,7 @@ import json
 import platform
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -60,6 +61,8 @@ def main():
     with socket.socket() as s:
         if s.connect_ex(("127.0.0.1", a.port)) == 0:
             sys.exit(f"port {a.port} is in use")
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # a cancelled job stops its server too (the finally below)
+        signal.signal(sig, lambda *_: sys.exit(143))
     log = tempfile.NamedTemporaryFile("w+", suffix=".log")
     srv = subprocess.Popen([a.exe, "server", "--model", a.model, "--port", str(a.port), "--ctx", a.ctx, *shlex.split(a.server_args)],
                            stdout=subprocess.DEVNULL, stderr=log)
