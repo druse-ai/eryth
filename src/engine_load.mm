@@ -78,6 +78,7 @@ void Engine::wait_ok(id<MTLCommandBuffer> cb, const char* what) {
 
 void Engine::init(const std::string& dir, int nsg_override, int ctx) {
   if (kvbits != 8 && kvbits != 16) die("--kv must be 8 or 16");
+  model_dir = dir;
   bk8 = kvbits == 8 && !(getenv("QW_BK8") && atoi(getenv("QW_BK8")) == 0);
   if (getenv("QW_KS")) kspl = atoi(getenv("QW_KS"));
   // tuning overrides: only geometries the kernels support (others divide by zero, skip work or overflow arrays)
@@ -348,6 +349,7 @@ void Engine::compile() {
   macros[@"TLB"] = @(tlb);  // TILE mode (DX & 0x1000000): 8-row blocks per simdgroup (QW_TLB)
   if (getenv("QW_TLU")) macros[@"TLU"] = @(atoi(getenv("QW_TLU")));  // TILE mode: groups in flight (QW_TLU)
   if (getenv("QW_TLT")) macros[@"TLT"] = @(atoi(getenv("QW_TLT")));  // TILE mode: MMA input type (QW_TLT)
+  kernel_macros = macros;
   std::vector<std::string> nv;
   std::vector<id<MTLLibrary>> nl;
   auto build = [&](NSDictionary* m, MTLLanguageVersion lv) {
@@ -437,4 +439,5 @@ void Engine::reset() {
   memset(pconv.contents, 0, pconv.length);
   cur = 0; pending_commit = 0; mtp_pend = 0; df_n = 0;
   n_tokens = 0; live_toks.clear(); nextlog.clear();
+  live_imgs.clear(); set_positions();
 }

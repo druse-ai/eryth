@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Compare eryth's image input with the reference implementations (docs/vision.md, Checks).
 
-    vision_ref.py pixels --eryth BIN [IMAGE...]             preprocessing vs transformers' Qwen2VLImageProcessor
+    vision_ref.py pixels --eryth BIN [--out JSON] [IMAGE...] preprocessing vs transformers' Qwen2VLImageProcessor
     vision_ref.py tower --model DIR --out DIR [IMAGE...]    transformers' vision tower on the CPU, fp32 and bf16:
                                                             writes NAME.f32.npy and NAME.bf16.npy (tokens x 2048)
     vision_ref.py compare --ref DIR --got DIR [IMAGE...]    eryth's features (NAME.bin, `--dump-vision`) vs those
+    vision_ref.py positions --eryth BIN                     rotary positions vs transformers' get_rope_index
+    vision_ref.py text --model DIR --ids FILE --tokens FILE IMAGE...
+                                                            eryth's greedy tokens (`--out`) for a prompt with images,
+                                                            teacher-forced through mlx-vlm (GPU)
 
 Needs torch, torchvision, transformers==5.27.1, pillow, numpy (a scratch venv; nothing of it is used by eryth).
 Without IMAGE arguments: every file in fixtures/vision.
 """
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -64,7 +69,7 @@ def unpatch(pv, grid):
 
 
 def cmd_pixels(a):
-    bad = 0
+    bad, hashes = 0, {}
     proc = processor()
     for path in images(a):
         out = proc(images=[load_pil(path)], return_tensors="np")
@@ -76,18 +81,22 @@ def cmd_pixels(a):
         lossy = path.suffix == ".jpg" or path.name.startswith("lossy")
         ok = ok and (d.mean() <= 1.0 and d.max() <= 24 if lossy else d.max() == 0)
         bad += not ok
+        hashes[path.name] = [got.shape[1], got.shape[0], hashlib.sha256(got.tobytes()).hexdigest()]
         print(f"{'ok  ' if ok else 'FAIL'} {path.name:16} {got.shape[1]}x{got.shape[0]}  max diff {d.max()}, mean {d.mean():.4f}"
               f"{' (lossy file: decoders differ)' if lossy else ''}")
+    if a.out and not bad:  # fixtures/vision/pixels.json, for server/tests/test_vision.py
+        rows = [f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in hashes.items()]
+        Path(a.out).write_text("{\n" + ",\n".join(rows) + "\n}\n")
     return bad
 
 
 def cmd_tower(a):
     import torch
     from safetensors import safe_open
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel
     cfg = json.load(open(Path(a.model) / "config.json"))["vision_config"]
-    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
-    c = Qwen3_5VisionConfig(**{k: v for k, v in cfg.items() if k != "model_type"})
+    from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeVisionConfig
+    c = Qwen4MoeVisionConfig(**{k: v for k, v in cfg.items() if k != "model_type"})
     c._attn_implementation = "eager"
     sd = {}
     for f in sorted(Path(a.model).glob("*.safetensors")):
@@ -99,7 +108,7 @@ def cmd_tower(a):
     proc = processor()
     for dtype, tag in ((torch.float32, "f32"), (torch.bfloat16, "bf16")):
         with torch.device("meta"):
-            m = Qwen3_5VisionModel(c)
+            m = Qwen4MoeVisionModel(c)
         own = m.state_dict()
         fixed = {}
         for k, v in sd.items():
@@ -147,14 +156,67 @@ def cmd_compare(a):
     return bad
 
 
+def cmd_positions(a):
+    import random
+    import types
+    import torch
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
+    cfg = types.SimpleNamespace(vision_config=types.SimpleNamespace(spatial_merge_size=2))
+    me = types.SimpleNamespace(config=cfg)
+    me.get_vision_position_ids = types.MethodType(Qwen4MoeModel.get_vision_position_ids, me)
+    rnd, bad = random.Random(1), 0
+    for case in range(200):
+        types_, grids, spans = [0] * rnd.randrange(1, 40), [], []
+        for _ in range(rnd.randrange(1, 5)):
+            h, w = rnd.randrange(1, 30), rnd.randrange(1, 30)
+            spans.append(f"{len(types_)}:{h}x{w}")
+            grids.append([1, 2 * h, 2 * w])
+            types_ += [1] * (h * w) + [0] * rnd.randrange(1, 40)  # vision_end and vision_start at least lie between images
+        ids = torch.zeros((1, len(types_)), dtype=torch.long)
+        pos, delta = Qwen4MoeModel.get_rope_index(me, ids, mm_token_type_ids=torch.tensor([types_]), image_grid_thw=torch.tensor(grids))
+        r = json.loads(subprocess.run([a.eryth, "selftest-vision", "positions", *spans], capture_output=True, check=True).stdout)
+        got = np.array(r["positions"]).reshape(-1, 3)
+        rest = np.arange(len(got), len(types_))[:, None].repeat(3, 1) + r["delta"]
+        ok = np.array_equal(np.concatenate([got, rest]), pos[:, 0].numpy().T) and int(delta[0, 0]) == r["delta"]
+        bad += not ok
+        if not ok:
+            print("FAIL", spans)
+    print(f"{'ok  ' if not bad else 'FAIL'} positions: {200 - bad} of 200 random layouts of text and images equal transformers'")
+    return bad
+
+
+def cmd_text(a):
+    import mlx.core as mx
+    from mlx_vlm import load
+    model, proc = load(a.model)
+    pad = json.load(open(Path(a.model) / "config.json"))["image_token_id"]
+    out = processor()(images=[load_pil(p) for p in images(a)], return_tensors="np")
+    grid = out["image_grid_thw"]
+    counts = iter([int(g.prod()) // 4 for g in grid])
+    prompt = [t for x in Path(a.ids).read_text().split() for t in [int(x)] * (next(counts) if int(x) == pad else 1)]
+    got = [int(x) for x in Path(a.tokens).read_text().split()]
+    r = model(mx.array([prompt + got[:-1]]), pixel_values=mx.array(out["pixel_values"]), image_grid_thw=mx.array(grid))
+    lg = np.array((r.logits if hasattr(r, "logits") else r)[0, len(prompt) - 1:].astype(mx.float32))
+    assert len(lg) == len(got)
+    lp = lg - np.logaddexp.reduce(lg, axis=1, keepdims=True)
+    top = lg.argmax(1)
+    gap = [float(lp[i, top[i]] - lp[i, t]) for i, t in enumerate(got)]
+    n = sum(g == 0 for g in gap)  # 0: the reference's first choice, or tied with it
+    print(f"{Path(a.ids).name}: {n} of {len(got)} tokens are mlx-vlm's first choice, largest logprob gap {max(gap):.3f}")
+    tok = proc.tokenizer if hasattr(proc, "tokenizer") else proc
+    print("  " + json.dumps(tok.decode(got)))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["pixels", "tower", "compare"])
+    ap.add_argument("cmd", choices=["pixels", "tower", "compare", "text", "positions"])
     ap.add_argument("images", nargs="*")
-    for f in ("--eryth", "--model", "--out", "--ref", "--got"):
+    for f in ("--eryth", "--model", "--out", "--ref", "--got", "--ids", "--tokens"):
         ap.add_argument(f)
     a = ap.parse_args()
-    sys.exit(1 if {"pixels": cmd_pixels, "tower": cmd_tower, "compare": cmd_compare}[a.cmd](a) else 0)
+    sys.exit(1 if {"pixels": cmd_pixels, "tower": cmd_tower, "compare": cmd_compare, "text": cmd_text,
+                 "positions": cmd_positions}[a.cmd](a) else 0)
 
 
 if __name__ == "__main__":

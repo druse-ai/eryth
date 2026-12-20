@@ -30,7 +30,7 @@ option says otherwise, and every published number comes with the commands and pr
 
 ## Models
 
-- Image and video input for Qwen4.
+- Video input for Qwen4 ([what it needs](docs/vision.md#video)).
 - More models, each with its own kernels, an exactness check against a reference, and speed on every machine.
 
 ## Quality of the project

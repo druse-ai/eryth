@@ -138,13 +138,13 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     bind(pQkv, 0, 0); bind(pK, 0, 1); bind(pV, 0, 2); bind(pIr, 0, 3);
     setsm(l.qn, 4); setsm(l.kn, 5); setsm(l.iqn, 6); setsm(l.ikn, 7); bind(invf, 0, 8); bind(pQ, 0, 9);
     bind(Kc[ai], 0, 10); bind(Vc[ai], 0, 11); bind(pIQ, 0, 12); bind(IK[ai], 0, 13); bind(BK[ai], 0, 14); step_bytes(15);
-    go("attn_prep_0", C * (S.NQH + S.NKV + S.IH), 32);
+    go(rope_kernel("attn_prep_0", 16), C * (S.NQH + S.NKV + S.IH), 32);
     bind(pIr, 0, 0); bind(IK[ai], 0, 1); step_bytes(2);
     go("idx_keys_p", C, 32);
     int nblk = (pos0 + C) / S.CR - pos0 / S.CR;
     if (nblk > 0) {
       bind(IK[ai], 0, 0); bind(BK[ai], 0, 1); setsm(l.ikn, 2); bind(invf, 0, 3); step_bytes(4);
-      go("idx_bk_p", nblk, 32);
+      go(rope_kernel("idx_bk_p", 5), nblk, 32);
     }
     for (int s0 = 0; s0 < C; s0 += ATT_SUB) {
       int ns = std::min(ATT_SUB, C - s0);
@@ -219,6 +219,7 @@ void Engine::encode_prefill_chunk(id<MTLCommandBuffer> cb, int C, int pos0, bool
   sp.commit_m = 0;
   setq(embed, 0); bind(pTok, 0, 3); bind(pTok, 0, 4); bind(hist, 0, 5); bind(pH, 0, 6); step_bytes(7); bind(pSsq, 0, 8);
   go_threads("embed_4096", C * S.HID, 256);
+  merge_images(C, pos0);
   uint32_t npart = S.HID / 256;
   for (int li = 0; li < S.NLAYER; ++li) layer_p(li, C, pos0, npart);
   if (want_head) {

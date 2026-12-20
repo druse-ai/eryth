@@ -51,7 +51,7 @@ kernel void vis_ln(device const float* X [[buffer(0)]], device const bfloat* W [
 
 // One chunk of qkv rows [C, 3 * VH] at patch P.x -> rotated queries [patch][head][VD], rotated keys and values
 // [head][patch][VD]. cs: cos and sin of the VD/2 angles of each patch. Rows at P.y (the patch count) and later are
-// padding for vis_attn: zeros. P.z: the stride in patches of K and V.
+// padding for vis_attn: zeros (garbage in one row would reach the others through D there). P.z: the stride in patches of K and V.
 kernel void vis_rope(device const float* QKV [[buffer(0)]], device const float2* cs [[buffer(1)]], device float* Q [[buffer(2)]],
                      device float* K [[buffer(3)]], device float* V [[buffer(4)]], constant uint4& P [[buffer(5)]],
                      uint2 g [[thread_position_in_grid]]) {
@@ -59,9 +59,13 @@ kernel void vis_rope(device const float* QKV [[buffer(0)]], device const float2*
   device const float* x = QKV + (ulong)r * 3 * VH;
   device float* k = K + ((ulong)h * P.z + p) * VD + j;
   device float* v = V + ((ulong)h * P.z + p) * VD + j;
-  if (p >= P.y) { k[0] = k[H] = v[0] = v[H] = 0.f; return; }
-  const float2 a = cs[(ulong)p * H + j];
   device float* q = Q + (ulong)p * VH + o;
+  if (p >= P.y) {
+    k[0] = k[H] = v[0] = v[H] = 0.f;
+    if (p < (P.y + 15) / 16 * 16) q[0] = q[H] = 0.f;  // vis_attn's last 8 queries
+    return;
+  }
+  const float2 a = cs[(ulong)p * H + j];
   const float q0 = x[o], q1 = x[o + H], k0 = x[VH + o], k1 = x[VH + o + H];
   q[0] = q0 * a.x - q1 * a.y;
   q[H] = q1 * a.x + q0 * a.y;

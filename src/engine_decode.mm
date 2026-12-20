@@ -244,7 +244,7 @@ void Engine::block(Layer& l, int li) {
     bind(invf, 0, 8); bind(Qb, 0, 9);
     bind(Kc[ai], 0, 10); bind(Vc[ai], 0, 11); bind(IQ, 0, 12);
     bind(IK[ai], 0, 13); bind(BK[ai], 0, 14); step_bytes(15);
-    go("attn_prep" + sfx(), nt * (S.NQH + S.NKV + S.IH) + 1, 32);
+    go(rope_kernel("attn_prep" + sfx(), 16), nt * (S.NQH + S.NKV + S.IH) + 1, 32);
     int nb_last = (sp.pos0 + nt) / S.CR;
     if (nb_last > S.BTOPK) {
       uint32_t tpt = (nb_last + 255) / 256;

@@ -4,6 +4,8 @@
 #include "common.h"
 #include "json.h"
 #include "shape.h"
+#include "vision.h"
+#include <memory>
 #include "store.h"
 
 // ------------------------------------------------------------------ engine
@@ -26,6 +28,7 @@ struct Layer {
 };
 
 struct Engine {
+  std::string model_dir;
   Shape S;  // the model's shapes (config.json), set in init before any weight is read
   id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib;
   Store st;
@@ -168,6 +171,7 @@ struct Engine {
     std::vector<int> toks;
     std::vector<float> nextlog;
     id<MTLBuffer> rec, kv;      // rec: delta states + delta conv + PLE conv; kv: private KV for [s, n)
+    std::vector<ImgSpan> imgs;  // the images in toks
     uint64_t used = 0;          // last created/restored (eviction order: least recently used first)
   };
   std::vector<Snap> snaps;
@@ -211,6 +215,30 @@ struct Engine {
   // the snapshot's size in bytes, or 0 if it does not fit in the memory budget even after evicting all others
   size_t take_snapshot(const std::string& name);
   void restore_snapshot(Snap& x0);
+
+  // ------------------------------------------------------------ images (vision.mm, docs/vision.md)
+  std::shared_ptr<Vision> vis;  // the tower; its kernels are compiled for the first image
+  std::string vis_err; bool vis_checked = false;
+  NSDictionary* kernel_macros = nil;  // what compile() built the kernels with
+  std::map<std::string, id<MTLComputePipelineState>> P3;  // the kernels that use positions, with 3 axes
+  std::vector<ImgSpan> live_imgs;     // the images in the live state
+  id<MTLBuffer> rope_tab = nil;       // positions of its first rope_nd[0] tokens; nil: no images, text kernels
+  int rope_nd[2] = {0, 0};            // later tokens: index + rope_nd[1]
+  id<MTLBuffer> img_feat = nil, img_rows = nil;  // features for the prefill in progress, and a chunk's rows in them
+  std::vector<int> img_at;            // feature row of token img_pos0 + i of that prefill, -1: text
+  int img_pos0 = 0;
+  const std::string& vision_error();  // "": this model takes images, else why not
+  int image_token();
+  int image_tokens(const ImageIn& im);
+  void vision_compile();
+  void vision_run(const ImageIn& im, id<MTLBuffer> out, int out_row);
+  // Before a batched prefill of ids at n_tokens: run its images through the tower and add them to the live state.
+  // Returns "" or why they were refused (the state is then unchanged). drop_features() after the prefill.
+  std::string add_images(const std::vector<int>& ids, const std::vector<ImageIn>& imgs, double* ms);
+  void drop_features();
+  void set_positions();  // rope_tab from live_imgs
+  std::string rope_kernel(const std::string& k, int i);
+  void merge_images(int C, int pos0);
 
   // ------------------------------------------------------------ encoding helpers
   id<MTLComputeCommandEncoder> enc;
