@@ -54,7 +54,8 @@ Six signs of four words each, bold white on red, greedy, thinking off, read word
 | the same letters, cropped to a strip or padded to a square | 3 of 12 | 4 of 12 | 3 of 12 |
 
 The uncensored variant reads 0 of 6 at 640 x 320 in eryth too. No 8-bit or bf16 text model was tried, so whether 4 bits
-are the reason is open. Check text that matters, names and numbers above all, or send the picture at another size.
+are the reason is open. Check text that matters, names and numbers above all. Until that is better, send a larger picture (1.5 times
+the size was enough for these six) or use Muse Glimmer: its uncensored variant read all six at 640 x 320.
 
 ## How it works
 
@@ -97,7 +98,7 @@ References: transformers 5.27.1 with torchvision (pixels, tower, positions) and 
 | tower vs transformers in fp32 | the relative L2 error is no larger than that of transformers' own bf16 run, and every token's cosine is at least 0.999 | `tools/vision_ref.py tower`, `build/eryth --image FILE --dump-vision DIR`, `tools/vision_ref.py compare` |
 | positions vs transformers | 200 random layouts of text and images are equal | `tools/vision_ref.py positions --eryth build/eryth` |
 | greedy text vs mlx-vlm, teacher-forced | reported, not a pass or fail: mlx-vlm's text is not bit-identical to eryth's without images either ([correctness](correctness.md)) | `tools/vision_ref.py text` |
-| a model on a Mac, through the server | a photo, a sign, a chart, a follow-up in a second turn and a tool call are answered correctly | `tools/vision_cell.py --model DIR` |
+| a model on a Mac, through the server: does image input work at all. One large sign, so it doesn't show how well a model reads (see above) | a photo, a sign, a chart, a follow-up in a second turn and a tool call are answered correctly | `tools/vision_cell.py --model DIR` |
 | split prefill, snapshots, truncate, refused images, text after images | the full next-token logits are the same bytes as one fresh prefill's | `tools/vision_check.py --model M` |
 | drafters with images | lookup, MTP and DFlash give the plain greedy tokens | `tools/vision_check.py --mtp-weights FILE --dflash DIR` |
 | server on the real model | the answers name what the images show; cached and drafted equal uncached and plain | `tools/vision_server_check.py --model M` |
