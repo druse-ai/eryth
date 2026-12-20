@@ -2,7 +2,8 @@
 
 eryth runs Muse Glimmer 1.5 (30B dense, text) from Meta's official INT4 checkpoint
 (`meta-models/Muse-Glimmer-1.5-30B-INT4`) with its own Metal kernels. `eryth --model DIR` picks the engine by the
-`model_type` in the snapshot's `config.json` (`src/models.mm`); the Qwen4 engine is separate.
+`model_type` in the snapshot's `config.json` (`src/models.mm`); the Qwen4 engine is separate. Community bf16 variants
+run after [a conversion](glimmer-convert.md).
 
 ## What runs
 
@@ -46,10 +47,12 @@ the streamed answer through a running server and the real model, at the card's s
   ` to=RECIPIENT<|message|>BODY`, each ended by `<|eom|>` (more follow) or `<|eot|>` (the turn ends; it and
   `<|end_of_text|>` are the stop tokens, from `generation_config.json`). `self` messages are `reasoning_content`,
   `commentary` and `user` messages are `content` (several are joined with a blank line), and a message to a
-  declared tool holding one `<atem:invoke>` of that tool is a tool call. Parameter values are strings unless the
+  declared tool holding one `<atem:invoke>` of that tool is a tool call. The model often doubles a plain function's
+  name: `read.read` means `read` when only `read` is declared. Parameter values are strings unless the
   tool's schema says otherwise; the template's escapes (`< |` for `<|`, HTML entities in names) are undone.
 - **What stays text.** Without `tools` (or with `tool_choice: "none"`) a tool message is content. So is one that
-  does not parse, names another tool, or was cut off by `max_tokens`; earlier messages keep their meaning.
+  does not parse, names another tool, or was cut off by `max_tokens`, and a call block in a message to the user
+  (it may be quoted from a file); earlier messages keep their meaning.
   Output with no `<|message|>` at all is content, unless it is only a cut-off header.
 - **Streaming.** Reasoning and content stream as they arrive, with a possible `<|eom|>` or `<|start|>` held back;
   each tool call goes out whole when its message ends. The deltas add up to the non-streamed reply.
