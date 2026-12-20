@@ -151,70 +151,22 @@ fn calls_need_declared_tools_and_complete_markup() {
 }
 
 #[test]
-fn calls_that_end_a_message_to_the_user() {
-    let tl = tools();
-    let c = call_msg("read_file", &[("path", "a.txt")]);
-    for to in ["user", "commentary", "tool"] {
-        let p = check_stream(&format!(" to={to}<|message|>Reading a.txt.\n\n{c}"), Some(&tl), true);
-        assert_eq!((p.content.as_str(), names(&p)), ("Reading a.txt.", vec!["read_file".to_string()]), "{to}");
-        assert_eq!(args(&p.calls[0]), json!({"path": "a.txt"}));
-    }
-    // reasoning first, white space after the block, and a second call after it
-    let two = format!(
-        " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Both.\n{c}\n\n{}\n",
-        call_msg("git.log", &[("n", "3")])
-    );
-    let p = check_stream(&two, Some(&tl), true);
-    assert_eq!((p.reasoning.as_deref(), p.content.as_str()), (Some("Plan."), "Both."));
-    assert_eq!(names(&p), ["read_file", "git.log"]);
-    // nothing but the call
-    let p = check_stream(&format!(" to=user<|message|>{c}"), Some(&tl), true);
-    assert_eq!((p.content.as_str(), p.calls.len()), ("", 1));
-}
-
-#[test]
-fn blocks_that_stay_text() {
-    let tl = tools();
-    let c = call_msg("read_file", &[("path", "a.txt")]);
-    let stays = [
-        format!("Write this:\n{c}\nand the file is read."),          // text after it
-        format!("Write this:\n```\n{c}\n```"),                       // in a code fence
-        format!("Write this:\n```\n{c}"),                            // in a fence left open
-        format!("Write {c}"),                                         // not at the start of a line
-        format!("Trying.\n{}", call_msg("rm", &[("path", "a.txt")])), // undeclared tool
-        format!("Trying.\n{}", call_msg("rm.rm", &[])),
-        format!("Trying.\n{}", &c[..c.len() - 5]),                    // not complete
-        format!("Trying.\n{}", c.replace("<atem:parameter", "hi <atem:parameter")),
-        "Trailing space stays. \n\n".to_string(),
-    ];
-    for body in &stays {
-        let p = check_stream(&format!(" to=user<|message|>{body}"), Some(&tl), true);
-        assert!(p.calls.is_empty(), "{body}");
-        assert_eq!(&p.content, body);
-    }
-    let body = format!("Reading.\n{c}");
-    for (tools, finished) in [(None, true), (Some(&tl), false)] {
-        // no tools in the request; cut off by max_tokens
-        let p = check_stream(&format!(" to=user<|message|>{body}"), tools, finished);
-        assert_eq!((p.calls.len(), &p.content), (0, &body));
-    }
-    // in the reasoning
-    let p = check_stream(&format!(" to=self<|message|>{body}<|eom|>"), Some(&tl), true);
-    assert_eq!((p.calls.len(), p.reasoning.as_ref()), (0, Some(&body)));
-}
-
-#[test]
 fn doubled_names() {
     let tl = tools();
     let c = call_msg("read_file.read_file", &[("path", "a.txt")]);
-    for t in [format!(" to=read_file.read_file<|message|>{c}"), format!(" to=user<|message|>Reading.\n\n{c}")] {
-        assert_eq!(names(&check_stream(&t, Some(&tl), true)), ["read_file"], "{t}");
+    // doubled in the invoke alone, and in the recipient too
+    for to in ["read_file", "read_file.read_file"] {
+        let t = format!(" to=commentary<|message|>Reading.<|eom|><|start|>assistant to={to}<|message|>{c}");
+        let p = check_stream(&t, Some(&tl), true);
+        assert_eq!((p.content.as_str(), names(&p)), ("Reading.", vec!["read_file".to_string()]), "{to}");
+        assert_eq!(args(&p.calls[0]), json!({"path": "a.txt"}));
     }
-    // only a doubled name, and only of a plain function
-    for n in ["read_file.rollback", "x.read_file", "git.git", "read_file.read_file.read_file"] {
+    // only a doubled name, only of a plain function, and only of the recipient
+    for n in ["read_file.rollback", "x.read_file", "rm.rm", "git.git", "read_file.read_file.read_file"] {
         let p = check_stream(&format!(" to={n}<|message|>{}", call_msg(n, &[])), Some(&tl), true);
         assert!(p.calls.is_empty(), "{n}");
     }
+    assert!(check_stream(&format!(" to=rollback<|message|>{c}"), Some(&tl), true).calls.is_empty());
     // a declared NAME.NAME is itself
     let ns = json!([{"type": "function", "function": {"name": "read"}},
                     {"type": "namespace", "name": "read", "tools": [{"name": "read"}]}]);
@@ -223,16 +175,11 @@ fn doubled_names() {
 }
 
 #[test]
-fn stream_never_sends_the_tags_of_a_trailing_call() {
+fn calls_in_a_message_to_the_user_are_text() {
     let tl = tools();
-    let mut p = StreamParser::new(Dialect::Glimmer, false, Some(&tl), None);
-    let d = p.feed(" to=user<|message|>Reading a.txt.\n\n<atem:func").unwrap();
-    assert_eq!(d, vec![json!({"content": "Reading a.txt."})]);
-    let d = p.feed("tion_calls>\n<atem:invoke name=\"read_file.read_file\">\n</atem:invoke>\n</atem:function_calls>").unwrap();
-    assert!(d.is_empty(), "{d:?}");
-    let d = p.finish(true).unwrap();
-    assert_eq!(d.len(), 1);
-    assert_eq!(d[0]["tool_calls"][0]["function"]["name"], "read_file");
+    let body = format!("The file says:\n{}", call_msg("read_file", &[("path", "a.txt")]));
+    let p = check_stream(&format!(" to=user<|message|>{body}"), Some(&tl), true);
+    assert_eq!((p.calls.len(), &p.content), (0, &body));
 }
 
 #[test]
