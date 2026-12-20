@@ -1121,19 +1121,20 @@ struct Route {
   device bfloat* hout [[buffer(17)]], \
   uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], \
   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
-template <int BITS, int NT, int DENSE>
+// GBITS: the router and shared-expert gates' bit width (MODEL_BITS, or GATE_BITS when a snapshot keeps them wider)
+template <int GBITS, int NT, int DENSE>
 inline void router_rows(device const bfloat* X, device const bfloat* DWd, device const uint* RW, device const bfloat* RS,
                         device const bfloat* RB, device const uint* GW, device const bfloat* GS, device const bfloat* GB,
                         device float* logits, uint row, uint lane) {
   if (row > NE) return;
-  const uint wpr = HID * BITS / 32, G = HID / 64;
+  const uint wpr = HID * GBITS / 32, G = HID / 64;
   XPlain xl{X, HID};
   float acc[4][NT];
   zero(acc);
   uint nvalid = 4;
   if (row == NE) {
     nvalid = 1;
-    mv<BITS, NT, 4>(GW, GS, GB, wpr, G, HID, 1, xl, acc, lane, 32);
+    mv<GBITS, NT, 4>(GW, GS, GB, wpr, G, HID, 1, xl, acc, lane, 32);
   } else if (DENSE) {
     for (uint c = lane; c < HID / 16; c += 32) {
       for (int t = 0; t < NT; ++t) {
@@ -1148,7 +1149,7 @@ inline void router_rows(device const bfloat* X, device const bfloat* DWd, device
       }
     }
   } else {
-    mv<BITS, NT, 4>(RW + row * wpr, RS + row * G, RB + row * G, wpr, G, HID, 4, xl, acc, lane, 32);
+    mv<GBITS, NT, 4>(RW + row * wpr, RS + row * G, RB + row * G, wpr, G, HID, 4, xl, acc, lane, 32);
   }
   ssum(acc);
   if (lane == 0)
@@ -1326,7 +1327,7 @@ inline void route1(device const float* logits, device Route* route, threadgroup 
 // the router dispatch, after the RTG router threadgroups, so it overlaps the routing tail; moe_gate_up then reads
 // only the routed experts. Same mv_gu per row, so the same values.
 #define RTG ((NE / 4 + 1 + NSG - 1) / NSG)
-template <int BITS, int NT, int DENSE> kernel void router(ROUTER_ARGS) {
+template <int BITS, int NT, int DENSE, int GBITS> kernel void router(ROUTER_ARGS) {
   if ((DX & 256) && tg >= RTG) {
     const uint wpr = HID * BITS / 32, G = HID / 64;
     XPlain xl{X, HID};
@@ -1366,7 +1367,7 @@ template <int BITS, int NT, int DENSE> kernel void router(ROUTER_ARGS) {
   const uint row = (tg * NSG + sg) * 4;
   threadgroup Route R;
   threadgroup uint last;
-  router_rows<BITS, NT, DENSE>(X, DWd, RW, RS, RB, GW, GS, GB, logits, row, lane);
+  router_rows<GBITS, NT, DENSE>(X, DWd, RW, RS, RB, GW, GS, GB, logits, row, lane);
   // the last threadgroup to finish computes the routing (softmax, top-8, unique experts) for moe_gate_up/down
   // (barrier, then fence: see delta_stepg)
   threadgroup_barrier(mem_flags::mem_device);
@@ -3524,6 +3525,9 @@ IQN(qmm_hc, 1, 1, 0, 0, 64)
 IQN(qmm_mix, 2, 0, 0, 0, 64)
 IQN(qmm_f, 0, 1, 0, 0, 64)
 IQN(qmm_fd, 0, 1, 0, 1, 64)
+#ifdef GATE_BITS  // router and shared-expert gate logits from GATE_BITS-bit gates
+template [[host_name("qmm_fg_n")]] kernel void qmmn<GATE_BITS, 0, 1, 0, 0, 64>(QMM_ARGS);
+#endif
 IQN(qmm_gu, 0, 2, 0, 0, 64)
 IQN(qmm_gug, 0, 2, 1, 0, 32)
 IQN(qmm_dng, 0, 0, 1, 0, 32)
@@ -3573,8 +3577,18 @@ IQH(1) IQH(2) IQH(3) IQH(4) IQH(5) IQH(6) IQH(7) IQH(8)
 ALLNT2(mtp_fuse, MTPFUSE_ARGS)
 ALLNT3(out_inject, 0, OUT_ARGS)
 ALLNT3(out_inject, 1, OUT_ARGS)
-ALLNT3(router, 0, ROUTER_ARGS)
-ALLNT3(router, 1, ROUTER_ARGS)
+// router_<dense>_<NT>: gates at the model's bits; router_<dense>g_<NT>: gates at GATE_BITS (mlx-lm keeps the router
+// and shared-expert gates at 8 bits in many 4-bit conversions)
+#define IR(X, NT) template [[host_name("router_" #X "_" #NT)]] kernel void router<QBITS, NT, X, QBITS>(ROUTER_ARGS);
+#define ALLIR(X) IR(X, 1) IR(X, 2) IR(X, 3) IR(X, 4) IR(X, 5) IR(X, 6) IR(X, 7) IR(X, 8)
+ALLIR(0)
+ALLIR(1)
+#ifdef GATE_BITS
+#define IRG(X, NT) template [[host_name("router_" #X "g_" #NT)]] kernel void router<QBITS, NT, X, GATE_BITS>(ROUTER_ARGS);
+#define ALLIRG(X) IRG(X, 1) IRG(X, 2) IRG(X, 3) IRG(X, 4) IRG(X, 5) IRG(X, 6) IRG(X, 7) IRG(X, 8)
+ALLIRG(0)
+ALLIRG(1)
+#endif
 // prefill: NT 0 = runtime token count (P.nt); a large NT where NT only bounds the token index
 I1(delta_step, 0, DSTEP_ARGS)
 I1(attn_prep, 0, PREP_ARGS)
@@ -3588,6 +3602,9 @@ IQ(qmm_hc, 1, 1, 0, 0, 64)
 IQ(qmm_mix, 2, 0, 0, 0, 64)
 IQ(qmm_f, 0, 1, 0, 0, 64)
 IQ(qmm_fd, 0, 1, 0, 1, 64)
+#ifdef GATE_BITS  // router and shared-expert gate logits from GATE_BITS-bit gates
+template [[host_name("qmm_fg")]] kernel void qmm<GATE_BITS, 0, 1, 0, 0, 64>(QMM_ARGS);
+#endif
 IQ(qmm_gu, 0, 2, 0, 0, 64)
 IQ(qmm_gug, 0, 2, 1, 0, 32)
 IQ(qmm_dng, 0, 0, 1, 0, 32)

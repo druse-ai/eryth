@@ -103,3 +103,12 @@ diverges early when the first token is a near-tie, but stays on topic.
 | images: pixels, tower, positions, caching, drafters | [vision](vision.md#checks) |
 | tokens vs mlx-vlm, teacher-forced | `tools/check.sh LABEL MODEL IDS GEN` |
 | full-vocabulary KL vs a reference | `build/eryth --tf IDS --tf-out FILE`, then `tools/fvk_kl.py` |
+
+## Router gates wider than the weights
+
+Many mlx-lm 4-bit conversions keep `mlp.gate` and `mlp.shared_expert_gate` at 8 bits. The loader reads
+each layer's gate width; when it differs from the model's (`GATE_BITS`), the router and its prefill matmul run as
+their own instantiations (`router_<dense>g_<NT>`, `qmm_fg`) with the same arithmetic per weight. Every other tensor
+must still be at the model's width. `tools/regate8.py` writes a uniform snapshot's gates as 8-bit codes of the same
+values and `tools/gate8_check.sh` checks that tokens and logits stay identical (plain and drafted, 200 and 3,000
+token prompts; with `--quantize-router` for quantized routers).

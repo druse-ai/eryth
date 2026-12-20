@@ -25,6 +25,7 @@ struct Layer {
   bool router_dense;
   id<MTLBuffer> rd_buf; size_t rd_off = 0;
   QMat router_q, sgate, eg, eu, ed, sg_, su, sd;
+  bool gate_alt = false;  // router and shared-expert gates at gate_bits, not the model's bits
 };
 
 struct Engine {
@@ -35,6 +36,7 @@ struct Engine {
   bool vlm = false;  // mlx-vlm key layout
   std::string pre;   // "model." or "language_model.model."
   int bits = 4, nsg = 2, maxctx = 32768;
+  int gate_bits = 0;  // the gates' bit width where a snapshot keeps them wider than the model's (0: none do)
   std::vector<Layer> L;
   QMat embed, lmhead, mix_down, mix_up; size_t mix_norm = 0;
   // PLE

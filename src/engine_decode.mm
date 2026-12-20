@@ -273,7 +273,7 @@ void Engine::block(Layer& l, int li) {
   setq(l.sgate, 5); bind(logits_r, 0, 8); bind(route, ro, 9); bind(rdone, 0, 10);
   // dx & 256: the shared expert's gate/up runs as FFN/4/nsg extra threadgroups of the router dispatch
   setq(l.sg_, 11); setq(l.su, 14); bind(hout, 0, 17);
-  go(std::string("router_") + (l.router_dense ? "1" : "0") + sfx(),
+  go(std::string("router_") + (l.router_dense ? "1" : "0") + (l.gate_alt ? "g" : "") + sfx(),
      (S.NE / 4 + 1 + nsg - 1) / nsg + ((dx & 256) ? S.FFN / ((dx & 0x1000000) ? 8 : 4) / nsg : 0), 32 * nsg);
   // gate/up (routing was computed by the router's last threadgroup)
   bind(mixed, 0, 0); bind(route, ro, 1);
