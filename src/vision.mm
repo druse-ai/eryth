@@ -61,6 +61,15 @@ std::string parse_images(const JV* v, std::vector<ImageIn>& out) {
   return "";
 }
 
+// The patch embedding's BF16 weights, `out` rows: from mlx-vlm's (frame, y, x, channel) to (channel, frame, y, x), the order
+// of the checkpoint and of the patches vision_run makes. P: the patch's side; two frames, three channels.
+static void patch_channels_first(const uint8_t* in, uint16_t* to, int out, int P) {
+  const int F = 2 * P * P;
+  for (int r = 0; r < out; ++r)
+    for (int ch = 0; ch < 3; ++ch)
+      for (int i = 0; i < F; ++i) memcpy(to++, in + ((size_t)(r * F + i) * 3 + ch) * 2, 2);
+}
+
 // ------------------------------------------------------------------ the tower
 struct Vision {
   struct T { id<MTLBuffer> buf; size_t off; };
@@ -68,6 +77,7 @@ struct Vision {
   struct Blk { T n1w, n1b, n2w, n2b; Lin qkv, proj, fc1, fc2; };
   VisionCfg c;
   Lin patch, m1, m2;
+  const uint8_t* patch_hwc = nullptr;  // the patch weights as mlx-vlm stores them: reordered before the first image
   T mnw, mnb, pos;
   std::vector<Blk> blk;
   std::map<std::string, id<MTLComputePipelineState>> P;
@@ -135,7 +145,11 @@ const std::string& Engine::vision_error() {
     return Vision::Lin{get(n + ".weight", {out, in}), get(n + ".bias", {out}), out, in};
   };
   const int H = c.hid, MH = H * c.merge * c.merge;
-  v->patch = lin("patch_embed.proj", H, 3 * 2 * c.patch * c.patch);
+  const std::string pw = pre + "patch_embed.proj.weight";
+  if (st.has(pw) && st.get(pw).dtype == "BF16" && st.get(pw).shape == std::vector<int64_t>{H, 2, c.patch, c.patch, 3}) {
+    v->patch = {{nil, 0}, get("patch_embed.proj.bias", {H}), H, 3 * 2 * c.patch * c.patch};
+    v->patch_hwc = st.ptr(st.get(pw));
+  } else v->patch = lin("patch_embed.proj", H, 3 * 2 * c.patch * c.patch);
   v->pos = get("pos_embed.weight", {c.pos_side * c.pos_side, H});
   for (int i = 0; i < c.depth; ++i) {
     const std::string p = "blocks." + std::to_string(i) + ".";
@@ -173,6 +187,11 @@ void Engine::vision_compile() {
     to[name.UTF8String] = p;
   };
   const VisionCfg& c = vis->c;
+  if (vis->patch_hwc) {
+    id<MTLBuffer> w = mk((size_t)vis->patch.out * vis->patch.in * 2, true);
+    patch_channels_first(vis->patch_hwc, (uint16_t*)w.contents, vis->patch.out, c.patch);
+    vis->patch.w = {w, 0};
+  }
   id<MTLLibrary> l = build(kernels_vision_metal, kernels_vision_metal_len,
                            @{@"VH" : @(c.hid), @"VHEADS" : @(c.heads), @"VD" : @(c.hid / c.heads), @"HID" : @(S.HID), @"NHC" : @(S.NHC), @"SSQS" : @(SSQS)},
                            "vision tower");
@@ -430,6 +449,14 @@ int selftest_vision(int argc, char** argv) {
                         "[{\"at\": 0, \"width\": \"1\", \"height\": 2, \"hash\": \"" H64 "\", \"rgb\": \"AAECAwQF\"}]"})
     ck((std::string("refused: ") + s).c_str(), !parse(s, v).empty());
 #undef H64
+  // 2 rows, 2x2 patches: each value says where it belongs
+  std::vector<uint16_t> hwc, chw(48), want(48);
+  for (int r = 0; r < 2; ++r) for (int f = 0; f < 2; ++f) for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) for (int ch = 0; ch < 3; ++ch) {
+    hwc.push_back(r * 10000 + ch * 1000 + f * 100 + y * 10 + x);
+    want[(((r * 3 + ch) * 2 + f) * 2 + y) * 2 + x] = hwc.back();
+  }
+  patch_channels_first((const uint8_t*)hwc.data(), chw.data(), 2, 2);
+  ck("mlx-vlm's patch weights, reordered", chw == want);
   // erf_f of kernels_vision.metal
   double worst = 0;
   for (double x = -6; x <= 6; x += 1e-4) {

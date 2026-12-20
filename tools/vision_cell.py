@@ -4,6 +4,8 @@ a photo, a sign, a chart, a follow-up in a second turn, and a tool call filled i
 
   vision_cell.py --model DIR [--exe build/eryth] [--port 8399] [--thinking] [--server-args "..."]   (under the GPU lock)
 
+Qwen answers without thinking first unless --thinking. Muse Glimmer always thinks: it is asked for low effort.
+
 The last line is a JSON row: machine, chip, macOS, model folder, binary hash, and every item's answer. Exit code 1 if
 an item failed. It stops only the server it started, and refuses a port that is in use.
 """
@@ -51,7 +53,7 @@ def main():
     ap.add_argument("--port", type=int, default=8399)
     ap.add_argument("--ctx", default="16384")
     ap.add_argument("--thinking", action="store_true", help="let the model think first (its template's default)")
-    ap.add_argument("--max-tokens", type=int, default=0, help="per answer; default 300, with --thinking 3000")
+    ap.add_argument("--max-tokens", type=int, default=0, help="per answer; default 300, Muse Glimmer 1500, with --thinking 3000")
     ap.add_argument("--server-args", default="")
     a = ap.parse_args()
     url = f"http://127.0.0.1:{a.port}"
@@ -62,21 +64,28 @@ def main():
     srv = subprocess.Popen([a.exe, "server", "--model", a.model, "--port", str(a.port), "--ctx", a.ctx, *shlex.split(a.server_args)],
                            stdout=subprocess.DEVNULL, stderr=log)
     items, fails = {}, 0
+    glimmer = json.loads((Path(a.model) / "config.json").read_text()).get("model_type") == "muse_glimmer"
+    effort = {} if a.thinking else {"reasoning_effort": "low"} if glimmer else {"chat_template_kwargs": {"enable_thinking": False}}
+    last = {}
 
     def check(name, ok, answer):
         nonlocal fails
         fails += not ok
         items[name] = {"pass": bool(ok), "answer": answer}
         print(f"{'PASS' if ok else 'FAIL'} {name}: {json.dumps(answer, ensure_ascii=False)}", flush=True)
+        if not ok and last:
+            print(f"     finish_reason {last['finish']}, {last['tokens']} tokens, reasoning: ...{(last['reasoning'] or '')[-300:]!r}", flush=True)
 
     def ask(messages, **kw):
-        b = {"messages": messages, "temperature": 0, "max_tokens": a.max_tokens or (3000 if a.thinking else 300), **kw}
-        if not a.thinking:
-            b["chat_template_kwargs"] = {"enable_thinking": False}
+        b = {"messages": messages, "temperature": 0, "max_tokens": a.max_tokens or (3000 if a.thinking else 1500 if glimmer else 300), **effort, **kw}
+        last.clear()
         q = urllib.request.Request(url + "/v1/chat/completions", json.dumps(b).encode(), {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(q, timeout=900) as r:
-                return json.load(r)["choices"][0]["message"]
+                d = json.load(r)
+            c = d["choices"][0]
+            last.update(finish=c.get("finish_reason"), tokens=d["usage"]["completion_tokens"], reasoning=c["message"].get("reasoning_content"))
+            return c["message"]
         except urllib.error.HTTPError as e:
             return {"content": f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}", "error": True}
         except OSError as e:
@@ -129,7 +138,7 @@ def main():
         except subprocess.TimeoutExpired:
             srv.kill()
     print(json.dumps({"kind": "vision_cell", "chip": sysctl("machdep.cpu.brand_string"), "memory_gb": int(sysctl("hw.memsize")) >> 30,
-                      "macos": platform.mac_ver()[0], "model": Path(a.model).name, "thinking": a.thinking,
+                      "macos": platform.mac_ver()[0], "model": Path(a.model).name, "thinking": a.thinking or ("low" if glimmer else False),
                       "version": subprocess.run([a.exe, "--version"], capture_output=True, text=True).stdout.strip(),
                       "exe_sha256": hashlib.sha256(Path(a.exe).read_bytes()).hexdigest()[:16], "items": items, "fails": fails},
                      ensure_ascii=False))
