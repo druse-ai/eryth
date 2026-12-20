@@ -100,6 +100,16 @@ class TestToolCallRules(unittest.TestCase):
             self.assertEqual((sr, sc, scalls), (r or "", c, [x["function"] for x in calls]), (text, seed))
         return c, calls
 
+    def test_second_close_with_thinking_off(self):
+        # the prompt ends in "<think></think>"; the model sometimes closes the block again before it answers
+        for text, want in (("</think>GATE 83", "GATE 83"), ("\n</think>\n\nGATE 83", "GATE 83"), ("</think>", ""),
+                           ("GATE </think> 83", "GATE </think> 83"), ("</thin air", "</thin air"), ("</th", "</th"),
+                           ("<b>83</b>", "<b>83</b>"), ("</think></think>x", "</think>x")):
+            with self.subTest(text):
+                self.assertEqual(self.both(text, thinking=False), (want, []))
+        c, calls = self.both("</think>" + LS_CALL, thinking=False)
+        self.assertEqual((c, len(calls)), ("", 1))
+
     def test_no_tools_means_no_calls(self):
         # tool_choice "none" (the server drops the tools) or no tools at all: the markup is plain content
         c, calls = self.both("ok</think>Here: " + LS_CALL, tools=None)

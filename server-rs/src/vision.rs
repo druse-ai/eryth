@@ -30,6 +30,8 @@ pub const MAX_IMAGES: usize = 64;
 const MAX_REQUEST_PIXELS: u64 = 64 << 20;
 /// default --image-max-pixels: 4096 tokens; the model itself goes to 16777216
 pub const DEFAULT_MAX_PIXELS: u64 = 4 << 20;
+/// what --image-min-pixels and --image-max-pixels accept
+pub const PIXELS: std::ops::RangeInclusive<u64> = 65536..=16777216;
 /// seconds a helper process may take, of CPU time and of wall time
 const HELPER_CPU_S: u64 = 20;
 const HELPER_WALL: Duration = Duration::from_secs(30);
@@ -69,8 +71,9 @@ pub struct Config {
 
 impl Config {
     /// None: the model has no vision tower, or one that needs other preprocessing than this one. `cap`: the largest
-    /// resized image (--image-max-pixels).
-    pub fn load(model: &Path, cap: u64) -> Option<Config> {
+    /// resized image (--image-max-pixels). `floor`: Qwen4's images are enlarged to at least that many pixels
+    /// (--image-min-pixels; the model's own minimum applies too).
+    pub fn load(model: &Path, floor: u64, cap: u64) -> Option<Config> {
         let read = |name: &str| -> Option<Value> {
             serde_json::from_slice(&std::fs::read(model.join(name)).ok()?).ok()
         };
@@ -96,7 +99,7 @@ impl Config {
             return None;
         }
         let size = p.get("size").cloned().unwrap_or(json!({}));
-        let min_pixels = n(&size, "shortest_edge", 65536)?;
+        let min_pixels = n(&size, "shortest_edge", 65536)?.max(floor);
         let max_pixels = n(&size, "longest_edge", 16777216)?.min(cap).max(min_pixels);
         Some(Config { prep: Prep::Qwen, pad, factor: (patch * merge) as u32, min_pixels, max_pixels })
     }
@@ -173,6 +176,15 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     assert!(b.len() <= u32::MAX as usize);
     unsafe { CC_SHA256(b.as_ptr(), b.len() as u32, out.as_mut_ptr()) };
     out
+}
+
+/// Rounding both sides up to whole tokens can take an enlarged image past the minimum (2.8 times at 65536 pixels and
+/// aspect ratio 200), and it must still fit the maximum.
+pub fn check_limits(min: u64, max: u64) -> Result<(), String> {
+    if min > *PIXELS.start() && min > max / 4 {
+        return Err(format!("--image-min-pixels {min} must be at most a quarter of --image-max-pixels ({max})"));
+    }
+    Ok(())
 }
 
 // ---- the resize (transformers, torch) ----
@@ -670,13 +682,14 @@ impl Prompt {
 /// model and path must be C strings, w, h and rgb valid pointers, err a buffer of errn > 0 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn eryth_image_load(
-    model: *const c_char, path: *const c_char, max_pixels: u64, w: *mut u32, h: *mut u32, rgb: *mut *mut u8,
-    err: *mut c_char, errn: usize,
+    model: *const c_char, path: *const c_char, min_pixels: u64, max_pixels: u64, w: *mut u32, h: *mut u32,
+    rgb: *mut *mut u8, err: *mut c_char, errn: usize,
 ) -> c_int {
     let s = |p: *const c_char| CStr::from_ptr(p).to_string_lossy().into_owned();
     let run = || -> Result<Image, String> {
         let cap = if max_pixels == 0 { DEFAULT_MAX_PIXELS } else { max_pixels };
-        let c = Config::load(Path::new(&s(model)), cap).ok_or("this model takes no images")?;
+        check_limits(min_pixels, cap)?;
+        let c = Config::load(Path::new(&s(model)), min_pixels, cap).ok_or("this model takes no images")?;
         let mut file = vec![];
         let f = std::fs::File::open(s(path)).map_err(|e| e.to_string())?;
         f.take(MAX_FILE as u64 + 1).read_to_end(&mut file).map_err(|e| e.to_string())?;

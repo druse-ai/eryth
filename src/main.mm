@@ -66,20 +66,20 @@ void page_in(Engine& e) {
 // server-rs (Rust, linked in by build.sh): `eryth server` (the OpenAI-compatible server, which runs this binary's
 // `serve` as its engine), `eryth report`, --version and --help
 extern "C" int eryth_server_main(int argc, char** argv);
-extern "C" int eryth_image_load(const char* model, const char* path, uint64_t max_pixels, uint32_t* w, uint32_t* h, uint8_t** rgb,
-                                char* err, size_t errn);
+extern "C" int eryth_image_load(const char* model, const char* path, uint64_t min_pixels, uint64_t max_pixels, uint32_t* w,
+                                uint32_t* h, uint8_t** rgb, char* err, size_t errn);
 extern "C" void eryth_image_free(uint8_t* rgb, uint32_t w, uint32_t h);
 #endif
 
-std::vector<ImageIn> load_images(const std::string& model, const std::vector<std::string>& files, uint64_t max_pixels) {
+std::vector<ImageIn> load_images(const std::string& model, const std::vector<std::string>& files, uint64_t min_pixels, uint64_t max_pixels) {
   std::vector<ImageIn> v;
 #ifdef ERYTH_NO_SERVER
-  (void)model; (void)max_pixels;
+  (void)model; (void)min_pixels; (void)max_pixels;
   if (!files.empty()) die("--image needs a build with the server part (it decodes the image files)");
 #else
   for (const std::string& f : files) {
     uint32_t w = 0, h = 0; uint8_t* p = nullptr; char err[512] = "";
-    if (eryth_image_load(model.c_str(), f.c_str(), max_pixels, &w, &h, &p, err, sizeof(err))) die("--image %s: %s", f.c_str(), err);
+    if (eryth_image_load(model.c_str(), f.c_str(), min_pixels, max_pixels, &w, &h, &p, err, sizeof(err))) die("--image %s: %s", f.c_str(), err);
     ImageIn im;
     im.w = (int)w; im.h = (int)h; im.rgb.assign(p, p + (size_t)w * h * 3); im.hash = f;
     eryth_image_free(p, w, h);
@@ -181,17 +181,17 @@ int main(int argc, char** argv) {
     bool bw = false, quiet = false, prof = false, nonax = false;
     std::vector<std::string> image_files;
     std::string dump_vision;
-    uint64_t image_max = 0;  // 0: the server's default
+    uint64_t image_min = 0, image_max = 0;  // 0: the server's default
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       auto nx = [&]() { if (i + 1 >= argc) die("missing value for %s", a.c_str()); return std::string(argv[++i]); };
       if (a == "--model") model = nx();
       else if (a == "--ids") ids_path = nx();
       else if (a == "--image") image_files.push_back(nx());
-      else if (a == "--image-max-pixels") {
+      else if (a == "--image-max-pixels" || a == "--image-min-pixels") {
         long long x; JV v; v.t = JV::NUM; v.s = nx();
-        if (!v.is_int(65536, 16777216, &x)) die("--image-max-pixels must be an integer in [65536, 16777216]");
-        image_max = (uint64_t)x;
+        if (!v.is_int(65536, 16777216, &x)) die("%s must be an integer in [65536, 16777216]", a.c_str());
+        (a == "--image-max-pixels" ? image_max : image_min) = (uint64_t)x;
       }
       else if (a == "--dump-vision") dump_vision = nx();
       else if (a == "--gen") gen = atoi(nx().c_str());
@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
       else die("unknown arg %s", a.c_str());
     }
     if (model.empty()) die("usage: eryth --model DIR --ids FILE [--gen N] [--preset fastest|balanced|max-context|exact|none]\n"
-                           "  [--image FILE]... (one per image token in the ids) [--image-max-pixels N] [--dump-vision DIR]\n"
+                           "  [--image FILE]... (one per image token in the ids) [--image-min-pixels N] [--image-max-pixels N] [--dump-vision DIR]\n"
                            "  flags that override the preset: [--ctx N|auto] [--kv 8|16] [--spec K] [--mtp K] [--mtp-weights FILE|off]\n"
                            "  [--dflash DIR|off [--df K] [--draft auto]] [--nsg N] [--out FILE] [--dump-logits FILE]\n"
                            "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--exact-plain] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
       die("--dump-logits records plain decoding only: drop --mtp K, --df K and --draft auto (drafter weights may stay)");
     if (!dump_logits.empty() && (prof || vbench > 0 || !tf_path.empty()))
       die("--dump-logits records a decode run: not with --profile, --verify-bench or --tf");
-    std::vector<ImageIn> imgs = load_images(model, image_files, image_max);
+    std::vector<ImageIn> imgs = load_images(model, image_files, image_min, image_max);
     apply_tune(tune, nsg);  // before Engine: its knobs are read from the environment when it is constructed
     Engine e;
     e.kvbits = kv;

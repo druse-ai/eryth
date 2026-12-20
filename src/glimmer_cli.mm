@@ -135,7 +135,7 @@ int glimmer_main(int argc, char** argv) {
       std::string err = glimmer_shape(model, e.S);
       if (!err.empty()) die("%s", err.c_str());
     }
-    const std::vector<ImageIn> loaded = load_images(model, image_files, image_max);
+    const std::vector<ImageIn> loaded = load_images(model, image_files, 0, image_max);
     std::vector<ImageIn> imgs = loaded;
     e.model_dir = model;
     if (!imgs.empty() && !e.vision_error().empty()) die("--image: %s", e.vision_error().c_str());

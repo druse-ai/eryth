@@ -44,14 +44,14 @@ def load_pil(path):
     return im.convert("RGB")
 
 
-def processor(max_pixels=MAX):
+def processor(max_pixels=MAX, min_pixels=MIN):
     from transformers import Qwen2VLImageProcessor
-    return Qwen2VLImageProcessor(size={"shortest_edge": MIN, "longest_edge": max_pixels}, patch_size=16, temporal_patch_size=2,
+    return Qwen2VLImageProcessor(size={"shortest_edge": min_pixels, "longest_edge": max_pixels}, patch_size=16, temporal_patch_size=2,
                                  merge_size=2, image_mean=[0.5] * 3, image_std=[0.5] * 3)
 
 
-def eryth_rgb(binary, path, max_pixels=MAX):
-    r = subprocess.run([binary, "server", "--image-helper", "qwen", str(FACTOR), str(MIN), str(max_pixels)],
+def eryth_rgb(binary, path, max_pixels=MAX, min_pixels=MIN):
+    r = subprocess.run([binary, "server", "--image-helper", "qwen", str(FACTOR), str(min_pixels), str(max_pixels)],
                        input=path.read_bytes(), capture_output=True)
     if r.returncode:
         sys.exit(f"{path.name}: {r.stderr.decode()}")
@@ -70,11 +70,11 @@ def unpatch(pv, grid):
 
 def cmd_pixels(a):
     bad, hashes = 0, {}
-    proc = processor()
+    proc = processor(min_pixels=a.min_pixels)
     for path in images(a):
         out = proc(images=[load_pil(path)], return_tensors="np")
         ref, same = unpatch(out["pixel_values"], out["image_grid_thw"][0])
-        got = eryth_rgb(a.eryth, path)
+        got = eryth_rgb(a.eryth, path, min_pixels=a.min_pixels)
         ok = got.shape == ref.shape and same
         d = np.abs(got.astype(int) - ref.astype(int)) if ok else np.array([255])
         # another decoder may round a lossy file differently; everything else must be the same bytes
@@ -212,6 +212,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["pixels", "tower", "compare", "text", "positions"])
     ap.add_argument("images", nargs="*")
+    ap.add_argument("--min-pixels", type=int, default=MIN, help="pixels: as eryth's --image-min-pixels")
     for f in ("--eryth", "--model", "--out", "--ref", "--got", "--ids", "--tokens"):
         ap.add_argument(f)
     a = ap.parse_args()

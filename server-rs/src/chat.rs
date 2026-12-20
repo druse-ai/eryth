@@ -501,6 +501,12 @@ fn parse_call(body: &str, types: &ParamTypes) -> Option<(Value, Value)> {
     args.is_object().then_some((Value::String(name), args))
 }
 
+/// The answer without a leading `</think>`. With thinking off the prompt ends in `<think></think>`, and the model
+/// sometimes starts its answer by closing that block once more.
+fn after_second_close(text: &str) -> &str {
+    text.trim_start_matches(py::is_space).strip_prefix("</think>").unwrap_or(text)
+}
+
 pub struct Parsed {
     pub reasoning: Option<String>,
     pub content: String,
@@ -517,7 +523,7 @@ pub fn random_hex(n_bytes: usize) -> String {
 /// Generated text (stop token removed) -> (reasoning or None, content, tool_calls), in the model's dialect. Glimmer:
 /// glimmer::parse_output (`thinking` is not used: its reasoning is its `self` messages). Qwen4: `thinking`: the prompt ended
 /// in an open `<think>`, so everything before `</think>` is reasoning (all of it if the model never closed the
-/// block). `tools`: the request's tools; without them (none sent, or tool_choice "none") no output is a tool call.
+/// block). Without it the prompt ended in a closed, empty block; after_second_close() applies. `tools`: the request's tools; without them (none sent, or tool_choice "none") no output is a tool call.
 /// `finished`: the reply ended on a stop token or stop string; only then may the last call lack its `</tool_call>`
 /// (its function block must still be complete). If any call is malformed, undeclared or cut off, every call stays in
 /// content as text; otherwise the text around the calls (before, between, after) is content.
@@ -536,6 +542,8 @@ pub fn parse_output(dialect: Dialect, text: &str, thinking: bool, tools: Option<
             if r.trim_start_matches(py::is_space).starts_with("<think>") { r.replacen("<think>", "", 1) } else { r };
         reasoning = Some(py::strip(&r).to_string());
         text = rest;
+    } else {
+        text = after_second_close(&text).to_string();
     }
     let mut calls = Vec::new();
     let tools_on = tools.map(py::truthy).unwrap_or(false);
@@ -743,7 +751,7 @@ impl StreamParser {
             return glimmer::emit(self, text, fin, finished);
         }
         let mut out = vec![];
-        let mut rest: Option<&str> = Some(text);
+        let rest: Option<&str>;
         if self.thinking {
             if self.think_end.is_none() {
                 let start = floor_boundary(text, self.think_searched.saturating_sub(7));
@@ -772,6 +780,12 @@ impl StreamParser {
             }
             let target = py::strip(r).to_string();
             out.extend(delta("reasoning_content", &mut self.reasoning, target)?);
+        } else {
+            let start = text.trim_start_matches(py::is_space);
+            if !fin && start.len() < 8 && "</think>".starts_with(start) {
+                return Ok(out); // may still become the tag parse_output drops
+            }
+            rest = Some(after_second_close(text));
         }
         let Some(rest) = rest else { return Ok(out) };
         let Some(i) = rest.find("<tool_call>").filter(|_| self.tools_on) else {
