@@ -3,6 +3,8 @@
 eryth takes still images in the prompt of models with a vision tower, through the server and the CLI. This page
 describes Qwen4-35B-A3B; [Muse Glimmer 1.5](glimmer-vision.md) shares the requests, limits and protocol.
 A text-only context doesn't use any of this: the tower's kernels and buffers are made when the first image arrives.
+Snapshots may keep the tower as mlx-lm or as mlx-vlm writes it: they differ in tensor names and in the order of the patch
+embedding's weights, which eryth reorders before the first image.
 
 ## Use
 
@@ -78,6 +80,7 @@ References: transformers 5.27.1 with torchvision (pixels, tower, positions) and 
 | tower vs transformers in fp32 | the relative L2 error is no larger than that of transformers' own bf16 run, and every token's cosine is at least 0.999 | `tools/vision_ref.py tower`, `build/eryth --image FILE --dump-vision DIR`, `tools/vision_ref.py compare` |
 | positions vs transformers | 200 random layouts of text and images are equal | `tools/vision_ref.py positions --eryth build/eryth` |
 | greedy text vs mlx-vlm, teacher-forced | reported, not a pass or fail: mlx-vlm's text is not bit-identical to eryth's without images either ([correctness](correctness.md)) | `tools/vision_ref.py text` |
+| a model on a Mac, through the server | a photo, a sign, a chart, a follow-up in a second turn and a tool call are answered correctly | `tools/vision_cell.py --model DIR` |
 | split prefill, snapshots, truncate, refused images, text after images | the full next-token logits are the same bytes as one fresh prefill's | `tools/vision_check.py --model M` |
 | drafters with images | lookup, MTP and DFlash give the plain greedy tokens | `tools/vision_check.py --mtp-weights FILE --dflash DIR` |
 | server on the real model | the answers name what the images show; cached and drafted equal uncached and plain | `tools/vision_server_check.py --model M` |
