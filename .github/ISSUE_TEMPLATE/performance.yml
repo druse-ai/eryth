@@ -1,0 +1,35 @@
+name: Slow decoding or prefill
+description: eryth is slower than you expect on your Mac
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please run `eryth report` and paste the file it writes below. It runs each drafting mode on a fixed public
+        prompt (3 rounds; `--quick` for 1) and records the machine, the build, the model and the presets. It holds
+        no file path, no host name and no prompt of yours ([what it holds](https://github.com/druse-ai/eryth/blob/main/docs/report.md)).
+
+        ```
+        eryth report --model <snapshot dir>
+        ```
+
+        Close other GPU-heavy apps first, and keep the Mac on power.
+  - type: textarea
+    id: report
+    attributes:
+      label: eryth report
+      description: The JSON that `eryth report` printed (also in the eryth-report-*.json file it wrote).
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: The speed you expected, and where the number comes from (our benchmarks, another engine on the same Mac, an earlier eryth).
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: For example, a longer prompt where it gets slow, or the command or request you ran.

@@ -1,0 +1,76 @@
+{
+ "set": "eryth-prompts-v1 (Muse Glimmer 1.5 tokenizer and chat template)",
+ "sources_sha256": "1cd847d083e4a7d1cb3b1027e8232728c8b33f7c44aaca6ce9ccec13b27879f7",
+ "tokenizer_sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+ "chat_template_sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+ "current_date": "2026-12-18",
+ "built_with": {
+  "tokenizers": "0.23.3"
+ },
+ "lengths": [
+  {
+   "length": 2048,
+   "tokens": 1792,
+   "prose_cut_tokens": 1177,
+   "code_cut_tokens": 393,
+   "ids": {
+    "file": "ids_2048.txt",
+    "bytes": 8633,
+    "sha256": "13bec8cd68e5a053ddb75b5ae0c5a662cfefb22394ea21ed9fa850d4244a8e73"
+   },
+   "prompt": {
+    "file": "prompt_2048.txt",
+    "bytes": 7932,
+    "sha256": "1cfdf64ffdf08ae9a99c97ad9ed3cef104bdc712a4685752584d75333a34b25a"
+   }
+  },
+  {
+   "length": 8192,
+   "tokens": 7936,
+   "prose_cut_tokens": 5785,
+   "code_cut_tokens": 1929,
+   "ids": {
+    "file": "ids_8192.txt",
+    "bytes": 38330,
+    "sha256": "b422ec14a14d5f1a6f065a5ab0fc32c6a6e8b8ac564f2bba3d62b6c836ead54a"
+   },
+   "prompt": {
+    "file": "prompt_8192.txt",
+    "bytes": 34142,
+    "sha256": "9d81a20710d5400ea749b1287a188fe2834d43d40829faea8f79087f5ff73150"
+   }
+  },
+  {
+   "length": 16384,
+   "tokens": 16128,
+   "prose_cut_tokens": 11929,
+   "code_cut_tokens": 3977,
+   "ids": {
+    "file": "ids_16384.txt",
+    "bytes": 77865,
+    "sha256": "ac3c908e9989f8d2a1ebe38e146d9c92914396a0295f03195019d4d34fc60375"
+   },
+   "prompt": {
+    "file": "prompt_16384.txt",
+    "bytes": 69509,
+    "sha256": "a49718a6214c20537e7c011ef0b4d10d64f4b36ff2abad4f1d16d9a8f3b93168"
+   }
+  },
+  {
+   "length": 32768,
+   "tokens": 32512,
+   "prose_cut_tokens": 24217,
+   "code_cut_tokens": 8073,
+   "ids": {
+    "file": "ids_32768.txt",
+    "bytes": 157079,
+    "sha256": "ed2fd50fee1df379dbe75316c28effc9fcb08399fc1970f69e366cf3642e70be"
+   },
+   "prompt": {
+    "file": "prompt_32768.txt",
+    "bytes": 140107,
+    "sha256": "2f0b6b5d9a38047fff32a4abda2b3b214ad4dc650eee6cdc256f9e414b3c3843"
+   }
+  }
+ ]
+}

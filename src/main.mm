@@ -2,6 +2,8 @@
 // point of every subcommand.
 #include "cli.h"
 #include "presets.h"
+#include "models.h"
+#include "glimmer.h"
 
 // ------------------------------------------------------------------ main / CLI
 // token ids separated by whitespace and/or commas; every id must be in [0, vocab) and the whole file must parse
@@ -62,7 +64,7 @@ void page_in(Engine& e) {
 
 #ifndef ERYTH_NO_SERVER
 // server-rs (Rust, linked in by build.sh): `eryth server` (the OpenAI-compatible server, which runs this binary's
-// `serve` as its engine), --version and --help
+// `serve` as its engine), `eryth report`, --version and --help
 extern "C" int eryth_server_main(int argc, char** argv);
 extern "C" int eryth_image_load(const char* model, const char* path, uint64_t max_pixels, uint32_t* w, uint32_t* h, uint8_t** rgb,
                                 char* err, size_t errn);
@@ -101,11 +103,14 @@ static std::vector<int> expand_images(Engine& e, const std::vector<int>& ids, st
 }
 
 int main(int argc, char** argv) {
-  if (argc > 1 && std::string(argv[1]) == "serve") return serve_main(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "serve") {
+    if (const ModelUnit* u = model_unit_for(argc, argv)) return u->cli(argc, argv);  // another model's engine
+    return serve_main(argc, argv);
+  }
 #ifndef ERYTH_NO_SERVER
   {
     std::string a = argc > 1 ? argv[1] : "help";
-    if (a == "server" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
+    if (a == "server" || a == "report" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
       return eryth_server_main(argc, argv);
   }
 #endif
@@ -129,9 +134,9 @@ int main(int argc, char** argv) {
       printf("%s\n", info_json(in).c_str());
       return 0;
     }
-    if (what != "generate") die("selftest-serve info NAME | generate LINE");
+    if (what != "generate" && what != "generate-glimmer") die("selftest-serve info NAME | generate[-glimmer] LINE");
     ServeReq q(argv[3]);  // LINE: the fields a generate request carries, or the request's error
-    GenReq g = gen_req(q);
+    GenReq g = gen_req(q, what == "generate" ? NTMAX - 1 : Glimmer::NTMAX - 1);  // each engine's dflash range
     if (!q.bad.empty()) { printf("{\"ok\": false, \"error\": %s}\n", jstr(q.bad).c_str()); return 1; }
     printf("{\"ok\": true, \"temperature\": %.9g, \"top_p\": %.9g, \"min_p\": %.9g, \"top_k\": %d, \"seed\": %lld, "
            "\"max_tokens\": %d, \"spec\": %d, \"mtp\": %d, \"dflash\": %d, \"draft\": %s, \"stream\": %s, \"stop_ids\": %s}\n",
@@ -163,6 +168,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "selftest-drafters") return selftest_drafters(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "presets") return presets_main(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-presets") return selftest_presets();
+  if (const ModelUnit* u = model_unit_for(argc, argv)) return u->cli(argc, argv);  // another model's engine
   @autoreleasepool {
     std::string model, ids_path, out_path, dump_logits, dump_layers;
     int probe = -1;
@@ -242,7 +248,7 @@ int main(int argc, char** argv) {
                            "  flags that override the preset: [--ctx N|auto] [--kv 8|16] [--spec K] [--mtp K] [--mtp-weights FILE|off]\n"
                            "  [--dflash DIR|off [--df K] [--draft auto]] [--nsg N] [--out FILE] [--dump-logits FILE]\n"
                            "  [--dump-layers FILE] [--bw] [--no-nax] [--tune FILE|off] [--exact-plain] [--tf IDS --tf-out FILE] [--verify-bench REPS]\n"
-                           "  eryth presets [--model DIR] [--json] | eryth drafters --model DIR | eryth serve ... | eryth chip\n"
+                           "  eryth presets [--model DIR] [--json] | eryth drafters --model DIR | eryth serve ... | eryth chip | eryth report\n"
                            "  eryth tune --model DIR [autotune.py args]");
     rq.mtpw = mtpw; rq.dfdir = dfdir; rq.df = dfk; rq.draft_auto = dfauto; rq.draft_test = !draft_test.empty();
     rq.plain = !fastx; rq.rsplit = fastrs; rq.puniq = fastpu; rq.nonax = nonax;

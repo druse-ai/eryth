@@ -41,6 +41,48 @@ int selftest_spec() {
     printf("%s %-36s p support %zu, q support %zu: TV(out, p) %.5f (plain draws from p: %.5f), accept %.4f "
            "(expected %.4f)\n", ok ? "PASS" : "FAIL", cs.name, P.idx.size(), Q.idx.size(), tv, tv_base, ar, overlap);
   }
+  // spec_accept_sparse: q over 16 candidates (one token twice, two outside p's top_k) and a one-hot q (prompt lookup)
+  {
+    Engine::SampleP sp = a;
+    Engine::Dist P = Engine::dist(lp.data(), sh.VOCAB, sp);
+    std::vector<double> pv = Engine::dense(P, sh.VOCAB);
+    int qi[16];
+    float qp[16], qt = 0;
+    for (int k = 0; k < 16; ++k) { qi[k] = k < 14 ? 1000 + 3 * k : 1064 + k; qp[k] = 1.f + (float)(k % 5); qt += qp[k]; }
+    qi[15] = qi[0];
+    for (float& x : qp) x /= qt;
+    const int one_tok = P.idx[1];
+    const float one = 1.f;
+    for (int pass = 0; pass < 2; ++pass) {
+      const int* q_i = pass ? &one_tok : qi;
+      const float* q_p = pass ? &one : qp;
+      const int nq = pass ? 1 : 16;
+      std::vector<int> cnt(sh.VOCAB, 0), base(sh.VOCAB, 0);
+      int acc = 0;
+      for (int n = 0; n < N; ++n) {
+        std::uniform_real_distribution<double> ud(0.0, 1.0);
+        double u = ud(g);
+        int k = 0;
+        for (; k < nq - 1; ++k) { u -= q_p[k]; if (u < 0) break; }
+        const int d = q_i[k];
+        int r = -1;
+        if (Engine::spec_accept_sparse(P, q_i, q_p, nq, d, g, &r)) { ++acc; ++cnt[d]; } else ++cnt[r];
+        ++base[Engine::draw(P, g)];
+      }
+      double tv = 0, tv_base = 0, overlap = 0;
+      std::vector<double> qv(sh.VOCAB, 0.0);
+      for (int k = 0; k < nq; ++k) qv[q_i[k]] += q_p[k];
+      for (int i = 0; i < sh.VOCAB; ++i) {
+        tv += fabs(cnt[i] / (double)N - pv[i]); tv_base += fabs(base[i] / (double)N - pv[i]); overlap += std::min(pv[i], qv[i]);
+      }
+      tv /= 2; tv_base /= 2;
+      const double ar = acc / (double)N;
+      const bool ok = tv < 2.5 * tv_base + 1e-3 && fabs(ar - overlap) < 0.003;
+      fail += !ok;
+      printf("%s %-36s TV(out, p) %.5f (plain draws from p: %.5f), accept %.4f (expected %.4f)\n", ok ? "PASS" : "FAIL",
+             pass ? "sparse q, one token (lookup)" : "sparse q, 16 candidates", tv, tv_base, ar, overlap);
+    }
+  }
   return fail ? 1 : 0;
 }
 

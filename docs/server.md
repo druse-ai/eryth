@@ -17,17 +17,23 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - `GET /v1/models`; its `meta` has the context, the preset and the settings it resolved to.
   - `GET /props`: `preset`, `settings` ([fields](protocol.md#presets)), `default_generation_settings.n_ctx` and
     `draft_default` (`"preset"`, or the `--spec` / `--mtp` values).
+  - `GET /report`: [`eryth report`](report.md) without the sweep, plus the preset and settings this server runs.
+    One at a time: a request that comes while a report is being made gets 503.
   - `GET /health` answers 503 until the engine's first `info` reply, then 200 with the cache totals.
-  - Requests run one at a time, in arrival order, on one worker thread that owns the engine.
+  - Generation requests run one at a time, in arrival order, on one worker thread that owns the engine.
 - **Prompt.** The model's own `chat_template.jinja` is rendered the way transformers' `apply_chat_template` does it:
   trim_blocks/lstrip_blocks, `{% generation %}` rendered as its body, transformers' `tojson` (Python's
-  `json.dumps`, byte for byte), Python's `str()` for printed values, `dict.get`, `raise_exception`. The prompt is
-  then tokenized with `tokenizer.json`.
+  `json.dumps`, byte for byte), Python's `str()` for printed values, `dict.get`, `raise_exception`, `strftime_now`.
+  The prompt is then tokenized with `tokenizer.json`.
+  - The chat format follows the model: Muse Glimmer when `config.json`'s `model_type` is `muse_glimmer` (or, with no
+    `model_type`, when the template writes `<atem:function_calls>`), Qwen4 otherwise. Output parsing below is
+    Qwen4's; [Glimmer's](muse-glimmer.md#chat-format) has its own.
   - `chat_template_kwargs` are passed through: `enable_thinking`, `preserve_thinking` (template default true) and
-    `reasoning_effort`. A top-level `reasoning_effort` is accepted too; `medium` maps to `high`.
+    `reasoning_effort`. A top-level `reasoning_effort` is accepted too; for Qwen4 `medium` maps to `high`.
   - String tool-call arguments are JSON-decoded first, because the template reads them only as dicts.
   - Checked against transformers 5.27.1: the text and the ids are identical for 10 message lists (tools, tool
-    results out of order, reasoning kept or dropped, thinking off, every effort). See `tests/ref.json`.
+    results out of order, reasoning kept or dropped, thinking off, every effort). See `tests/ref.json`; Glimmer's
+    10 are in `tests/ref_glimmer.json`.
 - **Output.**
   - `</think>` splits off `reasoning_content`. A reply with no `</think>` is all reasoning.
   - `<tool_call><function=..><parameter=..>` blocks become OpenAI `tool_calls`. Parameter values stay strings unless
@@ -98,14 +104,17 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
 - **Images.** `image_url` content parts with `data:` URLs (PNG, JPEG, WebP, GIF); the server never fetches a URL.
   Limits, resizing and the timing fields: [vision](vision.md).
 - **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|max-context|exact|none`,
-  default balanced; [presets](presets.md)) loads the drafters `eryth drafters --model DIR` made, and every
-  request drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding). Greedy
-  replies are the plain greedy replies, sampled ones follow the model's distribution (a `seed` gives other tokens
-  than without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted
-  a reply, and `draft_n` / `draft_n_accepted` how many draft tokens there were and how many were kept.
+  default balanced; [presets](presets.md)) loads the drafters `eryth drafters --model DIR` made, and every request
+  drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding); Muse Glimmer drafts
+  both with DFlash 2 and prompt lookup ([Glimmer drafting](muse-glimmer-dflash.md)). Greedy replies are the plain
+  greedy replies (Glimmer's default on M5 checks them against the reference instead), sampled ones follow the model's
+  distribution (a `seed` gives other tokens than without drafts). `--exact-plain` (or `--preset exact`) turns drafting
+  off. `timings.draft` says what drafted a reply, and `draft_n` / `draft_n_accepted` how many draft tokens there were
+  and how many were kept.
 - **Draft flags** replace the preset's choice for every request: `--mtp K` (1-3; the preset finds the head, or
-  `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly.
-  The two are exclusive. `--mtp K` without an MTP head is an error at startup.
+  `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly
+  (Qwen4; Muse Glimmer's prompt lookup is part of its DFlash drafting, and it refuses both). The two are exclusive.
+  `--mtp K` without an MTP head is an error at startup.
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed). One that does not come up again is tried again after 1 s, 2 s and so on up to every
   minute; until then requests get 503.
@@ -130,12 +139,13 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
   logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 117 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
+  the protocol: 145 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
   state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
-  files and options, drafter downloads from a local server). They drive `build/eryth` as a black box
+  files and options, drafter downloads from a local server, a Glimmer tool-call round trip). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
-  `tests/ref.json` holds the transformers renderings and token ids the template tests compare against.
+  `tests/ref.json` and `tests/ref_glimmer.json` hold the transformers renderings and token ids the template tests
+  compare against (`tests/make_ref.py` makes them).
 
 The `eryth` binary with the server is 4.9 MB stripped (`ERYTH_STRIP=1 ./build.sh`; about 7 MB unstripped); the
 server is built with opt-level "s". The wheel is 1.9 MB.

@@ -88,6 +88,27 @@ bool Engine::spec_accept(const Dist& p, const std::vector<double>& qv, int d, st
   return false;
 }
 
+bool Engine::spec_accept_sparse(const Dist& p, const int* qidx, const float* qp, int nq, int d, std::mt19937_64& rng,
+                                int* repl) {
+  auto q = [&](int t) {  // q's mass on token t (a token may appear more than once among the candidates)
+    double s = 0;
+    for (int k = 0; k < nq; ++k) if (qidx[k] == t) s += qp[k];
+    return s;
+  };
+  double pd = 0;
+  for (size_t i = 0; i < p.idx.size(); ++i) if (p.idx[i] == d) { pd = p.w[i] / p.tot; break; }
+  const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+  if (u * q(d) < pd) return true;
+  std::vector<double> r(p.idx.size());
+  double tot = 0;
+  for (size_t i = 0; i < p.idx.size(); ++i) { r[i] = std::max(0.0, p.w[i] / p.tot - q(p.idx[i])); tot += r[i]; }
+  if (tot <= 0) { *repl = draw(p, rng); return false; }
+  double v = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * tot;
+  *repl = p.idx.back();
+  for (size_t i = 0; i < p.idx.size(); ++i) { v -= r[i]; if (v < 0) { *repl = p.idx[i]; break; } }
+  return false;
+}
+
 std::vector<double> Engine::dense(const Dist& d, int vocab) {
   std::vector<double> v(vocab, 0.0);
   for (size_t i = 0; i < d.idx.size(); ++i) v[d.idx[i]] = d.w[i] / d.tot;

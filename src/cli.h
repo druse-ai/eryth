@@ -39,6 +39,22 @@ inline void status(const char* fmt, ...) {
   fprintf(stderr, "[%s] %s\n", ts, msg);
 }
 
+// printf into a std::string sized to fit (no fixed buffer); an encoding error stops the process
+inline std::string strf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+inline std::string strf(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(nullptr, 0, fmt, ap);
+  va_end(ap);
+  if (n < 0) die("strf: cannot format \"%s\"", fmt);
+  std::string s((size_t)n, '\0');
+  va_start(ap, fmt);
+  const int m = vsnprintf(s.data(), (size_t)n + 1, fmt, ap);
+  va_end(ap);
+  if (m != n) die("strf: \"%s\" formatted to %d then %d bytes", fmt, n, m);
+  return s;
+}
+
 // ------------------------------------------------------------------ serve mode (serve.mm)
 // One request line of `eryth serve` (docs/protocol.md). Fields are read by type: absent or null gives the default,
 // a field of another type is the request's error (the first one found), never a silent default.
@@ -117,7 +133,7 @@ struct ServeInfo {
 
 std::string write_dump(int dirfd, const std::string& name, const void* data, size_t n);
 int open_dump_dir(const std::string& dir);
-GenReq gen_req(ServeReq& q);
+GenReq gen_req(ServeReq& q, int df_max);  // df_max: the engine's largest dflash value
 std::string info_json(const ServeInfo& i);
 int serve_main(int argc, char** argv);
 
@@ -139,6 +155,9 @@ int drafters_main(int argc, char** argv);
 // the checked readers presets.mm uses too
 struct StEntry;
 std::string drafter_cache();
+std::string glimmer_drafter_cache();                       // <cache>/glimmer/dflash2: where `eryth drafters` puts it
+bool is_glimmer(const std::string& dir);                   // config.json model_type is muse_glimmer
+std::string glimmer_drafter_for(const std::string& model);  // the Glimmer model's DFlash 2 drafter found, or ""
 std::string read_file(const std::string& p, size_t cap = 1 << 26);
 bool json_obj(const std::string& s, JV& v);
 bool st_read(const std::string& p, JV* h, std::map<std::string, StEntry>* ent = nullptr, uint64_t* hlen = nullptr);

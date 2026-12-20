@@ -3,6 +3,7 @@
 No model, no GPU, no network beyond 127.0.0.1. ERYTH_BIN: the eryth binary (default ../../build/eryth).
 """
 import hashlib
+import json
 import http.server
 import os
 import subprocess
@@ -155,6 +156,59 @@ class DraftersTest(unittest.TestCase):
         # without the CDN host allowed, the same redirect is refused
         self.failed(self.fetch("/redir-cdn", 0, 64), "redirect to localhost refused")
 
+
+
+def glimmer_config(nlayer=4):
+    """A Muse Glimmer config.json the engine's shape check accepts (no weights needed for the drafter lookup)."""
+    types = ["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(nlayer)]
+    return {"model_type": "muse_glimmer",
+            "quantization_config": {"quant_method": "fractional_q4", "group_size": 256},
+            "text_config": {"num_hidden_layers": nlayer, "hidden_size": 1024, "intermediate_size": 2048,
+                            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "vocab_size": 4096,
+                            "sliding_window": 256, "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "qk_scale_factor": 3.87,
+                            "output_multiplier": 0.196, "final_logit_softcapping": 20.0,
+                            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "layer_types": types,
+                            "layer_rope_theta": [0 if t == "full_attention" else 500000.0 for t in types]}}
+
+
+class GlimmerLookup(unittest.TestCase):
+    """`eryth drafters --model GLIMMER --list`: where the Glimmer engine finds its DFlash 2 drafter."""
+
+    def list(self, model, cache):
+        env = dict(os.environ, ERYTH_CACHE=str(cache))
+        r = subprocess.run([BIN, "drafters", "--model", str(model), "--list"], capture_output=True, text=True,
+                           timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def drafter(self, d, hidden=1024, vocab=4096):
+        d.mkdir(parents=True)
+        (d / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "hidden_size": hidden,
+                                                   "vocab_size": vocab, "dflash_config": {"block_size": 16}}))
+        (d / "model.safetensors").write_bytes(b"")
+
+    def test_lookup(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            model, cache = t / "models" / "G", t / "cache"
+            model.mkdir(parents=True)
+            (model / "config.json").write_text(json.dumps(glimmer_config()))
+            self.assertEqual(self.list(model, cache), "dflash: none")
+            # where `eryth drafters` puts it, one level below the dirs the Qwen4 lookup searches
+            self.drafter(cache / "glimmer" / "dflash2")
+            self.assertEqual(self.list(model, cache), f"dflash: {cache / 'glimmer' / 'dflash2'}")
+            # beside the model as <model>-assistant comes first
+            self.drafter(t / "models" / "G-assistant")
+            self.assertEqual(self.list(model, cache), f"dflash: {t / 'models' / 'G-assistant'}")
+
+    def test_wrong_shape_is_not_taken(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            model, cache = t / "G", t / "cache"
+            model.mkdir()
+            (model / "config.json").write_text(json.dumps(glimmer_config()))
+            self.drafter(cache / "glimmer" / "dflash2", hidden=2048)  # another target's drafter
+            self.assertEqual(self.list(model, cache), "dflash: none")
 
 if __name__ == "__main__":
     unittest.main()

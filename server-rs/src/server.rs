@@ -1,21 +1,21 @@
 //! OpenAI-compatible chat server for the eryth Metal engine (it replaced the Python server of eryth 0.1).
 //!
-//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /props, GET /health (503 until
-//! the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
+//! Endpoints: POST /v1/chat/completions (stream=true: server-sent events), GET /v1/models, GET /props, GET /report
+//! (docs/report.md), GET /health (503 until the engine has loaded, like llama-server). Token-by-token streaming needs an engine that sends token events
 //! (protocol v1; its `info` says "stream": true or "protocol" >= 1); with a protocol v0 engine the whole answer is
 //! sent as deltas at the end and the stream metrics (`ttft_ms`, `stream_per_second`) are null, `engine_streamed`
 //! false. The 200 and SSE headers go out with the first generated token (or the final reply), so an error before
 //! that is a plain JSON error with its status.
 //!
 //! The server owns the chat template, tokenization, reasoning/tool-call parsing and the prompt cache; the engine
-//! (docs/protocol.md) only sees token ids. Requests run one at a time, in arrival order, on one worker thread
-//! that owns the engine; HTTP runs on a single-threaded tokio runtime and hands each request to the worker over
+//! (docs/protocol.md) only sees token ids. Generation requests run one at a time, in arrival order, on one worker
+//! thread that owns the engine; HTTP runs on a single-threaded tokio runtime and hands each request to the worker over
 //! a channel, with a per-request reply channel (the seam for token streaming).
 //! Replies carry llama-server-style `timings` (prompt_n = tokens prefilled for this request, prompt_ms,
 //! predicted_n, predicted_ms, cache_n) measured by the engine around GPU work, plus server-side extras
 //! (render_ms, tokenize_ms, cache_ms, wall_ms, cache source).
 
-use crate::chat::{self, ChatFormat};
+use crate::chat::{self, ChatFormat, Dialect};
 use crate::engine::{obj, Engine, EngineErr, PromptCache, Reply, Totals};
 use crate::{py, vision};
 use bytes::Bytes;
@@ -759,9 +759,9 @@ impl Worker {
         if body.get("tool_choice") == Some(&json!("none")) {
             tools = None; // the model sees no tools and no output becomes a tool call
         }
-        let kw = chat::template_kwargs(body).map_err(ReqErr::bad)?;
+        let kw = chat::template_kwargs(body, self.fmt.dialect).map_err(ReqErr::bad)?;
         let mut urls = vec![];
-        let norm = chat::normalize_messages(msgs, self.takes_images().then_some(&mut urls))
+        let norm = chat::normalize_messages(msgs, self.fmt.dialect, self.takes_images().then_some(&mut urls))
             .map_err(|e| ReqErr::bad(e.0))?;
         let text = self.fmt.render(&Value::Array(norm), tools, true, &kw).map_err(|e| ReqErr::bad(e.0))?;
         let t_render = Instant::now();
@@ -800,13 +800,13 @@ impl Worker {
             gen_fields.insert("draft".into(), json!("preset"));
         }
 
-        let thinking = chat::thinking_on(&kw);
+        let (dl, thinking) = (self.fmt.dialect, chat::thinking_on(&kw, self.fmt.dialect));
         let is_stream = stream.is_some();
         let mut st = match stream {
-            Some(ctx) => Some(Stream::new(Some(ctx), thinking, tools, body.get("stop"))),
+            Some(ctx) => Some(Stream::new(Some(ctx), dl, thinking, tools, body.get("stop"))),
             // non-streaming with stop strings: stream from the engine anyway, to stop it at the stop string
             None if !stops.is_empty() && self.engine_streams != Some(false) => {
-                Some(Stream::new(None, thinking, tools, body.get("stop")))
+                Some(Stream::new(None, dl, thinking, tools, body.get("stop")))
             }
             None => None,
         };
@@ -893,7 +893,7 @@ impl Worker {
             if let Some(j) = cut {
                 out_text.truncate(j);
                 // find the token that completed the stop string
-                let s = st.get_or_insert_with(|| Stream::new(None, thinking, tools, body.get("stop")));
+                let s = st.get_or_insert_with(|| Stream::new(None, dl, thinking, tools, body.get("stop")));
                 let rest = ids[s.n_ids.min(ids.len())..].to_vec();
                 s.add(&self.fmt, &rest, false);
                 if let Some(e) = s.err.take() {
@@ -902,7 +902,7 @@ impl Worker {
                 n_emitted = s.n_emitted;
             }
             let finished = engine_stop || cut.is_some();
-            let p = chat::parse_output(&out_text, thinking, tools, finished);
+            let p = chat::parse_output(dl, &out_text, thinking, tools, finished);
             (out_text, p, cut.is_some())
         } else {
             let s = st.as_mut().unwrap();
@@ -1153,12 +1153,12 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(ctx: Option<StreamCtx>, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
+    fn new(ctx: Option<StreamCtx>, d: Dialect, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> Stream {
         Stream {
             ctx,
             stop_ids: vec![],
             dec: Default::default(),
-            parser: chat::StreamParser::new(thinking, tools, stop),
+            parser: chat::StreamParser::new(d, thinking, tools, stop),
             id: format!("chatcmpl-{}", chat::random_hex(12)),
             created: now_s() as i64,
             text: String::new(),
@@ -1181,9 +1181,9 @@ impl Stream {
     /// Before a retry (nothing was sent): forget what the failed attempt saw.
     fn reset(&mut self) {
         let ctx = self.ctx.take();
-        let (thinking, tools, stop) = (self.thinking, self.tools.take(), self.stop.take());
+        let (d, thinking, tools, stop) = (self.parser.dialect, self.thinking, self.tools.take(), self.stop.take());
         let (id, created) = (std::mem::take(&mut self.id), self.created);
-        *self = Stream::new(ctx, thinking, tools.as_ref(), stop.as_ref());
+        *self = Stream::new(ctx, d, thinking, tools.as_ref(), stop.as_ref());
         self.id = id;
         self.created = created;
     }
@@ -1519,6 +1519,8 @@ struct Http {
     keep_alive: Duration,
     /// BODY_BUDGET in steps of BODY_STEP
     budget: Arc<Semaphore>,
+    /// GET /report: the engine command (without `serve`) and the model dir
+    report: (Vec<String>, PathBuf),
 }
 
 impl Http {
@@ -1678,6 +1680,20 @@ impl Http {
                                 "draft_default": draft, "modalities": {"vision": s.vision, "audio": false}}),
                     )
                 }
+                "/report" => {
+                    // docs/report.md: the report without the sweep, plus the preset and settings this server runs
+                    let st = {
+                        let s = self.shared.status.lock().unwrap();
+                        let info = |k: &str| s.info.get(k).cloned().unwrap_or(Value::Null);
+                        json!({"preset": info("preset").as_str(), "settings": info("settings").as_object(),
+                               "ctx": s.ctx, "ready": s.ready})
+                    };
+                    let (engine, model) = self.report.clone();
+                    match tokio::task::spawn_blocking(move || crate::report::server_report(&engine, &model, st)).await {
+                        Ok((code, v)) => send_json(code, &v),
+                        Err(e) => send_error(&ReqErr::internal(format!("report: {e}"))),
+                    }
+                }
                 "/test/last" | "/test/state" if self.test_hooks => {
                     send_json(200, &self.hook(&path[6..], Map::new()).await)
                 }
@@ -1748,7 +1764,7 @@ impl Http {
     }
 }
 
-fn default_engine(self_is_engine: bool) -> Vec<String> {
+pub(crate) fn default_engine(self_is_engine: bool) -> Vec<String> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("eryth"));
     if self_is_engine {
         return vec![exe.to_string_lossy().into_owned()];
@@ -1812,6 +1828,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         },
         None => default_engine(self_is_engine),
     };
+    let report = (cmd.clone(), std::fs::canonicalize(&a.model).unwrap_or_else(|_| PathBuf::from(&a.model)));
     let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), a.engine_flags());
     let stats_log = match &a.stats_log {
         Some(p) => match std::fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -1889,6 +1906,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
             timeout: Duration::from_secs_f64(a.http_timeout),
             keep_alive: Duration::from_secs_f64(a.keep_alive),
             budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
+            report,
         });
         let slots = Arc::new(Semaphore::new(a.max_connections));
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();

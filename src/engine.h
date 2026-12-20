@@ -471,6 +471,9 @@ struct Engine {
   // probability min(1, p(d) / q(d)); otherwise draw the replacement from max(0, p - q), renormalised. The emitted token
   // is then distributed exactly as p. qv is q as a dense probability vector.
   static bool spec_accept(const Dist& p, const std::vector<double>& qv, int d, std::mt19937_64& rng, int* repl);
+  // spec_accept with q given sparsely: nq (token, probability) pairs, zero elsewhere (Muse Glimmer's drafter)
+  static bool spec_accept_sparse(const Dist& p, const int* qidx, const float* qp, int nq, int d, std::mt19937_64& rng,
+                                 int* repl);
   static std::vector<double> dense(const Dist& d, int vocab);
 
   // serve-mode streaming (docs/protocol.md, generate "stream"): when set, live_generate hands over tokens as they become

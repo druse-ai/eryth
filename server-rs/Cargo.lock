@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "eryth-server"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
