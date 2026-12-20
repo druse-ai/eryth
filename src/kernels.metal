@@ -1663,9 +1663,8 @@ template <int NJ> inline void q8_store(device uchar* row, thread const float* x,
   device kvt* Kc [[buffer(10)]], device kvt* Vc [[buffer(11)]], device bfloat* IQ [[buffer(12)]], \
   device bfloat* IK [[buffer(13)]], device bkt* BK [[buffer(14)]], constant StepP& P [[buffer(15)]] ROPE_ARGS(16, 17), \
   uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-// Rotary positions. Text: the token's index. With images in the context (MROPE, a library of its own: src/vision.mm) a
-// token has a time, a row and a column position, and rotary frequency i takes the i % 3rd of them (mrope_section
-// [11, 11, 10], interleaved): tab holds them for the first n tokens, later ones are text at index + delta.
+// Rotary positions: the token's index or, with images in the context (MROPE, a library of its own: src/vision.mm), its
+// time, row and column, where frequency i takes the i % 3rd: tab has them for n tokens, later ones are index + delta.
 #if MROPE
 #define ROPE_ARGS(A, B) , device const int* rope_tab [[buffer(A)]], constant int2& rope_nd [[buffer(B)]]
 #define ROPE_POS(p) ((int)(p) < rope_nd.x ? rope_tab[(int)(p) * 3 + lane % 3] : (int)(p) + rope_nd.y)
