@@ -61,6 +61,12 @@ class TestPixels(unittest.TestCase):
                     self.assertEqual(struct.unpack("<II", r.stdout[:8]), (w, h))
                     self.assertEqual(hashlib.sha256(r.stdout[8:]).hexdigest(), sha)
 
+    def test_pixel_floor_above_the_cap(self):
+        r = subprocess.run([*SERVER_CMD, "--model", str(MODEL_DIR), "--image-min-pixels", "524288", "--image-max-pixels", "1048576"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("at most a quarter", r.stderr)
+
     def test_bad_files(self):
         good = (PICS / "photo.jpg").read_bytes()
         for what, raw in {"empty": b"", "text": b"hello", "svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
@@ -175,6 +181,12 @@ class TestRequests(unittest.TestCase):
         self.turn([user(part("shapes.png"), text("Hi"))])
         (_, w, h, _), = self.images()
         self.assertLessEqual(w * h, 65536)
+
+    def test_pixel_floor(self):
+        """--image-min-pixels enlarges small images, as the reference does with that shortest_edge; others stay."""
+        self.serve(server_args=("--image-min-pixels", "524288"))
+        self.turn([user(part("shapes.png"), part("chart.png"), text("Hi"))])
+        self.assertEqual([(w, h) for _, w, h, _ in self.images()], [(864, 640), (992, 704)])
 
     def test_engine_without_vision(self):
         self.serve(MOCK_VISION=0)

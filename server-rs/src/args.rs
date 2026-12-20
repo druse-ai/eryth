@@ -8,6 +8,7 @@ usage: eryth server --model DIR [--preset fastest|balanced|max-context|exact|non
                     [--exact-plain] [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--model-id ID]
                     [--snapshots K] [--snapshot-gb GB] [--stats-log FILE] [--cache-generated] [--max-queue N]
                     [--max-connections N] [--http-timeout S] [--keep-alive S] [--image-max-pixels N]
+                    [--image-min-pixels N]
                     [--log-requests | --no-log-requests]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
@@ -50,6 +51,8 @@ options:
   --image-max-pixels N  shrink larger images in requests to N pixels (default 4194304; a token is 1024 of them with
                       Qwen4, 784 with Muse Glimmer, and Qwen4's own limit is 16777216, Glimmer's 4096 tokens; the
                       time an image takes grows faster than its pixels)
+  --image-min-pixels N  enlarge smaller images to N pixels (Qwen4 only; default: the model's own 65536). Qwen4 misreads
+                      text in small images: 524288 helps, at the price of more tokens per image (docs/vision.md)
   --log-requests      one status line per request on stderr (time, prompt, cache, prefill and decode speed,
                       drafter acceptance, finish, clients that leave). Default: on when stderr is a terminal;
   --no-log-requests   env ERYTH_LOG=0|1 decides when neither flag is given";
@@ -83,6 +86,8 @@ pub struct Args {
     pub http_timeout: f64,
     /// --keep-alive: idle time between requests (and time for a request's headers) before a connection is closed
     pub keep_alive: f64,
+    /// --image-min-pixels, 0: the model's own
+    pub image_min_pixels: u64,
     /// --image-max-pixels
     pub image_max_pixels: u64,
     /// --log-requests / --no-log-requests (None: ERYTH_LOG, else whether stderr is a terminal)
@@ -157,6 +162,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         max_connections: 256,
         http_timeout: 60.0,
         keep_alive: 300.0,
+        image_min_pixels: 0,
         image_max_pixels: vision::DEFAULT_MAX_PIXELS,
         log_requests: None,
         test_hooks: false,
@@ -254,8 +260,16 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 a.image_max_pixels = v
                     .parse()
                     .ok()
-                    .filter(|n| (65536..=16777216).contains(n))
+                    .filter(|n| vision::PIXELS.contains(n))
                     .ok_or_else(|| bad("--image-max-pixels", &v))?;
+            }
+            "--image-min-pixels" => {
+                let v = val()?;
+                a.image_min_pixels = v
+                    .parse()
+                    .ok()
+                    .filter(|n| vision::PIXELS.contains(n))
+                    .ok_or_else(|| bad("--image-min-pixels", &v))?;
             }
             "--log-requests" => a.log_requests = Some(true),
             "--no-log-requests" => a.log_requests = Some(false),
@@ -268,6 +282,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
     if !have_model && !a.harness {
         return Err("the following arguments are required: --model".into());
     }
+    vision::check_limits(a.image_min_pixels, a.image_max_pixels)?;
     let (spec, mtp) = (a.spec.unwrap_or(0), a.mtp.unwrap_or(0));
     if mtp > 0 && a.mtp_weights.is_none() && a.exact_plain {
         return Err("argument --mtp: with --exact-plain, needs --mtp-weights FILE (eryth drafters --model DIR)".into());
