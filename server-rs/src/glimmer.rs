@@ -10,6 +10,11 @@
 //!   </atem:invoke>\n</atem:function_calls>`, one call per message;
 //! - anything else -> `content`.
 //!
+//! The model sometimes ends a user or commentary message with the call instead of addressing the tool, and sometimes
+//! writes a function's name as its own namespace (`read.read`). Both are tool calls too: one or more complete blocks
+//! that end a message (each starting a line, outside a code fence, nothing but white space after them), and `NAME.NAME`
+//! when `NAME` is declared and `NAME.NAME` is not. A block with text after it or an undeclared tool stays content.
+//!
 //! Several reasoning messages are joined with a blank line, and so are several content messages. Parameter values
 //! are strings unless the tool's schema says otherwise (chat::convert, as for Qwen4). The template escapes `<|` in
 //! values as `< |` (and `<image>`/`<video>` as `< image>`/`< video>`) and HTML-escapes attribute values; both are
@@ -27,6 +32,8 @@ const START: &str = "<|start|>";
 const MESSAGE: &str = "<|message|>";
 const EOM: &str = "<|eom|>";
 const EOT: &str = "<|eot|>";
+const OPEN: &str = "<atem:function_calls>";
+const CLOSE: &str = "</atem:function_calls>";
 
 /// One message of the output, as far as it is known.
 #[derive(Debug, PartialEq)]
@@ -72,6 +79,8 @@ pub fn tool_types(tools: Option<&Value>) -> ParamTypes {
 
 struct Patterns {
     block: Regex,
+    first: Regex,
+    name: Regex,
     param: Regex,
 }
 
@@ -82,6 +91,11 @@ fn patterns() -> &'static Patterns {
             r#"(?s)\A[\s\x1c-\x1f]*<atem:function_calls>[\s\x1c-\x1f]*<atem:invoke name="([^"]*)">(.*?)</atem:invoke>[\s\x1c-\x1f]*(?:</atem:function_calls>[\s\x1c-\x1f]*)?\z"#,
         )
         .unwrap(),
+        first: Regex::new(
+            r#"(?s)\A[\s\x1c-\x1f]*<atem:function_calls>[\s\x1c-\x1f]*<atem:invoke name="([^"]*)">(.*?)</atem:invoke>[\s\x1c-\x1f]*</atem:function_calls>"#,
+        )
+        .unwrap(),
+        name: Regex::new(r#"\A<atem:function_calls>[\s\x1c-\x1f]*<atem:invoke name="([^"]*)""#).unwrap(),
         param: Regex::new(r#"(?s)<atem:parameter name="([^"]*)">(.*?)</atem:parameter>"#).unwrap(),
     })
 }
@@ -96,26 +110,91 @@ fn unescape_value(s: &str) -> String {
     s.replace("< |", "<|").replace("< image>", "<image>").replace("< video>", "<video>")
 }
 
-/// A tool message's body -> (name, arguments), or None (then the body is content). The invoke must name the
-/// message's recipient, and hold nothing but parameters.
-fn parse_call(body: &str, recipient: &str, types: &ParamTypes) -> Option<(String, Value)> {
-    let p = patterns();
-    let m = p.block.captures(body)?;
-    let name = unescape_attr(&m[1]);
-    if name != recipient {
-        return None;
+/// The declared tool a name means: itself, or `NAME` for an undeclared `NAME.NAME`.
+fn declared<'a>(name: &'a str, types: &ParamTypes) -> Option<&'a str> {
+    if types.contains_key(name) {
+        return Some(name);
     }
+    let half = &name[..name.find('.')?];
+    (types.contains_key(half) && name[half.len() + 1..] == *half).then_some(half)
+}
+
+/// A tool message's body -> (name, arguments), or None (then the body is content). The invoke must name the
+/// message's recipient (a declared tool), and hold nothing but parameters.
+fn parse_call(body: &str, recipient: &str, types: &ParamTypes) -> Option<(String, Value)> {
+    let m = patterns().block.captures(body)?;
+    invoke(&m[1], &m[2], types).filter(|(name, _)| name == recipient)
+}
+
+/// The name attribute and the body of an invoke -> (declared tool, arguments)
+fn invoke(name: &str, params: &str, types: &ParamTypes) -> Option<(String, Value)> {
+    let p = patterns();
+    let name = declared(&unescape_attr(name), types)?.to_string();
     let ptypes = types.get(&name)?;
-    if !py::strip(&p.param.replace_all(&m[2], "")).is_empty() {
+    if !py::strip(&p.param.replace_all(params, "")).is_empty() {
         return None; // text in the invoke that is not a parameter
     }
     let mut args = Map::new();
-    for pm in p.param.captures_iter(&m[2]) {
+    for pm in p.param.captures_iter(params) {
         let k = unescape_attr(&pm[1]);
         let v = convert(&unescape_value(&pm[2]), ptypes.get(&k).unwrap_or(&Value::Null));
         args.insert(k, v);
     }
     Some((name, Value::Object(args)))
+}
+
+/// Offsets in a message's body where a call block may start: `<atem:function_calls>` first on its line and outside a
+/// code fence.
+fn block_starts(body: &str) -> Vec<usize> {
+    let (mut out, mut at, mut fenced) = (vec![], 0, false);
+    for line in body.split_inclusive('\n') {
+        let l = line.trim_start_matches(py::is_space);
+        if l.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && l.starts_with(OPEN) {
+            out.push(at + line.len() - l.len());
+        }
+        at += line.len();
+    }
+    out
+}
+
+/// The complete blocks at the start of `s` that are calls of declared tools, and what follows them.
+fn blocks<'a>(mut s: &'a str, types: &ParamTypes) -> (Vec<(String, Value)>, &'a str) {
+    let mut calls = vec![];
+    while let Some(m) = patterns().first.captures(s) {
+        let Some(c) = invoke(&m[1], &m[2], types) else { break };
+        calls.push(c);
+        s = &s[m[0].len()..];
+    }
+    (calls, s.trim_start_matches(py::is_space))
+}
+
+fn trimmed(s: &str) -> usize {
+    s.trim_end_matches(py::is_space).len()
+}
+
+/// A complete message to the user: the text before the calls that end it, and those calls.
+fn trailing_calls(body: &str, types: &ParamTypes) -> Option<(usize, Vec<(String, Value)>)> {
+    block_starts(body).into_iter().find_map(|i| {
+        let (calls, rest) = blocks(&body[i..], types);
+        (rest.is_empty() && !calls.is_empty()).then(|| (trimmed(&body[..i]), calls))
+    })
+}
+
+/// Bytes of an unfinished message to the user that are text whatever follows: up to a block that may still turn out to
+/// be a trailing call, or the white space and the part of a tag that may begin one.
+fn settled(body: &str, types: &ParamTypes) -> usize {
+    for i in block_starts(body) {
+        let (_, rest) = blocks(&body[i..], types);
+        let open = rest.starts_with(OPEN)
+            && !rest.contains(CLOSE)
+            && patterns().name.captures(rest).is_none_or(|m| declared(&unescape_attr(&m[1]), types).is_some());
+        if open || OPEN.starts_with(rest) {
+            return trimmed(&body[..i]);
+        }
+    }
+    trimmed(&body[..body.len() - chat::partial(body, OPEN).max(held(body))])
 }
 
 /// The first of `tags` in `s`: (offset, tag).
@@ -171,14 +250,16 @@ pub fn items(text: &str, types: &ParamTypes, tools_on: bool, fin: bool, finished
                     None => {
                         pos = text.len();
                         let b = &rest[b0..];
-                        (if fin { b } else { &b[..b.len() - held(b)] }, false)
+                        (b, false)
                     }
                 };
                 let complete = ended || (fin && finished);
+                let sure = if ended || fin { body } else { &body[..body.len() - held(body)] };
                 let to = recipient(header);
-                out.push(match to {
-                    "self" => Item::Reasoning(body.into()),
-                    _ if tools_on && types.contains_key(to) => {
+                let tool = if tools_on { declared(to, types) } else { None };
+                out.push(match (to, tool) {
+                    ("self", _) => Item::Reasoning(sure.into()),
+                    (_, Some(to)) => {
                         if complete {
                             match parse_call(body, to, types) {
                                 Some((name, args)) => Item::Call(name, args),
@@ -190,7 +271,16 @@ pub fn items(text: &str, types: &ParamTypes, tools_on: bool, fin: bool, finished
                             Item::Pending
                         }
                     }
-                    _ => Item::Content(body.into()),
+                    _ if !tools_on || (fin && !complete) => Item::Content(sure.into()),
+                    _ if !complete => Item::Content(body[..settled(body, types)].into()),
+                    _ => match trailing_calls(body, types) {
+                        Some((n, calls)) => {
+                            out.push(Item::Content(body[..n].into()));
+                            out.extend(calls.into_iter().map(|(name, args)| Item::Call(name, args)));
+                            continue;
+                        }
+                        None => Item::Content(body.into()),
+                    },
                 });
             }
             Some((i, tag)) => {
