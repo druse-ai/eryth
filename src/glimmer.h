@@ -202,7 +202,8 @@ struct Glimmer {
   long spec_drafted[3] = {0, 0, 0}, spec_accepted[3] = {0, 0, 0}, spec_dn = 0, spec_an = 0;  // and totals
   int spec_rounds = 0;
   double spec_draft_ms = 0, spec_verify_ms = 0;
-  std::vector<int> live_generate(int maxn, const SampleP& p, const std::vector<int>& stop_ids, bool& hit_stop);
+  std::vector<int> live_generate(int maxn, const SampleP& p, const std::vector<int>& stop_ids, bool& hit_stop,
+                                 class GlimmerJson* grammar = nullptr);
   // snapshots: copies of the KV the live state's tokens need (globals: positions 0..n-1; locals: the ring)
   // kv: the target's KV, then (drafter loaded) the drafter's whole ring, which holds positions up to df_n
   struct Snap { std::string name; int n = 0, df_n = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
@@ -240,6 +241,9 @@ struct Glimmer {
 
 // speculative decoding (glimmer_spec.mm)
 struct SpecRun {
+  // Structured decoding samples the masked target at each verified position. Fixed ids bypass drafting.
+  std::function<int(float*)> choose;
+  std::function<int(int*, int)> forced;
   int K = 15;                // drafts per round, at most
   std::vector<int> truth;    // --draft-test FILE: drafts read from this token list (a plain greedy output)
   bool wrong = false;        // --draft-test FILE:wrong: some drafts deliberately wrong

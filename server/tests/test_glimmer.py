@@ -5,13 +5,14 @@ import hashlib
 import json
 import os
 import random
+import subprocess
 import unittest
 from pathlib import Path
 
 from util import GLIMMER_MODEL_DIR, needs_glimmer
 
 import test_stream
-from backend import ChatFormat, StreamParser, TemplateError, normalize_messages, parse_output, serve_http, \
+from backend import BIN, ChatFormat, StreamParser, TemplateError, normalize_messages, parse_output, serve_http, \
     template_kwargs
 from cases import TOOLS, call
 from cases_glimmer import CASES
@@ -64,6 +65,28 @@ class TestGlimmerTemplate(unittest.TestCase):
         self.assertEqual(self.fmt.encode("<|start|><|message|><|eom|><|eot|>"), [200022, 200023, 200007, 200008])
         # special tokens reach the parser
         self.assertEqual(self.fmt.decode([200022, 200023, 200007]), "<|start|><|message|><|eom|>")
+
+    def test_engine_masks_schema_echo_and_refuses_early_stop_ids(self):
+        schema = {"type": "object", "properties": {
+            "verdict": {"enum": ["pass", "concerns", "block"]},
+            "findings": {"type": "array", "items": {"type": "object"}}},
+            "required": ["verdict", "findings"], "additionalProperties": False}
+        config = json.loads((GLIMMER_MODEL_DIR / "config.json").read_text())
+        request = {"response_format": {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}},
+                   "stop_ids": self.fmt.stop_ids, "vocab": config["text_config"]["vocab_size"],
+                   "proposal": self.fmt.encode("type")[0], "top_k": 1, "temperature": 1,
+                   "choices": [i for piece in ("=user", "p", "]") for i in self.fmt.encode(piece)]}
+
+        def sampler(**overrides):
+            return subprocess.run([BIN, "selftest-glimmer-json", GLIMMER_MODEL_DIR],
+                                  input=json.dumps({**request, **overrides}), text=True, capture_output=True)
+
+        result = sampler()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fmt.decode(json.loads(result.stdout)["ids"]),
+                         msg("user", '{"verdict":"pass","findings":[]}', "<|eot|>"))
+        self.assertEqual(sampler(stop_ids=self.fmt.stop_ids + self.fmt.encode("<|message|>")).returncode, 1)
+        self.assertEqual(sampler(response_format={"type": "json_schema", "json_schema": False}).returncode, 1)
 
     def test_current_date_defaults_to_today(self):
         text = self.fmt.render([{"role": "user", "content": "Hi"}])
@@ -146,6 +169,42 @@ class TestGlimmerServer(unittest.TestCase):
         self.shutdown()
         self.srv.engine.stop()
         os.unlink(self.srv.script_path)
+
+    def test_constrained_sampling(self):
+        # The scripted choices omit every fixed id, including punctuation and literal suffixes.
+        script = ["=self", "Not JSON!", "<|eom|>", "=user", "n"]
+        self.start([script, script, ["=user", '{"', "ok", '"', "t", "}"], DONE], MOCK_JSON_BIN=BIN, MOCK_STREAM_CHUNKS="1,3,2")
+        fmt = {"type": "json_schema", "json_schema": {"name": "review", "strict": True, "schema": {
+            "type": "object", "properties": {"verdict": {"enum": ["yes", "no"]}, "code": {"const": "fixed"}},
+            "required": ["verdict", "code"], "additionalProperties": False}}}
+        b = body([{"role": "user", "content": "Review it."}], tools=[], response_format=fmt, top_k=1)
+        p = self.srv.complete(b)["choices"][0]
+        self.assertIn("verdict", self.srv.last["prompt_text"])
+        self.assertGreater(self.srv.last["gen"]["longest_run"], 1)
+        self.assertEqual(p["finish_reason"], "stop")
+        self.assertEqual(p["message"]["reasoning_content"], "Not JSON!")
+        self.assertEqual(json.loads(p["message"]["content"]), {"verdict": "no", "code": "fixed"})
+        system = "Use this schema " + json.dumps(fmt["json_schema"]["schema"], separators=(",", ":"))
+        b["messages"].insert(0, {"role": "system", "content": system})
+        chunks, _ = self.stream({**b, "temperature": 0})
+        self.assertEqual(self.srv.last["prompt_text"].count("verdict"), 2)
+        msg, finish, _ = self.merged(chunks)
+        self.same(msg, p["message"])
+        self.assertEqual(finish, "stop")
+        del b["response_format"]
+        b["chat_template_kwargs"] = {"response_format": {"type": "json_object"}}
+        self.assertEqual(self.plain(b)["choices"][0]["message"]["content"], '{"ok":true}')
+        del b["chat_template_kwargs"]
+        self.assertEqual(self.plain(b)["choices"][0]["message"]["content"], "add() used `-`; use `+`.")
+
+    def test_invalid_json_format(self):
+        self.start([], MOCK_JSON_BIN=BIN)
+        fmt = {"type": "json_schema", "json_schema": {"schema": {"type": "object", "required": 1}}}
+        for f in (fmt, "json_object", {"type": "json_schema"}, {"type": "json_object", "schema": {}}):
+            c, r = self.post(body([{"role": "user", "content": "Hi"}], response_format=f, stream=True))
+            self.assertEqual(r.status, 400)
+            self.assertIn("response_format", json.load(r)["error"]["message"])
+            c.close()
 
     def test_tool_call_round_trip(self):
         self.start([CALLS, DONE], cache_generated=True)

@@ -43,7 +43,8 @@ the streamed answer through a running server and the real model, at the card's s
 - **Request.** `reasoning_effort` (top level or in `chat_template_kwargs`) is `low`, `medium`, `high` or `xhigh`
   (the template default); `none` and `minimal` map to `low`, anything else is a 400. Other template variables
   (`current_date`, which defaults to today, `cutoff_date`, `deferred_render_mode`, `response_format`) go in
-  `chat_template_kwargs`. Tools may be OpenAI functions or `{"type": "namespace", "name", "tools": [...]}`
+  `chat_template_kwargs`. [Structured answers](glimmer-json.md) also take top-level `response_format` and
+  constrain the user message to JSON. Tools may be OpenAI functions or `{"type": "namespace", "name", "tools": [...]}`
   groups, whose functions the model calls as `NAMESPACE.NAME`.
 - **Reply.** The generation prompt ends in `<|start|>assistant`; the model writes messages
   ` to=RECIPIENT<|message|>BODY`, each ended by `<|eom|>` (more follow) or `<|eot|>` (the turn ends; it and

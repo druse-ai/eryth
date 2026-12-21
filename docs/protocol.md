@@ -18,7 +18,8 @@ speed, MTP or prompt-lookup acceptance when it drafted, `stop`/`length`/`cancell
 On when stderr is a terminal, else off; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1|0`;
 `--quiet` turns them off too. Never on stdout. `eryth server` runs its engine with `ERYTH_LOG=0` and writes its
 own (docs/server.md). The OpenAI-compatible server (`eryth server`, `server-rs/`) owns tokenization, the chat
-template, tool-call and reasoning parsing and the prompt cache; the engine only sees token ids.
+template, tool-call and reasoning parsing and the prompt cache. Glimmer also accepts
+[JSON constraints](glimmer-json.md) in `generate.response_format`.
 
 All replies carry `"ok": true|false` and, on error, `"error": "<text>"`. Times are milliseconds, measured on the
 engine side around GPU work (command buffer completion), not including the pipe.
