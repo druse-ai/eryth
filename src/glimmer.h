@@ -176,7 +176,16 @@ struct Glimmer {
   int n_tokens = 0;
   std::vector<int> live_toks;
   std::vector<float> nextlog;
-  void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); live_imgs.clear(); df_n = 0; }
+  // kv_hi: one past the highest position any pass may have written KV for (a verify pass writes its drafts' rows
+  // past n_tokens); a rewind needs every local-layer key of the window before its new end still in the ring
+  int kv_hi = 0;
+  void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); live_imgs.clear(); df_n = 0; kv_hi = 0; }
+  // how far back rewind() may go from kv_hi: the ring holds window + one chunk, so writes up to a chunk past the new
+  // end only overwrite keys older than its window
+  int rewind_max() const { return ring - S.WIN; }
+  // "" and the live state ends at n (0 < n <= n_tokens), or why it cannot (too far back, or n inside an image). The
+  // next-token logits are gone: prefill at least one token before a generate.
+  std::string rewind(int n);
   void live_prefill(const std::vector<int>& toks);  // append toks (prefill at position n_tokens)
   // decode up to maxn tokens after the live state, greedy (temperature 0, pipelined) or sampled; every returned token
   // is fed into the state. on_tokens (may be null) gets each new batch and returns true to stop.

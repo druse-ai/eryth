@@ -139,7 +139,7 @@ int glimmer_serve_main(int argc, char** argv) {
         ServeInfo in;
         in.model = mname; in.bits = 4; in.vocab = e.S.VOCAB; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = 16;
         in.bk_bits = 16; in.kv_bytes_per_token = kv_tok; in.nax = e.nax; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize;
-        in.snap_budget = e.snap_budget(); in.preset = "none";
+        in.snap_budget = e.snap_budget(); in.preset = "none"; in.rewind = e.rewind_max();
         in.dflash = e.has_df; in.dflash_default = e.has_df ? 15 : 0; in.vision = e.vision_error().empty();
         const bool fv = e.has_df && e.nax && e.fast_verify;
         const std::string src = e.pld >= 2 ? "DFlash 2 and prompt lookup" : "DFlash 2";
@@ -264,8 +264,15 @@ int glimmer_serve_main(int argc, char** argv) {
             if (s.n == n && e.snap_is_prefix(s)) hitp = &s;
         if (!bad.empty()) reply = fail(bad);
         else if (n == e.n_tokens) { buf = strf("{\"ok\": true, \"n_tokens\": %d}", e.n_tokens); reply = buf; }
-        else if (!hitp) reply = fail("truncate needs n == n_tokens or the position of a snapshot of this prefix");
-        else {
+        else if (!hitp) {  // back to any position the local layers' ring still covers (info "rewind")
+          const std::string why = e.rewind(n);
+          if (!why.empty()) reply = fail("truncate: " + why);
+          else {
+            pf_n = 0, pf_ms = 0;
+            buf = strf("{\"ok\": true, \"n_tokens\": %d, \"rewound\": true, \"ms\": %.3f}", e.n_tokens, (now_s() - t0) * 1e3);
+            reply = buf;
+          }
+        } else {
           e.restore_snapshot(*hitp);
           pf_n = 0, pf_ms = 0;
           buf = strf("{\"ok\": true, \"n_tokens\": %d, \"ms\": %.3f}", e.n_tokens, (now_s() - t0) * 1e3);

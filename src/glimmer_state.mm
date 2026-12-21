@@ -2,6 +2,7 @@
 // that KV (the server's prompt cache).
 #include "glimmer.h"
 #include "engine.h"
+#include "cli.h"
 
 void Glimmer::live_prefill(const std::vector<int>& toks) {
   if (toks.empty()) return;
@@ -17,6 +18,7 @@ void Glimmer::live_prefill(const std::vector<int>& toks) {
   }
   live_toks.insert(live_toks.end(), toks.begin(), toks.end());
   n_tokens += (int)toks.size();
+  kv_hi = std::max(kv_hi, n_tokens);
   const float* lg = (const float*)logits.contents;
   nextlog.assign(lg, lg + S.VOCAB);
 }
@@ -103,6 +105,7 @@ std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::
     stream(stop_at);
     live_toks.insert(live_toks.end(), out.begin(), out.end());
     n_tokens += (int)out.size();
+    kv_hi = std::max(kv_hi, n_tokens + NTMAX);
     return out;
   }
   if (sp.temperature <= 0.f) {
@@ -149,6 +152,7 @@ std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::
   // every pass that ran fed one token: out.size() of them (a pass is issued only for a token in out)
   live_toks.insert(live_toks.end(), out.begin(), out.end());
   n_tokens += (int)out.size();
+  kv_hi = std::max(kv_hi, n_tokens + NTMAX);
   return out;
 }
 
@@ -234,7 +238,24 @@ Glimmer::Snap* Glimmer::find_snap(const std::string& name) {
 void Glimmer::restore_snapshot(Snap& s) {
   snap_copy(s, false);
   n_tokens = s.n; live_toks = s.toks; live_imgs = s.imgs; nextlog = s.nextlog; df_n = s.df_n;
+  kv_hi = s.n;  // the ring is the snapshot's: nothing written past it
   s.used = ++use_clock;
+}
+
+std::string Glimmer::rewind(int n) {
+  if (n <= 0 || n > n_tokens) return "rewind needs 0 < n <= n_tokens";
+  if (n == n_tokens) return "";
+  if (kv_hi - n > rewind_max())
+    return strf("rewind of %d positions (from %d written) is past the local layers' ring (%d)", kv_hi - n, kv_hi, rewind_max());
+  for (const auto& im : live_imgs)
+    if (im.pos < n && im.end() > n) return "rewind would cut an image";
+  live_imgs.erase(std::remove_if(live_imgs.begin(), live_imgs.end(), [&](const ImgSpan& im) { return im.pos >= n; }),
+                  live_imgs.end());
+  n_tokens = n;
+  live_toks.resize(n);
+  nextlog.clear();  // the logits after position n-1 are not kept: the caller prefills from n
+  df_n = std::min(df_n, n);  // the drafter's ring past n is stale until refilled (costs acceptance, never output)
+  return "";
 }
 
 void Glimmer::drop_snap(const std::string& name) {

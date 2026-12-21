@@ -124,7 +124,7 @@ struct GenReq {
 struct ServeInfo {
   std::string model;
   int bits = 0, vocab = 0, ctx = 0, n_tokens = 0, kv_bits = 0, bk_bits = 0, mtp_default = 0, dflash_default = 0,
-      mtp_default_sampled = 0;
+      mtp_default_sampled = 0, rewind = 0;  // rewind: truncate goes back this far from any state (0: snapshots only)
   size_t kv_bytes_per_token = 0, gpu_alloc = 0, snap_budget = 0;
   bool nax = false, mtp = false, dflash = false, vision = false;
   std::string preset, settings = "null";  // settings: preset_json()

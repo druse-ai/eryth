@@ -70,7 +70,7 @@ def reply_msg(resp):
 class TestCache(unittest.TestCase):
     def tearDown(self):
         self.srv.engine.stop()
-        os.unlink(self.srv.script_path)
+        Path(self.srv.script_path).unlink(missing_ok=True)
 
     def turn(self, msgs, **kw):
         resp = self.srv.complete(body(msgs, **kw))
@@ -216,7 +216,7 @@ class TestReviewFixes(unittest.TestCase):
 
     def tearDown(self):
         self.srv.engine.stop()
-        os.unlink(self.srv.script_path)
+        Path(self.srv.script_path).unlink(missing_ok=True)
 
     def turn(self, msgs, **kw):
         resp = self.srv.complete(body(msgs, **kw))
@@ -240,6 +240,28 @@ class TestReviewFixes(unittest.TestCase):
         # a retry of the same prompt still needs no prefill (the snapshot holds the prompt's logits)
         r3 = self.turn(msgs)
         self.assertEqual((r3["timings"]["cache_source"], r3["timings"]["prompt_n"]), ("p2", 0))
+
+    def test_shared_prefix_is_reused_by_rewinding(self):
+        # two passes over the same long text that differ only in their last instruction (a reviewer's critic and
+        # judge): the second shares all but the end of the first's snapshot
+        doc = "Review this change carefully. " + " ".join(f"line {i} of the diff" for i in range(200))
+        first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": doc + "\nPass: critic."}]
+        second = [first[0], {"role": "user", "content": doc + "\nPass: judge, decide which findings stand."}]
+        for rewind, hit in ((0, False), (4, False), (64, True)):
+            with self.subTest(rewind=rewind):
+                self.srv = srv = make_server([DONE, DONE], MOCK_REWIND=rewind)
+                # every server stops, also when an assertion below fails (tearDown stops the last one again)
+                self.addCleanup(lambda srv=srv: (srv.engine.stop(), Path(srv.script_path).unlink(missing_ok=True)))
+                r1 = self.turn(first)
+                r2 = self.turn(second)
+                t2, n1 = r2["timings"], r1["usage"]["prompt_tokens"]
+                if hit:  # restored p1, rewound to the shared prefix, prefilled the rest
+                    self.assertEqual(t2["cache_source"], "p1")
+                    self.assertTrue(n1 - rewind <= t2["cache_n"] < n1, t2)
+                    self.assertEqual(t2["prompt_n"], r2["usage"]["prompt_tokens"] - t2["cache_n"])
+                    self.assertEqual(self.srv.cache.totals["rewinds"], 1)
+                else:  # an engine that cannot rewind (or not that far): the whole prompt again
+                    self.assertEqual((t2["cache_source"], t2["cache_n"]), ("none", 0))
 
     def test_snapshot_sizes_follow_the_engine(self):
         self.srv = make_server()

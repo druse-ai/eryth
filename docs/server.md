@@ -88,6 +88,8 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
     default 4).
   - For each request it uses the longest of those that is a prefix of the new prompt, restoring a snapshot if
     that is the one, and prefills only the rest. Then it snapshots the end of the prompt.
+  - An engine whose `info` has `rewind` > 0 (Muse Glimmer) also reuses one that the prompt leaves at most that many
+    tokens before its end: restore, `truncate` to the shared prefix, prefill the rest (at least one token).
   - Exact by default: a cached state gives the same logits as a fresh engine prefilling the whole prompt. Every
     prefill uses the engine's batched path (`"path": "batched"`, which gives the same result however the prompt is
     split; the short-prompt 8-token path does not), and a state holding generated tokens is never reused, because

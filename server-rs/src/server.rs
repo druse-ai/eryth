@@ -308,8 +308,8 @@ impl Worker {
         self.publish();
         self.engine.start()?;
         self.shared.engine_pid.store(self.engine.pid().map(|p| p as i32).unwrap_or(0), Ordering::SeqCst);
-        self.cache.clear(None);
         self.info = self.engine.call("info", Map::new())?; // answers once the model is loaded
+        self.cache.restarted(&self.info)?;
         if self.a.mtp.unwrap_or(0) > 0 && self.info.get("mtp") == Some(&Value::Bool(false)) {
             return Err(EngineErr::Error(
                 "--mtp: the engine found no MTP head; make it with `eryth drafters --model DIR` or pass --mtp-weights FILE"

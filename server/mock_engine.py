@@ -30,6 +30,8 @@ snapshot held (MOCK_NO_SNAPSHOT_BYTES=1: an older engine without it). MOCK_SNAP_
 those commands the oldest snapshots are evicted until the total fits; a snapshot that cannot fit even alone fails
 with ok:false "snapshot: out of memory ...". With MOCK_DEBUG, info also reports "prefill_paths" (the "path" of
 every prefill so far).
+MOCK_REWIND=<n> (0 = off): info reports "rewind": n and truncate also goes back to any position at most n tokens
+before n_tokens (as Muse Glimmer's engine does); off, truncate needs a snapshot position, as the Qwen4 engine.
 
 Streaming (generate with "stream": true): one {"event": "token", "ids": [...]} line per chunk, chunk sizes cycling
 through MOCK_STREAM_CHUNKS (default "1"; e.g. "1,3,2" imitates accepted speculative runs), MOCK_TOKEN_S seconds per
@@ -106,6 +108,7 @@ def main():
     send_sizes = os.environ.get("MOCK_NO_SNAPSHOT_BYTES") != "1"
     vision = os.environ.get("MOCK_VISION") == "1"
     budget = int(os.environ.get("MOCK_SNAP_BUDGET", "0"))
+    rewind = int(os.environ.get("MOCK_REWIND", "0"))
     prefill_s = float(os.environ.get("MOCK_PREFILL_S", "0"))
     if os.path.exists(os.environ.get("MOCK_NO_START") or "/nonexistent"):
         sys.exit(1)
@@ -179,6 +182,8 @@ def main():
             if cmd == "info":
                 r.update(model="mock-qwen4", bits=4, vocab=tok.get_vocab_size(), ctx=a.ctx, n_tokens=len(live), kv_bits=a.kv,
                          snapshots=sorted(snaps))
+                if rewind:
+                    r["rewind"] = rewind
                 if not no_stream:
                     r.update(protocol=1, stream=True)
                 if os.environ.get("MOCK_PRESETS", "0") != "0":
@@ -270,7 +275,8 @@ def main():
             elif cmd == "truncate":
                 n = int(c["n"])
                 keep = [i for i in live_im if i[0] < n]
-                if n != len(live) and not any(len(s) == n and s == live[:n] and snap_im[k] == keep for k, s in snaps.items()):
+                at_snap = any(len(s) == n and s == live[:n] and snap_im[k] == keep for k, s in snaps.items())
+                if n != len(live) and not at_snap and not (rewind and 0 < n < len(live) and len(live) - n <= rewind):
                     raise ValueError(f"truncate {n}: not a snapshot position")
                 live, live_im = live[:n], keep
                 r["n_tokens"] = n

@@ -21,7 +21,9 @@ run after [a conversion](glimmer-convert.md).
   dequantization and epilogue; `GL_NAX=0` turns them off).
 - **Serving.** `eryth serve` and `eryth server` run it with the engine protocol of `docs/protocol.md`: prefill, greedy
   or sampled generate, streaming and cancel, snapshots, restore and truncate (the server's prompt cache), and logits.
-  A snapshot copies the global layers' KV up to its length and the local rings (and the drafter's ring). It has no
+  A snapshot copies the global layers' KV up to its length and the local rings (and the drafter's ring). `truncate`
+  also rewinds up to 2,048 positions (`info` `rewind`: the local ring is window plus one chunk), so the server reuses
+  a cached prompt that the new one leaves near its end (a review's critic and judge). It has no
   presets: `info` reports preset `none`. Greedy and sampled generates draft with DFlash 2 and prompt lookup (below)
   when the drafter is found beside the model (`<model>-assistant`, or the same repo in the Hugging Face cache), where
   `eryth drafters --model DIR` downloads it (pinned revision, SHA-256 checked), or given with `--dflash DIR`;

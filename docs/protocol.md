@@ -25,13 +25,13 @@ engine side around GPU work (command buffer completion), not including the pipe.
 
 | cmd | request fields | reply fields |
 |---|---|---|
-| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `mtp_default` (MTP drafts per pass of a greedy `generate` that names no drafter; 0 = none), `mtp_default_sampled` (the same for sampled requests), `dflash` (DFlash drafter loaded), `dflash_default` (DFlash drafts per pass at most of a greedy `generate` that names no drafter), `preset` and `settings` (see Presets below), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes`, `vision` (takes images) |
+| `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `mtp_default` (MTP drafts per pass of a greedy `generate` that names no drafter; 0 = none), `mtp_default_sampled` (the same for sampled requests), `dflash` (DFlash drafter loaded), `dflash_default` (DFlash drafts per pass at most of a greedy `generate` that names no drafter), `preset` and `settings` (see Presets below), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes`, `vision` (takes images), `rewind` (see `truncate`; 0 or absent: none) |
 | `reset` | | clears the live state (`n_tokens` 0) |
 | `prefill` | `ids` (list of int), optional `path` (`batched` or `chunk8`; default by length: under 16 tokens `chunk8`), optional `images` ([vision](vision.md#protocol)) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
 | `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most: Qwen4 0-7, greedy only; Muse Glimmer 0-15, greedy and sampled; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
 | `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
-| `truncate` | `n` | only if `n` equals the position of a snapshot or `n_tokens`; otherwise `ok: false` (the delta-net state cannot be rewound arbitrarily) |
+| `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` positions back; else `ok: false` |
 | `drop` | `name` | frees a snapshot (`ok: false`, "no such snapshot", if there is none) |
 | `cancel` | | `{"ok": true}`; stops a streaming `generate` (see below), otherwise a no-op |
 
@@ -140,7 +140,7 @@ next-token row is written inside `--dump-dir`; without that flag, or with a path
     `prefill`/`generate`/`restore`). So `bytes` grows when you restore an older snapshot and write past it.
   - `restore` takes ~1 ms plus the copy-back of any private KV; `snapshot` takes ~6 ms.
 - **`truncate n`.** Accepts `n == n_tokens`, or the length of a snapshot whose tokens are a prefix of the live
-  tokens; that restores the snapshot.
+  tokens; that restores the snapshot. Qwen4's delta-net state cannot rewind (`rewind` 0).
 - **`--ctx auto`** (the serve default) picks the native 1M context, capped by the GPU working set left after the
   weights minus a 4 GB reserve. The KV costs 23,680 bytes per token (13,780 with `--kv 8`). Pass `--ctx N` to cap
   it lower. On the M4 Pro (iogpu.wired_limit_mb 40960): 285,696 tokens, or 490,496 with `--kv 8`.
