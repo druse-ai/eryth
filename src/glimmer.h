@@ -64,6 +64,7 @@ struct Glimmer {
   id<MTLBuffer> cap_buf = nil;
   int dnb = getenv("GL_DNB") ? atoi(getenv("GL_DNB")) : 32;  // decode attention: key blocks to aim for (M5 Max: 32 beats 64 by 0.9% at 2K and 32K)
   bool nax = false;  // prefill matmuls on the neural accelerators (set in compile())
+  bool wide_global = false;  // 64-row prefill attention on M4
   int dkb = getenv("GL_DKB") ? atoi(getenv("GL_DKB")) : 32;  // decode attention: smallest key block
   int ndisp = 0;
   double enc_s = 0;

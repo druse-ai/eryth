@@ -245,6 +245,7 @@ void Glimmer::compile() {
   // neural accelerators (same test as MLX's is_nax_available: GPU architecture generation 17+, 18+ on phones,
   // macOS 26.2+): the prefill matmuls as Metal 4 tensor ops, from a second compile of this file at Metal 4.0
   const std::string arch = dev.architecture.name.UTF8String;
+  wide_global = [dev.name hasPrefix:@"Apple M4"];
   bool nax_hw = false;
   if (@available(macOS 26.2, *)) {
     const size_t n = arch.size();
