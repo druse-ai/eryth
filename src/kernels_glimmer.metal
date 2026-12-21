@@ -1024,38 +1024,49 @@ template [[host_name("g_nxsum_gu")]] kernel void g_nxsum<2>(NXS_ARGS);
 #endif
 
 // ---------------------------------------------------------------- prefill attention (flash, simdgroup matrix)
-// Threadgroup: 32 query rows (4 simdgroups x 8) of one q head; keys in steps of 32 through threadgroup memory.
+// Threadgroup: 8 query rows per simdgroup, one query head. Global attention on M4 shares each 32-key tile
+// across eight simdgroups instead of four. Both use the same MMA and online softmax order.
 // Scores and the output accumulate in fp32; q, k, v and the probabilities enter the MMAs as half.
 struct APP { uint pos0; uint nt; uint win; uint cap; };
-kernel void g_attn_pf(device const bfloat* Q [[buffer(0)]], device const bfloat* Kc [[buffer(1)]],
-                      device const bfloat* Vc [[buffer(2)]], device const bfloat* QKVG [[buffer(3)]],
-                      device bfloat* Oin [[buffer(4)]], constant APP& P [[buffer(5)]],
-                      uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+#define PF_ATTN_ARGS device const bfloat* Q [[buffer(0)]], device const bfloat* Kc [[buffer(1)]], \
+    device const bfloat* Vc [[buffer(2)]], device const bfloat* QKVG [[buffer(3)]], \
+    device bfloat* Oin [[buffer(4)]], constant APP& P [[buffer(5)]], \
+    uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+template <uint Rows> kernel void g_attn_pf(PF_ATTN_ARGS) {
   constexpr int LD = HD + 8;
-  threadgroup half Ks[32 * LD];  // Q rows pass through it first
+  threadgroup half Ks[32 * LD];  // also stages Q for the 32-row variant
   threadgroup half Vs[32 * LD];
-  threadgroup half* Qs = Ks;
   const uint qb = g.x, h = g.y, kh = h / GQA;
-  const uint tq0 = qb * 32;
+  const uint tq0 = qb * Rows;
   if (tq0 >= P.nt) return;
-  // Q rows of this block (rows past nt repeat the last row; their outputs are dropped)
-  for (uint e = tid; e < 32 * HD / 8; e += 128) {
-    const uint r = e / (HD / 8), c = (e % (HD / 8)) * 8;
-    const uint t = min(tq0 + r, P.nt - 1);
-    float f[8];
-    ld8(Q + (ulong)t * QD + h * HD + c, f);
-    UNR for (int i = 0; i < 8; ++i) Qs[r * LD + c + i] = half(f[i]);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  simdgroup_half8x8 qf[HD / 8];
-  UNR for (int k = 0; k < HD / 8; ++k) simdgroup_load(qf[k], Qs + sg * 8 * LD + k * 8, LD);
   const uint qid = lane / 4;
   const uint fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+  simdgroup_half8x8 qf[HD / 8];
+  if (Rows == 32) {
+    // Q rows of this block (rows past nt repeat the last row; their outputs are dropped)
+    for (uint e = tid; e < 32 * HD / 8; e += Rows * 4) {
+      const uint r = e / (HD / 8), c = (e % (HD / 8)) * 8;
+      const uint t = min(tq0 + r, P.nt - 1);
+      float f[8];
+      ld8(Q + (ulong)t * QD + h * HD + c, f);
+      UNR for (int i = 0; i < 8; ++i) Ks[r * LD + c + i] = half(f[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    UNR for (int k = 0; k < HD / 8; ++k) simdgroup_load(qf[k], Ks + sg * 8 * LD + k * 8, LD);
+  } else {
+    // The wide tile has more Q rows than Ks can stage. Read each lane's two elements directly.
+    const uint tq = min(tq0 + sg * 8 + fm, P.nt - 1);
+    UNR for (int k = 0; k < HD / 8; ++k) {
+      qf[k] = make_filled_simdgroup_matrix<half, 8, 8>(0.h);
+      UNR for (int d = 0; d < 2; ++d)
+        qf[k].thread_elements()[d] = half(float(Q[(ulong)tq * QD + h * HD + k * 8 + fn + d]));
+    }
+  }
   const uint myq = P.pos0 + tq0 + sg * 8 + fm;  // absolute position of this thread's row
-  const uint hi = P.pos0 + min(tq0 + 31, P.nt - 1);  // last key any row of the block sees
+  const uint hi = P.pos0 + min(tq0 + Rows - 1, P.nt - 1);  // last key any row of the block sees
   uint lo = 0;
-  if (P.win) lo = (P.pos0 + tq0 >= P.win - 1 ? P.pos0 + tq0 - (P.win - 1) : 0) & ~31u;
+  if (Rows == 32 && P.win) lo = (P.pos0 + tq0 >= P.win - 1 ? P.pos0 + tq0 - (P.win - 1) : 0) & ~31u;
   const float scale = rsqrt(float(HD));
   float m = -INFINITY, l = 0.f;
   simdgroup_float8x8 of[HD / 8];
@@ -1064,12 +1075,12 @@ kernel void g_attn_pf(device const bfloat* Q [[buffer(0)]], device const bfloat*
   device const bfloat* Vh = Vc + (ulong)kh * P.cap * HD;
   for (uint kp = lo; kp <= hi; kp += 32) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < 32 * HD / 8; e += 128) {
+    for (uint e = tid; e < 32 * HD / 8; e += Rows * 4) {
       const uint r = e / (HD / 8), c = (e % (HD / 8)) * 8;
       const uint p = kp + r;
       float fk[8], fv[8];
       if (p <= hi) {
-        const ulong off = (ulong)(p % P.cap) * HD + c;
+        const ulong off = (ulong)(Rows == 32 ? p % P.cap : p) * HD + c;
         ld8(Kh + off, fk); ld8(Vh + off, fv);
       } else {
         UNR for (int i = 0; i < 8; ++i) { fk[i] = 0.f; fv[i] = 0.f; }
@@ -1077,6 +1088,9 @@ kernel void g_attn_pf(device const bfloat* Q [[buffer(0)]], device const bfloat*
       UNR for (int i = 0; i < 8; ++i) { Ks[r * LD + c + i] = half(fk[i]); Vs[r * LD + c + i] = half(fv[i]); }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Each half of a wide tile visits exactly the same keys as its original 32-row block.
+    // Both barriers still run for the entire threadgroup.
+    if (Rows > 32 && kp > P.pos0 + tq0 + (sg / 4) * 32 + 31) continue;
     simdgroup_float8x8 sf[4];
     UNR for (int j = 0; j < 4; ++j) sf[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
     UNR for (int k = 0; k < HD / 8; ++k)
@@ -1091,7 +1105,7 @@ kernel void g_attn_pf(device const bfloat* Q [[buffer(0)]], device const bfloat*
       UNR for (int c = 0; c < 2; ++c) {
         const uint key = kp + j * 8 + fn + c;
         float x = e[c] * scale;
-        if (key > myq || key > hi || (P.win && key + P.win <= myq)) x = -INFINITY;
+        if (key > myq || key > hi || (Rows == 32 && P.win && key + P.win <= myq)) x = -INFINITY;
         v[j][c] = x;
         rmax = max(rmax, x);
       }
@@ -1134,4 +1148,6 @@ kernel void g_attn_pf(device const bfloat* Q [[buffer(0)]], device const bfloat*
     }
   }
 }
-
+template [[host_name("g_attn_pf")]] kernel void g_attn_pf<32>(PF_ATTN_ARGS);
+template [[host_name("g_attn_pf64")]] kernel void g_attn_pf<64>(PF_ATTN_ARGS);
+#undef PF_ATTN_ARGS

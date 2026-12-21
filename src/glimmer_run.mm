@@ -208,7 +208,11 @@ void Glimmer::layer(int li, int pos0, int nt) {
       for (int i = 0; i < nt; ++i) keys += l.global ? pos0 + i + 1 : std::min(pos0 + i + 1, S.WIN);
       pflops = 4.0 * S.NQH * S.HD * keys;
     }
-    go("g_attn_pf", MTLSizeMake((nt + 31) / 32, S.NQH, 1), MTLSizeMake(128, 1, 1));
+    // Keep more independent threadgroups for short chunks. Only global KV is contiguous.
+    const bool wide = wide_global && l.global && nt >= 1024;
+    const int rows = wide ? 64 : 32;
+    go(wide ? "g_attn_pf64" : "g_attn_pf", MTLSizeMake((nt + rows - 1) / rows, S.NQH, 1),
+       MTLSizeMake(rows * 4, 1, 1));
   }
   if (dec) mv("g_mv_1", "o", &l.o, 1, Oin, 0, S.QD(), Y, 0, D, 0, 0, nt);
   else mm("g_mm_x", &l.o, 1, Oin, S.QD(), Y, D, nt);
