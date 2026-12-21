@@ -167,6 +167,7 @@ int selftest_drafters(int argc, char** argv);
 void page_in(Engine& e);
 
 // ------------------------------------------------------------------ self-tests (selftest.mm)
+int selftest_glimmer_json(const std::string& model);
 int selftest_spec();
 int selftest_dist();
 int selftest_store(const std::string& path);

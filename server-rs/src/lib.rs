@@ -4,6 +4,7 @@
 
 mod args;
 mod chat;
+mod constraint;
 mod engine;
 mod glimmer;
 mod harness;

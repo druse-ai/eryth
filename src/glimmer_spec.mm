@@ -187,7 +187,7 @@ void glimmer_spec_decode(Glimmer& e, SpecRun& sr, int first, int P0, int gen, st
   int* vt = (int*)e.vtok.contents;
   const int* vo = (const int*)e.vout.contents;
   const int K = std::min(sr.K, Glimmer::NTMAX - 1);
-  const bool df = sr.truth.empty();
+  const bool df = sr.truth.empty() && (!sr.choose || K > 0);
   if (df && !e.has_df) die("drafting needs the drafter (--dflash DIR) or --draft-test");
   sr.acc_at.assign(K + 1, 0); sr.tried_at.assign(K + 1, 0);
   Adapt ad;
@@ -216,8 +216,11 @@ void glimmer_spec_decode(Glimmer& e, SpecRun& sr, int first, int P0, int gen, st
     const int j = P - P0;  // index in out of the anchor
     vt[0] = anchor;
     id<MTLCommandBuffer> cd = nil;
+    // Deterministic runs occupy verify rows directly, even with drafting disabled.
+    const int fixed = sr.forced ? sr.forced(vt + 1, std::min(Glimmer::NTMAX - 1, gen - (int)out.size() - 1)) : 0;
     bool lookup = false;
-    if (pn) {
+    if (fixed) nd = fixed;
+    else if (pn) {
       while (ph.size() < sr.hist_size() + out.size()) ph.push_back(out[ph.size() - sr.hist_size()]);
       for (; pdone + 1 < ph.size(); ++pdone)  // the gram ending at pdone has a next token
         if (pdone + 1 >= (size_t)pn) pmap[gram(pdone)] = (int)pdone + 1;
@@ -235,8 +238,8 @@ void glimmer_spec_decode(Glimmer& e, SpecRun& sr, int first, int P0, int gen, st
         }
       }
     }
-    if (lookup) {
-      if (pend + nd + 1 > Glimmer::NTMAX) {  // capV holds NTMAX rows: the pending ones go to the drafter first
+    if (lookup || fixed) {
+      if (df && pend + nd + 1 > Glimmer::NTMAX) {  // capV holds NTMAX rows: the pending ones go to the drafter first
         e.open_cb();
         e.df_inject(e.capV, 0, pend, pend_pos);
         cd = e.commit_cb();
@@ -271,26 +274,33 @@ void glimmer_spec_decode(Glimmer& e, SpecRun& sr, int first, int P0, int gen, st
     if (cd) {
       Glimmer::wait_ok(cd, "draft");
       dms = 1e3 * (cd.GPUEndTime - cd.GPUStartTime);
-      if (!lookup) sr.draft_ms[nd].push_back(dms);
+      if (!lookup && !fixed) sr.draft_ms[nd].push_back(dms);
       sr.gap_ms.push_back(1e3 * (c.GPUStartTime - cd.GPUEndTime));
       round_ms += dms + std::max(0.0, 1e3 * (c.GPUStartTime - cd.GPUEndTime));
     }
     sr.gpu_ms[nd + 1].push_back(1e3 * (c.GPUEndTime - c.GPUStartTime));
+    // With a grammar, both draft sources are deterministic proposals. Draw from the masked
+    // target itself and keep a proposal iff that draw matches it. The first mismatch is already
+    // the replacement. No rejected suffix can advance either the parser or the random stream.
     int acc = 0;
-    while (acc < nd && vo[acc] == vt[acc + 1]) ++acc;
-    for (int i = 1; i <= nd; ++i) { ++sr.tried_at[i]; if (i <= acc) ++sr.acc_at[i]; }
-    if (lookup) { apl.update(nd, acc, round_ms, 0); ++sr.pld_rounds; sr.pld_drafted += nd; sr.pld_accepted += acc; }
-    else if (df) ad.update(nd, acc, round_ms, dms);
-    ++sr.rounds;
     const double tnow = now_s();
-    for (int i = 0; i <= acc && !stopped && (int)out.size() < gen; ++i) {
-      out.push_back(vo[i]);
+    for (;;) {
+      const int t = sr.choose ? sr.choose((float*)e.logits.contents + (size_t)acc * e.S.VOCAB) : vo[acc];
+      out.push_back(t);
       tok_t.push_back(tnow);
-      if (stop(vo[i])) stopped = true;
+      stopped = stop(t);
+      anchor = t;
+      if (stopped || acc == nd || t != vt[acc + 1]) break;
+      ++acc;
     }
+    if (!fixed) {
+      for (int i = 1; i <= nd; ++i) { ++sr.tried_at[i]; if (i <= acc) ++sr.acc_at[i]; }
+      if (lookup) { apl.update(nd, acc, round_ms, 0); ++sr.pld_rounds; sr.pld_drafted += nd; sr.pld_accepted += acc; }
+      else if (df) ad.update(nd, acc, round_ms, dms);
+    }
+    ++sr.rounds;
     pend += acc + 1;
     P += acc + 1;
-    anchor = vo[acc];
   }
   e.cap_buf = nil;
   sr.end_pos = P; sr.pend = df ? pend : 0; sr.pend_pos = pend_pos;

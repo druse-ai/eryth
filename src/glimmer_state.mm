@@ -2,6 +2,7 @@
 // that KV (the server's prompt cache).
 #include "glimmer.h"
 #include "engine.h"
+#include "glimmer_json.h"
 
 void Glimmer::live_prefill(const std::vector<int>& toks) {
   if (toks.empty()) return;
@@ -21,7 +22,8 @@ void Glimmer::live_prefill(const std::vector<int>& toks) {
   nextlog.assign(lg, lg + S.VOCAB);
 }
 
-std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::vector<int>& stop_ids, bool& hit_stop) {
+std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::vector<int>& stop_ids, bool& hit_stop,
+                                        GlimmerJson* grammar) {
   hit_stop = false;
   passes = 0;
   std::vector<int> out;
@@ -40,22 +42,28 @@ std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::
     streamed = end;
     return s;
   };
-  out.push_back(Engine::sample(nextlog.data(), S.VOCAB, ep, rng));
+  auto choose = [&](float* row) { return grammar->choose(row, S.VOCAB, ep, rng); };
+  out.push_back(grammar ? choose(nextlog.data()) : Engine::sample(nextlog.data(), S.VOCAB, ep, rng));
   if (stream(-1)) maxn = 1;
   int stop_at = is_stop(out[0]) ? 0 : -1;
   const int pos = n_tokens;
   for (int i = 0; i < 3; ++i) spec_drafted[i] = spec_accepted[i] = 0;
   spec_dn = spec_an = 0;
   spec_rounds = 0; spec_draft_ms = spec_verify_ms = 0;
-  if ((sp.temperature <= 0.f || df_sampled) && has_df && df_max > 0 && stop_at < 0 && maxn > 1) {
+  const bool draft = (sp.temperature <= 0.f || df_sampled) && has_df && df_max > 0;
+  if ((grammar || draft) && stop_at < 0 && maxn > 1) {
     // DFlash: rounds of drafts verified in one pass each (glimmer_spec.mm); greedy: the output is plain greedy
     // decoding's; sampled: speculative sampling, each token distributed as plain sampling draws it.
     // stop() sees every new token in order: it streams it and ends the run at a stop id or a cancel.
     // a sampled generate before this one fed positions the ring lacks: drafts start at this position all the same
     // (a stale ring costs acceptance, never output)
-    df_n = pos;
+    if (draft) df_n = pos;
     SpecRun sr;
-    sr.K = std::min(df_max, NTMAX - 1);
+    sr.K = draft ? std::min(df_max, NTMAX - 1) : 0;
+    if (grammar) {
+      sr.choose = choose;
+      sr.forced = [&](int* ids, int cap) { return grammar->forced(ids, cap); };
+    }
     sr.pld = pld;
     sr.hist = &live_toks;
     std::vector<double> tt;
@@ -65,7 +73,7 @@ std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::
       if (is_stop(t) && stop_at < 0) stop_at = (int)out.size() - 1;
       return cancel || stop_at >= 0;
     };
-    if (sp.temperature <= 0.f) glimmer_spec_decode(*this, sr, out[0], pos, maxn, out, tt, stop);
+    if (grammar || sp.temperature <= 0.f) glimmer_spec_decode(*this, sr, out[0], pos, maxn, out, tt, stop);
     else {
       sr.qscale = S.OMUL * df_qmul;
       glimmer_spec_sample(*this, sr, out[0], pos, maxn, out, sp, rng, stop);
@@ -82,15 +90,17 @@ std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::
       wait_ok(commit_cb(), "drafter inject");
       pend = 0;
     }
-    cap_buf = capV; cap_from = last; cap_base = pend ? sr.pend_pos : last;
+    if (draft) { cap_buf = capV; cap_from = last; cap_base = pend ? sr.pend_pos : last; }
     ((int*)tok.contents)[0] = out.back();
     @autoreleasepool { wait_ok(decode_pass(last, 0), "decode"); }
-    cap_buf = nil;
-    open_cb();
-    df_inject(capV, 0, last + 1 - cap_base, cap_base);
-    wait_ok(commit_cb(), "drafter inject");
+    if (draft) {
+      cap_buf = nil;
+      open_cb();
+      df_inject(capV, 0, last + 1 - cap_base, cap_base);
+      wait_ok(commit_cb(), "drafter inject");
+    }
     passes = sr.rounds + 1;
-    spec_rounds = sr.rounds;
+    spec_rounds = draft ? sr.rounds : 0;
     for (int i = 1; i < (int)sr.tried_at.size(); ++i) {
       if (i <= 3) { spec_drafted[i - 1] = sr.tried_at[i]; spec_accepted[i - 1] = sr.acc_at[i]; }
       spec_dn += sr.tried_at[i]; spec_an += sr.acc_at[i];
