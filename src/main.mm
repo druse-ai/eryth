@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
       return eryth_server_main(argc, argv);
   }
 #endif
-  if (argc == 3 && std::string(argv[1]) == "selftest-glimmer-json") return selftest_glimmer_json(argv[2]);
+  if (argc == 3 && std::string(argv[1]) == "selftest-json") return selftest_json(argv[2]);
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
   if (argc > 1 && std::string(argv[1]) == "selftest-breeze") return selftest_breeze();
   if (argc > 1 && std::string(argv[1]) == "selftest-vision") return selftest_vision(argc, argv);

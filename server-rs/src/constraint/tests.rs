@@ -105,8 +105,8 @@ fn schema_errors_and_unsupported_constraints_fail_closed() {
     let mut kw = Map::new();
     for format in [Value::Null, json!({"type":"text"})] {
         let body = json!({"response_format":format});
-        assert!(request(body.as_object().unwrap(), &mut kw, Dialect::Glimmer, false).unwrap().is_none());
+        assert!(request(body.as_object().unwrap(), &mut kw, false).unwrap().is_none());
     }
     let body = json!({"response_format":{"type":"json_object"}});
-    assert!(request(body.as_object().unwrap(), &mut kw, Dialect::Glimmer, true).is_err());
+    assert!(request(body.as_object().unwrap(), &mut kw, true).is_err());
 }
