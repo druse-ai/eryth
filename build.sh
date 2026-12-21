@@ -27,6 +27,9 @@ cat src/kernels_glimmer.metal src/kernels_glimmer_draft.metal > build/kernels_gl
 cat src/kernels_vision.metal src/kernels_glimmer_vision.metal > build/kernels_glimmer_vision.metal  # its vision tower
 xxd -i -n kernels_glimmer_vision_metal build/kernels_glimmer_vision.metal > build/kernels_glimmer_vision_src.h
 xxd -i -n kernels_glimmer_metal build/kernels_glimmer.metal > build/kernels_glimmer_src.h
+# Breeze TTS 2 kernels: transformer + audio codec (src/breeze*.mm)
+xxd -i -n kernels_breeze_metal src/kernels_breeze.metal > build/kernels_breeze_src.h
+xxd -i -n kernels_breeze_codec_metal src/kernels_breeze_codec.metal > build/kernels_breeze_codec_src.h
 server=(-DERYTH_NO_SERVER)
 if [ "${ERYTH_NO_SERVER:-0}" = 1 ]; then
   echo "build.sh: WARNING: ERYTH_NO_SERVER=1: building the engine only, without 'eryth server' (not for release)" >&2
@@ -69,6 +72,9 @@ if xcrun metal -std=metal3.2 -c "$probe" -o build/toolchain_probe.air >/dev/null
   xcrun metal -std=metal3.2 -DVH=1536 -DVHEADS=16 -DVD=96 -DVEPS=1e-5f -DHID=6656 -DEPS=1e-5f -DNHC=1 -DSSQS=26 \
     -c build/kernels_glimmer_vision.metal -o build/kgv.air
   echo "offline Muse Glimmer kernel check passed"
+  xcrun metal -std=metal3.2 -c src/kernels_breeze.metal -o build/kbreeze.air
+  xcrun metal -std=metal3.2 -c src/kernels_breeze_codec.metal -o build/kbreeze_codec.air
+  echo "offline Breeze TTS 2 kernel check passed"
   # the tensor-op matmul library (M5 and later: the engine builds it at Metal 4.0 when the GPU has neural
   # accelerators), when this SDK knows Metal 4
   if echo 'kernel void probe_k() {}' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null 2>/dev/null; then

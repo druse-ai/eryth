@@ -8,7 +8,8 @@ usage: eryth server --model DIR [--preset fastest|balanced|max-context|exact|non
                     [--exact-plain] [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--model-id ID]
                     [--snapshots K] [--snapshot-gb GB] [--stats-log FILE] [--cache-generated] [--max-queue N]
                     [--max-connections N] [--http-timeout S] [--keep-alive S] [--image-max-pixels N]
-                    [--image-min-pixels N]
+                    [--image-min-pixels N] [--voices-dir DIR] [--gains FILE]
+                    [--first-chunk N] [--stream-chunk N]
                     [--log-requests | --no-log-requests]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
@@ -55,7 +56,11 @@ options:
                       text in small images: 524288 helps, at the price of more tokens per image (docs/vision.md)
   --log-requests      one status line per request on stderr (time, prompt, cache, prefill and decode speed,
                       drafter acceptance, finish, clients that leave). Default: on when stderr is a terminal;
-  --no-log-requests   env ERYTH_LOG=0|1 decides when neither flag is given";
+  --no-log-requests   env ERYTH_LOG=0|1 decides when neither flag is given
+  --voices-dir DIR    voice library directory for Breeze TTS 2 (repeatable; reads voices.json)
+  --gains FILE        per-voice loudness table JSON for Breeze TTS 2 (default: first --voices-dir/gains.json)
+  --first-chunk N     frames in first streaming audio chunk (1-8, default 1 = 80 ms)
+  --stream-chunk N    frames in steady streaming audio chunks (1-8, default 4 = 320 ms)";
 
 #[derive(Clone, Debug)]
 pub struct Args {
@@ -96,6 +101,11 @@ pub struct Args {
     pub test_hooks: bool,
     /// JSON-lines access to the chat formatting for server/tests, no HTTP, no engine
     pub harness: bool,
+    /// Breeze TTS 2 speech server options (--voices-dir repeatable, --gains, streaming chunk sizes)
+    pub voices_dirs: Vec<String>,
+    pub gains: Option<String>,
+    pub first_chunk: usize,
+    pub stream_chunk: usize,
 }
 
 impl Args {
@@ -167,6 +177,10 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         log_requests: None,
         test_hooks: false,
         harness: false,
+        voices_dirs: Vec::new(),
+        gains: None,
+        first_chunk: 1,
+        stream_chunk: 4,
     };
     let mut have_model = false;
     let mut i = 0;
@@ -275,6 +289,16 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
             "--no-log-requests" => a.log_requests = Some(false),
             "--test-hooks" => a.test_hooks = true,
             "--harness" => a.harness = true,
+            "--voices-dir" => a.voices_dirs.push(val()?),
+            "--gains" => a.gains = Some(val()?),
+            "--first-chunk" => {
+                let v = val()?;
+                a.first_chunk = v.parse().ok().filter(|n| (1..=8).contains(n)).ok_or_else(|| bad("--first-chunk", &v))?;
+            }
+            "--stream-chunk" => {
+                let v = val()?;
+                a.stream_chunk = v.parse().ok().filter(|n| (1..=8).contains(n)).ok_or_else(|| bad("--stream-chunk", &v))?;
+            }
             f => return Err(format!("unrecognized arguments: {f}")),
         }
         i += 1;
