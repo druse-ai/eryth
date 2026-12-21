@@ -30,6 +30,8 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
     Qwen4's; [Glimmer's](muse-glimmer.md#chat-format) has its own.
   - `chat_template_kwargs` are passed through: `enable_thinking`, `preserve_thinking` (template default true) and
     `reasoning_effort`. A top-level `reasoning_effort` is accepted too; for Qwen4 `medium` maps to `high`.
+  - Glimmer accepts `response_format` with `json_schema` or `json_object` for
+    [constrained JSON answers](glimmer-json.md). Reasoning remains free text.
   - String tool-call arguments are JSON-decoded first, because the template reads them only as dicts.
   - Checked against transformers 5.27.1: the text and the ids are identical for 10 message lists (tools, tool
     results out of order, reasoning kept or dropped, thinking off, every effort). See `tests/ref.json`; Glimmer's
@@ -88,6 +90,8 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
     default 4).
   - For each request it uses the longest of those that is a prefix of the new prompt, restoring a snapshot if
     that is the one, and prefills only the rest. Then it snapshots the end of the prompt.
+  - An engine whose `info` has `rewind` > 0 (Muse Glimmer) also reuses one that the prompt leaves at most that many
+    tokens before its end: restore, `truncate` to the shared prefix, prefill the rest (at least one token).
   - Exact by default: a cached state gives the same logits as a fresh engine prefilling the whole prompt. Every
     prefill uses the engine's batched path (`"path": "batched"`, which gives the same result however the prompt is
     split; the short-prompt 8-token path does not), and a state holding generated tokens is never reused, because

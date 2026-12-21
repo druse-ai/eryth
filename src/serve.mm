@@ -67,7 +67,7 @@ std::string info_json(const ServeInfo& i) {
          n(i.gpu_alloc) + ", \"snapshot_budget_bytes\": " + n(i.snap_budget) + ", \"snapshots\": " + sn + "]" +
          ", \"dflash\": " + (i.dflash ? "true" : "false") + ", \"dflash_default\": " + n(i.dflash_default) +
          ", \"mtp_default_sampled\": " + n(i.mtp_default_sampled) + ", \"preset\": " + jstr(i.preset) +
-         ", \"settings\": " + i.settings + ", \"vision\": " + (i.vision ? "true" : "false") + "}";
+         ", \"settings\": " + i.settings + ", \"vision\": " + (i.vision ? "true" : "false") + ", \"rewind\": " + n(i.rewind) + "}";
 }
 
 int serve_main(int argc, char** argv) {

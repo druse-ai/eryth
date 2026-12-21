@@ -1,5 +1,7 @@
 // Self-tests that need no model (`eryth selftest-*`).
 #include "cli.h"
+#include "glimmer_json.h"
+#include "glimmer.h"
 
 // Distribution check for speculative sampling (no GPU): drafts drawn from q, accepted or replaced by spec_accept
 // against p, must come out distributed as p, and the accept rate must be sum_i min(p_i, q_i). Synthetic logits; q is
@@ -350,4 +352,46 @@ int selftest_bk8() {
     }
     return fail ? 1 : 0;
   }
+}
+
+// CPU-only mock verify rows. Each choice ranks a forbidden proposal first and a scripted
+// token second. The real Glimmer sampler must reject the proposal even at top_k = 1.
+int selftest_glimmer_json(const std::string& model) {
+  std::string line;
+  if (!std::getline(std::cin, line)) return 1;
+  ServeReq q(line);
+  auto gr = gen_req(q, Glimmer::NTMAX - 1);
+  auto choices = q.ints("choices");
+  const int n = (int)q.inum("vocab", 0, 1, 1 << 24);
+  const int draft = (int)q.inum("proposal", -1, 0, n - 1);
+  GlimmerJson grammar;
+  if (!q.bad.empty() || draft < 0 || !grammar.init(model, n, line)) return 1;
+  std::vector<float> row(n);
+  std::vector<int> ids;
+  std::mt19937_64 rng(1);
+  size_t index = 0;
+  int batch = 0;
+  while ((int)ids.size() < gr.maxn) {
+    int run[Glimmer::NTMAX];
+    int count = grammar.forced(run, std::min(Glimmer::NTMAX, gr.maxn - (int)ids.size()));
+    batch = std::max(batch, count);
+    if (count == 0) {
+      if (index >= choices.size()) break;
+      int want = choices[index++];
+      if (want < 0 || want >= n) return 1;
+      std::fill(row.begin(), row.end(), -100.f);
+      row[want] = 0;
+      row[draft] = 100;
+    }
+    for (int i = 0; i < std::max(count, 1); ++i) {
+      int id = grammar.choose(row.data(), n, gr.p, rng);
+      if (id != (count ? run[i] : choices[index - 1])) return 1;
+      ids.push_back(id);
+      if (std::find(gr.stop_ids.begin(), gr.stop_ids.end(), id) != gr.stop_ids.end()) {
+        printf("{\"ids\":%s,\"longest_run\":%d}\n", jints(ids).c_str(), batch);
+        return 0;
+      }
+    }
+  }
+  return 1;
 }

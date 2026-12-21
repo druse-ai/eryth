@@ -3,6 +3,7 @@
 // found or given (docs/muse-glimmer-dflash.md says what each verify mode guarantees). No presets yet (info says so).
 #include "cli.h"
 #include "glimmer.h"
+#include "glimmer_json.h"
 #include <poll.h>
 #include <sys/stat.h>
 
@@ -139,7 +140,7 @@ int glimmer_serve_main(int argc, char** argv) {
         ServeInfo in;
         in.model = mname; in.bits = 4; in.vocab = e.S.VOCAB; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = 16;
         in.bk_bits = 16; in.kv_bytes_per_token = kv_tok; in.nax = e.nax; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize;
-        in.snap_budget = e.snap_budget(); in.preset = "none";
+        in.snap_budget = e.snap_budget(); in.preset = "none"; in.rewind = e.rewind_max();
         in.dflash = e.has_df; in.dflash_default = e.has_df ? 15 : 0; in.vision = e.vision_error().empty();
         const bool fv = e.has_df && e.nax && e.fast_verify;
         const std::string src = e.pld >= 2 ? "DFlash 2 and prompt lookup" : "DFlash 2";
@@ -166,6 +167,9 @@ int glimmer_serve_main(int argc, char** argv) {
                       ", \"kernels\": " + jstr(e.nax ? "prefill matmuls as tensor ops" : "simdgroup matrix prefill") + "}}";
         for (auto& sn : e.snaps) in.snaps.push_back(sn.name);
         reply = info_json(in);
+#ifndef ERYTH_NO_SERVER
+        reply.insert(1, "\"glimmer_json\": true, ");
+#endif
       } else if (cmd == "reset") {
         e.reset();
         pf_n = 0, pf_ms = 0;
@@ -195,6 +199,10 @@ int glimmer_serve_main(int argc, char** argv) {
         }
       } else if (cmd == "generate") {
         GenReq gr = gen_req(q, Glimmer::NTMAX - 1);
+        GlimmerJson grammar;
+        const bool constrained = q.field("response_format") != nullptr;
+        if (bad.empty() && constrained && !grammar.init(model, e.S.VOCAB, line))
+          q.fail("invalid response_format, stop_ids or tokenizer for Glimmer JSON decoding");
         if (e.n_tokens == 0) reply = fail("empty state: prefill first");
         else if (!bad.empty()) reply = fail(bad);
         else if (gr.spec > 0 || gr.mtp > 0) reply = fail("Muse Glimmer drafts with DFlash only: spec and mtp must be 0");
@@ -219,7 +227,7 @@ int glimmer_serve_main(int argc, char** argv) {
           // to 15 drafts a round, adaptive width, greedy and sampled); "draft": "none" decodes plainly
           const bool named = gr.spec > 0 || gr.mtp >= 0 || gr.df >= 0;
           e.df_max = named ? std::max(gr.df, 0) : gr.draft == "none" ? 0 : 15;
-          std::vector<int> out = e.live_generate(gr.maxn, p, gr.stop_ids, hit);
+          std::vector<int> out = e.live_generate(gr.maxn, p, gr.stop_ids, hit, constrained ? &grammar : nullptr);
           const bool drafted = e.spec_rounds > 0;
           const long dn = e.spec_dn, an = e.spec_an;
           e.on_tokens = nullptr;
@@ -264,8 +272,15 @@ int glimmer_serve_main(int argc, char** argv) {
             if (s.n == n && e.snap_is_prefix(s)) hitp = &s;
         if (!bad.empty()) reply = fail(bad);
         else if (n == e.n_tokens) { buf = strf("{\"ok\": true, \"n_tokens\": %d}", e.n_tokens); reply = buf; }
-        else if (!hitp) reply = fail("truncate needs n == n_tokens or the position of a snapshot of this prefix");
-        else {
+        else if (!hitp) {  // back to any position the local layers' ring still covers (info "rewind")
+          const std::string why = e.rewind(n);
+          if (!why.empty()) reply = fail("truncate: " + why);
+          else {
+            pf_n = 0, pf_ms = 0;
+            buf = strf("{\"ok\": true, \"n_tokens\": %d, \"rewound\": true, \"ms\": %.3f}", e.n_tokens, (now_s() - t0) * 1e3);
+            reply = buf;
+          }
+        } else {
           e.restore_snapshot(*hitp);
           pf_n = 0, pf_ms = 0;
           buf = strf("{\"ok\": true, \"n_tokens\": %d, \"ms\": %.3f}", e.n_tokens, (now_s() - t0) * 1e3);

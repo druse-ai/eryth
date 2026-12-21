@@ -13,15 +13,17 @@ run after [a conversion](glimmer-convert.md).
 - **Layers.** 52 layers, three sliding-window layers (2,048 keys, RoPE) to every global layer (full context, no
   RoPE). A local layer keeps its KV in a 4,096-slot ring; a global layer keeps every position, so the KV cache grows
   by 13 layers x 2 KV heads x 128 x 2 x 2 B = 13 KB per token.
-- **Passes.** Prefill runs 2,048-token chunks; every pass (a prefill chunk or a decode token) is one command buffer.
-  Decode reads each weight once per token as a 4-bit matrix-vector product with a launch shape per matrix
-  (`GL_MVS` overrides); prefill dequantizes weight tiles to half in threadgroup memory for simdgroup-matrix products. Decode attention puts the 16 query heads of a KV head in the
-  rows of bf16 simdgroup MMAs over 8-key steps. On M5 and later (GPU generation 17+, macOS 26.2+) the prefill
-  matmuls run as Metal 4 tensor ops on the neural accelerators (`g_mmn`: 32-token x 128-row bf16 tiles, the same
-  dequantization and epilogue; `GL_NAX=0` turns them off).
+- **Passes.** Each 2,048-token prefill chunk or decode token uses one command buffer. Decode reads each weight once
+  per token in 4-bit matvecs (`GL_MVS` sets launch shapes). Decode attention packs 16 query heads per KV head into bf16
+  MMAs over 8 keys. Prefill matmuls dequantize to half in threadgroup memory. M5 and later (GPU generation 17+,
+  macOS 26.2+) use Metal 4 tensor ops (`g_mmn`, 32-token x 128-row bf16 tiles, `GL_NAX=0` disables them).
+  For chunks of at least 1,024 tokens on M4, global attention shares each 32-key tile across 64 queries of one
+  head. Each query keeps the same key order and softmax reductions as the 32-query kernel.
 - **Serving.** `eryth serve` and `eryth server` run it with the engine protocol of `docs/protocol.md`: prefill, greedy
   or sampled generate, streaming and cancel, snapshots, restore and truncate (the server's prompt cache), and logits.
-  A snapshot copies the global layers' KV up to its length and the local rings (and the drafter's ring). It has no
+  A snapshot copies the global layers' KV up to its length and the local rings (and the drafter's ring). `truncate`
+  also rewinds up to 2,048 positions (`info` `rewind`: the local ring is window plus one chunk), so the server reuses
+  a cached prompt that the new one leaves near its end (a review's critic and judge). It has no
   presets: `info` reports preset `none`. Greedy and sampled generates draft with DFlash 2 and prompt lookup (below)
   when the drafter is found beside the model (`<model>-assistant`, or the same repo in the Hugging Face cache), where
   `eryth drafters --model DIR` downloads it (pinned revision, SHA-256 checked), or given with `--dflash DIR`;
@@ -41,7 +43,8 @@ the streamed answer through a running server and the real model, at the card's s
 - **Request.** `reasoning_effort` (top level or in `chat_template_kwargs`) is `low`, `medium`, `high` or `xhigh`
   (the template default); `none` and `minimal` map to `low`, anything else is a 400. Other template variables
   (`current_date`, which defaults to today, `cutoff_date`, `deferred_render_mode`, `response_format`) go in
-  `chat_template_kwargs`. Tools may be OpenAI functions or `{"type": "namespace", "name", "tools": [...]}`
+  `chat_template_kwargs`. [Structured answers](glimmer-json.md) also take top-level `response_format` and
+  constrain the user message to JSON. Tools may be OpenAI functions or `{"type": "namespace", "name", "tools": [...]}`
   groups, whose functions the model calls as `NAMESPACE.NAME`.
 - **Reply.** The generation prompt ends in `<|start|>assistant`; the model writes messages
   ` to=RECIPIENT<|message|>BODY`, each ended by `<|eom|>` (more follow) or `<|eot|>` (the turn ends; it and
@@ -61,16 +64,13 @@ the streamed answer through a running server and the real model, at the card's s
 
 ## Exactness
 
-The reference is the transformers implementation (`transformers.models.muse_glimmer`, 5.27.1) in bf16 on the same
-dequantized weights, with attention and the LM head in fp32, run layer by layer on the GPU
-(`tools/glimmer_ref.py`). It is the model's own published code with the weights eryth serves, so a difference is
-eryth's arithmetic and nothing else. `tools/glimmer_check.sh MODEL IDS OUT` runs the whole check:
+The reference (`tools/glimmer_ref.py`) runs transformers 5.27.1 `muse_glimmer` on the GPU with the same dequantized
+weights, bf16 with fp32 attention and LM head. `tools/glimmer_check.sh MODEL IDS OUT` runs both checks.
 
-- **Teacher-forced.** eryth's 128 greedy tokens go through the reference. Agreement is how often the reference's
-  argmax equals eryth's token; the logprob gap is the reference's top logprob minus that of eryth's token.
-- **Per layer.** eryth's hidden state is dumped before and after each half of a layer during prefill, and the
-  reference recomputes each half from eryth's own input, so errors do not compound. The number is the relative L2
-  distance per token.
+- **Teacher-forced.** How often the reference picks the same token given eryth's 128 greedy tokens. The gap is the
+  reference's top logprob minus its logprob for eryth's token.
+- **Per layer.** Relative L2 per token for each half-layer's prefill output. The reference starts each half at
+  eryth's dumped hidden state so errors do not compound.
 
 eryth-prompts-v1 built with Glimmer's tokenizer and chat template (`tools/glimmer_prompts.py`, hashes in
 `tools/prompt_set/glimmer_manifest.json`). Rows with host, commit and model hashes:
@@ -143,16 +143,23 @@ eryth's at 2K-16K; at 32K the first 86 do, and token 87 is the near-tie of the E
 The M4 Max is a laptop: every row's GPU peaked at 101-107 C and both engines throttled (eryth's decode pass takes
 30.8 ms cool at depth 2K, 32 tok/s).
 
+On M4 Pro, [chunk timings](bench/glimmer-prefill-m4pro.jsonl) compare bbf6e8d and the 64-query kernel.
+`tools/glimmer_prefill.py` measures plain prefill of 1,792 tokens over zero KV at 32K, 64K and 128K
+(three rotated rounds, median and range, system energy, one CPU core polling for up to 50 ms).
+`tools/glimmer_attn_check.mm` compares output bits on nonzero KV.
+
 ## DFlash drafting
 
-[muse-glimmer-dflash.md](muse-glimmer-dflash.md): the drafter, prompt lookup, tensor-op verify and its exactness,
-speed against llama.cpp's drafting, and the drafting experiments kept off.
+[DFlash and prompt lookup](muse-glimmer-dflash.md) covers verification, exactness and speed against llama.cpp.
 
 ## Kept off, and why
 
-Measured on the M4 Max unless marked M5, 2K prefill or decode at depth 2,048 / 131,072 (`--profile`,
+Measured on M4 Max unless specified, 2K prefill or decode at depth 2,048 / 131,072 (`--profile`,
 `--profile-prefill`, `--decode-at`).
 
+- **M4 Pro global attention**, 1,792 queries at depth 131,072, three rotated runs (median and range in GPU ms).
+  Sharing a tile across 128 queries takes 686 (684-687) versus 599.6 (599.2-599.8) for 64 with the same masking.
+  Prefetching the next K/V tile at 64 takes 604 (603.7-604.1).
 - **Prefill matmul tiles other than 64x64 (2x2 simdgroups, BK 32):** BK 64, 128x64 and 64x128 within 2% (N=1 to
   2), 128x128 9% slower. 64x64 runs at 12.5-13.2 TFLOP/s cool, 81-85% of the 15.5 a register-only half MMA loop gets.
 - **Prefill attention with the GQA heads packed** (each K/V tile staged once for 128 query rows, not 32): 8.9 against
@@ -160,11 +167,10 @@ Measured on the M4 Max unless marked M5, 2K prefill or decode at depth 2,048 / 1
   tile: 906 and 903 against 905 tok/s prefill at 8K, 763 (2 heads) against 761 at 32K (N=1).
 - **M5 prefill matmul variants:** K steps of 64 or 128, 64x128 tiles, 8 simdgroups, reads two or four K steps ahead,
   split K: none beat 32x128 tiles, K step 32, reads a step ahead.
-- **32 weights per lane in the decode matvecs of qkvg, gate/up and the LM head (M5):** the 1-row decode pass takes the
-  same time (26.71 against 26.65 ms of GPU time), but the multi-row verify kernel `g_mvn` has to sum K in the same
-  lanes to stay bit-identical, and then takes 37.6 / 80.0 / 351 ms at 4 / 8 / 16 rows against 35.0 / 70.5 / 219
-  (`--verify-bench 7 --fast-verify 0`, depth 1,792), so `--fast-verify 0` drafts slower; tensor-op verify is
-  unaffected. Try it with `GL_MVS="qkvg=1,1,32;gu=2,1,32;head=2,1,32"`.
+- **M5 decode with 32 weights per lane** (`GL_MVS="qkvg=1,1,32;gu=2,1,32;head=2,1,32"`) ties at one row
+  (26.71 vs 26.65 ms). Exact verify (`g_mvn`) must sum K in the same lanes, slowing 4 / 8 / 16 rows to
+  37.6 / 80.0 / 351 from 35.0 / 70.5 / 219 ms (`--verify-bench 7 --fast-verify 0`, depth 1,792).
+  Tensor-op verify is unaffected.
 - **Decode attention prefetching the next K and V:** 8.3 against 5.7 ms at 131K; M5 passes 26.8 against 26.6 ms at
   2K, 28.5 against 27.5 at 32K.
 - **Prefill attention as tensor ops (M5)** with 32-query x 32-key tiles (S = QK^T and O += PV as matmul2d, the

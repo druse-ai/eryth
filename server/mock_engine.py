@@ -11,6 +11,9 @@ holding a list of strings (raw text after the generation prompt, e.g. "think</th
 order; when it runs out a default reply is made up. Timing is simulated (no sleeping): prefill 8.7 ms/token,
 decode 12.6 ms/token, about the M4 Pro's measured speeds.
 
+For structured Glimmer tests a script entry is a list of pieces at grammar choices. MOCK_JSON_BIN
+names the binary whose CPU sampler fills in forced runs and masks a higher-scoring premature stop.
+
 Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when generation started) to generate replies;
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
 eryth, which feeds every generated token); MOCK_PRESETS=1 reports a preset, its settings and
@@ -30,6 +33,8 @@ snapshot held (MOCK_NO_SNAPSHOT_BYTES=1: an older engine without it). MOCK_SNAP_
 those commands the oldest snapshots are evicted until the total fits; a snapshot that cannot fit even alone fails
 with ok:false "snapshot: out of memory ...". With MOCK_DEBUG, info also reports "prefill_paths" (the "path" of
 every prefill so far).
+MOCK_REWIND=<n> (0 = off): info reports "rewind": n and truncate also goes back to any position at most n tokens
+before n_tokens (as Muse Glimmer's engine does); off, truncate needs a snapshot position, as the Qwen4 engine.
 
 Streaming (generate with "stream": true): one {"event": "token", "ids": [...]} line per chunk, chunk sizes cycling
 through MOCK_STREAM_CHUNKS (default "1"; e.g. "1,3,2" imitates accepted speculative runs), MOCK_TOKEN_S seconds per
@@ -44,6 +49,7 @@ import math
 import os
 import select
 import struct
+import subprocess
 import sys
 import time
 
@@ -106,6 +112,7 @@ def main():
     send_sizes = os.environ.get("MOCK_NO_SNAPSHOT_BYTES") != "1"
     vision = os.environ.get("MOCK_VISION") == "1"
     budget = int(os.environ.get("MOCK_SNAP_BUDGET", "0"))
+    rewind = int(os.environ.get("MOCK_REWIND", "0"))
     prefill_s = float(os.environ.get("MOCK_PREFILL_S", "0"))
     if os.path.exists(os.environ.get("MOCK_NO_START") or "/nonexistent"):
         sys.exit(1)
@@ -179,6 +186,10 @@ def main():
             if cmd == "info":
                 r.update(model="mock-qwen4", bits=4, vocab=tok.get_vocab_size(), ctx=a.ctx, n_tokens=len(live), kv_bits=a.kv,
                          snapshots=sorted(snaps))
+                if rewind:
+                    r["rewind"] = rewind
+                if os.environ.get("MOCK_JSON_BIN"):
+                    r["glimmer_json"] = True
                 if not no_stream:
                     r.update(protocol=1, stream=True)
                 if os.environ.get("MOCK_PRESETS", "0") != "0":
@@ -214,7 +225,18 @@ def main():
                 else:
                     text = f"The prompt has {len(live)} tokens.</think>Mock reply {n_gen + 1}.<|im_end|>"
                 n_gen += 1
-                ids = tok.encode(text, add_special_tokens=False).ids
+                if "response_format" in c:
+                    choices = [i for piece in text for i in tok.encode(piece, add_special_tokens=False).ids]
+                    req = dict(c, choices=choices, vocab=tok.get_vocab_size(), proposal=tok.token_to_id("<|eot|>"))
+                    result = subprocess.run([os.environ["MOCK_JSON_BIN"], "selftest-glimmer-json", a.model],
+                                            input=json.dumps(req), text=True, capture_output=True)
+                    if result.returncode:
+                        raise ValueError("constrained sampler failed: " + result.stderr)
+                    sampled = json.loads(result.stdout)
+                    ids = sampled["ids"]
+                    r["longest_run"] = sampled["longest_run"]
+                else:
+                    ids = tok.encode(text, add_special_tokens=False).ids
                 stops = set(c.get("stop_ids") or [])
                 cut = next((i + 1 for i, t in enumerate(ids) if t in stops), None)
                 finish = "stop"
@@ -270,7 +292,8 @@ def main():
             elif cmd == "truncate":
                 n = int(c["n"])
                 keep = [i for i in live_im if i[0] < n]
-                if n != len(live) and not any(len(s) == n and s == live[:n] and snap_im[k] == keep for k, s in snaps.items()):
+                at_snap = any(len(s) == n and s == live[:n] and snap_im[k] == keep for k, s in snaps.items())
+                if n != len(live) and not at_snap and not (rewind and 0 < n < len(live) and len(live) - n <= rewind):
                     raise ValueError(f"truncate {n}: not a snapshot position")
                 live, live_im = live[:n], keep
                 r["n_tokens"] = n

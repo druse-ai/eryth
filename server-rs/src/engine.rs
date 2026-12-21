@@ -284,6 +284,15 @@ impl Drop for Engine {
 /// engine's own chunk sizes, so the passes are the ones a single command would make.
 const PREFILL_PIECE: usize = 8192;
 
+/// A reply's "n_tokens", when it has one, must be `want`.
+fn check_n(r: &Reply, want: usize, what: &str) -> Result<(), EngineErr> {
+    match r.get("n_tokens").map(|v| v.as_u64()) {
+        None => Ok(()),
+        Some(Some(nt)) if nt as usize == want => Ok(()),
+        Some(v) => Err(EngineErr::Error(format!("{what}: engine has {v:?} tokens, expected {want}"))),
+    }
+}
+
 fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -307,6 +316,8 @@ pub struct Totals {
     pub evicted: u64,
     /// snapshots the engine could not take (out of memory): those prompts stayed uncached
     pub snapshot_failed: u64,
+    /// loads that rewound a cached state to the prefix it shares with the prompt
+    pub rewinds: u64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -335,6 +346,9 @@ pub struct PromptCache {
     pub live_ok: bool,
     /// oldest first
     pub snaps: Vec<(String, Snap)>,
+    /// how far back the engine's `truncate` goes from any state (its info "rewind"; 0: only to a snapshot's end), so a
+    /// prompt that leaves a cached one a few tokens before its end still reuses the shared part
+    pub rewind: usize,
     seq: u64,
     pub totals: Totals,
 }
@@ -352,6 +366,7 @@ impl PromptCache {
             live: vec![],
             live_ok: true,
             snaps: vec![],
+            rewind: 0,
             seq: 0,
             totals: Totals::default(),
         }
@@ -404,23 +419,39 @@ impl PromptCache {
         self.snaps.clear();
     }
 
-    /// -> (source, n): source is "live", a snapshot name, or None (reset); n = cached tokens.
+    /// -> (source, n): source is "live", a snapshot name, or None (reset); n = cached tokens. n is less than the
+    /// source's length when the engine can rewind (`rewind` > 0) and the prompt leaves the source at most that many
+    /// tokens before its end; then at least one prompt token is left to prefill, which brings back the next-token
+    /// logits a rewind drops.
     pub fn plan(&self, prompt: &[u32]) -> (Option<String>, usize) {
         let (mut best, mut n_best) = (None, 0);
         let limit = prompt.len();
-        if self.live_ok
-            && !self.live.is_empty()
-            && self.live.len() <= limit
-            && lcp(&self.live, prompt) == self.live.len()
-        {
-            best = Some("live".to_string());
-            n_best = self.live.len();
+        // whole: the source is a prefix of the prompt; else the prefix it shares, if rewinding to it is allowed
+        let usable = |ids: &[u32]| -> usize {
+            let k = ids.len();
+            let m = lcp(ids, prompt);
+            if m == k && k <= limit {
+                return k;
+            }
+            let m = m.min(limit.saturating_sub(1));
+            if self.rewind > 0 && m > 0 && k - m <= self.rewind {
+                m
+            } else {
+                0
+            }
+        };
+        if self.live_ok && !self.live.is_empty() {
+            let n = usable(&self.live);
+            if n > 0 {
+                best = Some("live".to_string());
+                n_best = n;
+            }
         }
         for (name, s) in &self.snaps {
-            let k = s.ids.len();
-            if n_best < k && k <= limit && lcp(&s.ids, prompt) == k {
+            let n = usable(&s.ids);
+            if n > n_best {
                 best = Some(name.clone());
-                n_best = k;
+                n_best = n;
             }
         }
         (best, n_best)
@@ -442,8 +473,22 @@ impl PromptCache {
         gone: &dyn Fn() -> bool,
     ) -> Result<Option<Load>, EngineErr> {
         let prompt = &input.keys[..];
-        let (source, n) = self.plan(prompt);
+        let (mut source, mut n) = self.plan(prompt);
         let t0 = Instant::now();
+        if let Some(name) = source.as_deref() {
+            if name != "live" || n < self.live.len() {
+                if let Err(err) = self.to_shared(e, name, n) {
+                    match err {
+                        // the engine would not rewind this state (e.g. draft rows written past it): start over
+                        EngineErr::Error(m) if m.starts_with("truncate:") => {
+                            eprintln!("[eryth] prompt cache: {m}; prefilling the whole prompt");
+                            (source, n) = (None, 0);
+                        }
+                        err => return Err(err),
+                    }
+                }
+            }
+        }
         match source.as_deref() {
             None => {
                 let r = e.call("reset", Map::new());
@@ -452,24 +497,7 @@ impl PromptCache {
                 self.live.clear();
                 self.live_ok = true;
             }
-            Some("live") => {}
-            Some(name) => {
-                let r = e.call("restore", obj(json!({"name": name})));
-                let ids = self.snaps.iter().find(|(n, _)| n == name).map(|(_, s)| s.ids.clone()).unwrap_or_default();
-                self.sync(e);
-                let r = r?;
-                self.move_to_end(name);
-                self.live = ids;
-                self.live_ok = true;
-                if let Some(nt) = r.get("n_tokens").and_then(|v| v.as_u64()) {
-                    if nt as usize != self.live.len() {
-                        return Err(EngineErr::Error(format!(
-                            "restore {name}: engine has {nt} tokens, expected {}",
-                            self.live.len()
-                        )));
-                    }
-                }
-            }
+            Some(_) => {} // to_shared put the shared prefix in the live state
         }
         let cache_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // n == prompt.len(): fully cached, the state already has the next-token logits
@@ -519,6 +547,44 @@ impl PromptCache {
             snapshot,
             snapshot_bytes,
         }))
+    }
+
+    /// A fresh engine answered `info`: forget every cached state and read its "rewind" (absent: an engine that
+    /// truncates only to a snapshot's end).
+    pub fn restarted(&mut self, info: &Reply) -> Result<(), EngineErr> {
+        self.clear(None);
+        self.rewind = match info.get("rewind") {
+            None => 0,
+            Some(v) => {
+                v.as_u64().ok_or_else(|| EngineErr::Error(format!("info: rewind must be a non-negative integer, got {v}")))?
+                    as usize
+            }
+        };
+        Ok(())
+    }
+
+    /// Make the live state the first `n` tokens of `source` ("live" or a snapshot): restore the snapshot, then
+    /// truncate when n is short of its end.
+    fn to_shared(&mut self, e: &mut Engine, source: &str, n: usize) -> Result<(), EngineErr> {
+        if source != "live" {
+            let r = e.call("restore", obj(json!({"name": source})));
+            let ids = self.snaps.iter().find(|(s, _)| s == source).map(|(_, s)| s.ids.clone()).unwrap_or_default();
+            self.sync(e);
+            let r = r?;
+            self.move_to_end(source);
+            self.live = ids;
+            self.live_ok = true;
+            check_n(&r, self.live.len(), &format!("restore {source}"))?;
+        }
+        if n < self.live.len() {
+            let r = e.call("truncate", obj(json!({"n": n})));
+            self.sync(e);
+            let r = r?;
+            self.live.truncate(n);
+            self.totals.rewinds += 1;
+            check_n(&r, n, "truncate")?;
+        }
+        Ok(())
     }
 
     fn snapshot(&mut self, e: &mut Engine, prompt: &[u32]) -> Result<(Option<String>, u64), EngineErr> {

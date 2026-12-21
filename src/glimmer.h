@@ -64,6 +64,7 @@ struct Glimmer {
   id<MTLBuffer> cap_buf = nil;
   int dnb = getenv("GL_DNB") ? atoi(getenv("GL_DNB")) : 32;  // decode attention: key blocks to aim for (M5 Max: 32 beats 64 by 0.9% at 2K and 32K)
   bool nax = false;  // prefill matmuls on the neural accelerators (set in compile())
+  bool wide_global = false;  // 64-row prefill attention on M4
   int dkb = getenv("GL_DKB") ? atoi(getenv("GL_DKB")) : 32;  // decode attention: smallest key block
   int ndisp = 0;
   double enc_s = 0;
@@ -176,7 +177,16 @@ struct Glimmer {
   int n_tokens = 0;
   std::vector<int> live_toks;
   std::vector<float> nextlog;
-  void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); live_imgs.clear(); df_n = 0; }
+  // kv_hi: one past the highest position any pass may have written KV for (a verify pass writes its drafts' rows
+  // past n_tokens); a rewind needs every local-layer key of the window before its new end still in the ring
+  int kv_hi = 0;
+  void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); live_imgs.clear(); df_n = 0; kv_hi = 0; }
+  // how far back rewind() may go from kv_hi: the ring holds window + one chunk, so writes up to a chunk past the new
+  // end only overwrite keys older than its window
+  int rewind_max() const { return ring - S.WIN; }
+  // "" and the live state ends at n (0 < n <= n_tokens), or why it cannot (too far back, or n inside an image). The
+  // next-token logits are gone: prefill at least one token before a generate.
+  std::string rewind(int n);
   void live_prefill(const std::vector<int>& toks);  // append toks (prefill at position n_tokens)
   // decode up to maxn tokens after the live state, greedy (temperature 0, pipelined) or sampled; every returned token
   // is fed into the state. on_tokens (may be null) gets each new batch and returns true to stop.
@@ -192,7 +202,8 @@ struct Glimmer {
   long spec_drafted[3] = {0, 0, 0}, spec_accepted[3] = {0, 0, 0}, spec_dn = 0, spec_an = 0;  // and totals
   int spec_rounds = 0;
   double spec_draft_ms = 0, spec_verify_ms = 0;
-  std::vector<int> live_generate(int maxn, const SampleP& p, const std::vector<int>& stop_ids, bool& hit_stop);
+  std::vector<int> live_generate(int maxn, const SampleP& p, const std::vector<int>& stop_ids, bool& hit_stop,
+                                 class GlimmerJson* grammar = nullptr);
   // snapshots: copies of the KV the live state's tokens need (globals: positions 0..n-1; locals: the ring)
   // kv: the target's KV, then (drafter loaded) the drafter's whole ring, which holds positions up to df_n
   struct Snap { std::string name; int n = 0, df_n = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
@@ -230,6 +241,9 @@ struct Glimmer {
 
 // speculative decoding (glimmer_spec.mm)
 struct SpecRun {
+  // Structured decoding samples the masked target at each verified position. Fixed ids bypass drafting.
+  std::function<int(float*)> choose;
+  std::function<int(int*, int)> forced;
   int K = 15;                // drafts per round, at most
   std::vector<int> truth;    // --draft-test FILE: drafts read from this token list (a plain greedy output)
   bool wrong = false;        // --draft-test FILE:wrong: some drafts deliberately wrong
