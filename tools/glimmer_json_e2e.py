@@ -55,7 +55,8 @@ def main():
             assert g["spec_drafted"] > 0
         assert set(v) == {"verdict", "reason", "review_id"} and v["review_id"] == "forced-check-987654321"
         assert v["verdict"] in ("approve", "reject") and isinstance(v["reason"], str)
-    complete(args.url, 'Return just the JSON object {"ok":true}.', {"type": "json_object"}, True, 0)
+    value, _ = complete(args.url, 'Return just the JSON object {"ok":true}.', {"type": "json_object"}, True, 0)
+    assert value == {"ok": True}
     print("Glimmer JSON passed")
 
 

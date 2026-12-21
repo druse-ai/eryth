@@ -49,13 +49,13 @@ impl Parser {
         matches!(self.0.last(), Some(Frame::Text))
     }
 
-    // This subset uses compact JSON. Every state either has several possible next bytes,
-    // one forced byte, or an empty stack (complete). Detect long fixed stretches directly.
+    // Detect deterministic stretches directly. Leave a free-form map's opener to the mask:
+    // Glimmer can pick a merged token such as {" or {} at the start of a JSON answer.
     pub fn fixed(&self, g: &Grammar) -> Option<u8> {
         use Frame::*;
         match *self.0.last()? {
             Value(i) => match &g.rules[i] {
-                Rule::Map | Rule::Object(_) => Some(b'{'),
+                Rule::Object(_) => Some(b'{'),
                 Rule::Array { .. } => Some(b'['),
                 Rule::String => Some(b'"'),
                 Rule::Literals(v) => (v.first()?[0] == v.last()?[0]).then_some(v[0][0]),

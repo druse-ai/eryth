@@ -1,7 +1,8 @@
 # Glimmer JSON answers
 
-The HTTP server sends the same response format to the chat template and to the engine in one
-`generate` command. The Rust grammar runs inside the engine through the server library linked into
+The HTTP server passes the response format to the engine in one `generate` command. It also
+passes the format to the template unless the exact compact schema already appears in a system
+message. The Rust grammar runs inside the engine through the server library linked into
 eryth. This keeps logits, random draws, speculative acceptance and KV updates together. Sending
 a mask through the pipe for each token would put a round trip on the decode path.
 

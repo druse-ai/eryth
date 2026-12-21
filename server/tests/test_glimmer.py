@@ -173,7 +173,7 @@ class TestGlimmerServer(unittest.TestCase):
     def test_constrained_sampling(self):
         # The scripted choices omit every fixed id, including punctuation and literal suffixes.
         script = ["=self", "Not JSON!", "<|eom|>", "=user", "n"]
-        self.start([script, script, ["=user", "}"], DONE], MOCK_JSON_BIN=BIN, MOCK_STREAM_CHUNKS="1,3,2")
+        self.start([script, script, ["=user", '{"', "ok", '"', "t", "}"], DONE], MOCK_JSON_BIN=BIN, MOCK_STREAM_CHUNKS="1,3,2")
         fmt = {"type": "json_schema", "json_schema": {"name": "review", "strict": True, "schema": {
             "type": "object", "properties": {"verdict": {"enum": ["yes", "no"]}, "code": {"const": "fixed"}},
             "required": ["verdict", "code"], "additionalProperties": False}}}
@@ -184,13 +184,16 @@ class TestGlimmerServer(unittest.TestCase):
         self.assertEqual(p["finish_reason"], "stop")
         self.assertEqual(p["message"]["reasoning_content"], "Not JSON!")
         self.assertEqual(json.loads(p["message"]["content"]), {"verdict": "no", "code": "fixed"})
+        system = "Use this schema " + json.dumps(fmt["json_schema"]["schema"], separators=(",", ":"))
+        b["messages"].insert(0, {"role": "system", "content": system})
         chunks, _ = self.stream({**b, "temperature": 0})
+        self.assertEqual(self.srv.last["prompt_text"].count("verdict"), 2)
         msg, finish, _ = self.merged(chunks)
         self.same(msg, p["message"])
         self.assertEqual(finish, "stop")
         del b["response_format"]
         b["chat_template_kwargs"] = {"response_format": {"type": "json_object"}}
-        self.assertEqual(self.plain(b)["choices"][0]["message"]["content"], "{}")
+        self.assertEqual(self.plain(b)["choices"][0]["message"]["content"], '{"ok":true}')
         del b["chat_template_kwargs"]
         self.assertEqual(self.plain(b)["choices"][0]["message"]["content"], "add() used `-`; use `+`.")
 

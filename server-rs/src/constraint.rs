@@ -33,7 +33,18 @@ pub fn request(
     if stops {
         return Err("stop strings can truncate a JSON response".into());
     }
-    Ok(Some(f.clone()))
+    // Some clients already put the entire schema in the system instructions. Repeating it
+    // changes the reasoning prompt and can consume the answer budget before the user turn.
+    let format = f.clone();
+    if format["type"] == "json_schema" {
+        let schema = format["json_schema"]["schema"].to_string();
+        if body.get("messages").and_then(Value::as_array).is_some_and(|messages| {
+            messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().is_some_and(|s| s.contains(&schema)))
+        }) {
+            kw.remove("response_format");
+        }
+    }
+    Ok(Some(format))
 }
 
 struct Vocab {
