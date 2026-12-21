@@ -89,20 +89,25 @@ their text like any other. Every string is scrubbed, engine and tool messages in
    word of the report, so it is replaced only with the same case and only in free-text fields: every field but
    the ones eryth writes from probes and constants (`machine.chip`, `sweep.rule`, the hashes, ...; the list is
    `STRUCTURED` in the source). `Apple M4 Max` survives on a Mac named `max`; on one named `Max`, a reason that says
-   `M4 Max` reads `M4 <host>`. Keys are never renamed.
+   `M4 Max` reads `M4 <host>`. Keys are never renamed. When a lookup fails (an unset name is no failure),
+   `probe_errors` says so and every free-text field reads `<withheld>`, since the name could be in it.
 3. **Every other path, failing closed.** Text splits into tokens at whitespace and quotes (ASCII and Unicode),
-   so a path never takes the words after it. A token that holds `/`, `\`, `~` before a letter (`~bob`), or
-   `%2F`, `%5C`, `%7E` becomes `<path>` (text before it up to a `=`, `(`, `{`, `[`, `:`, `,`, `;`, `|` or `*`
-   stays: `NSFilePath=<path>`, `smb:<path>`) unless it is on the allow-list:
-   slashes alone, `draft/verify`, `accepted/drafted`, `prefill/decode`, `application/json`,
-   `text/event-stream`, `and/or`, `n/a`, `I/O`; a fraction (`1/2`, `~2/3`); a unit ratio (`tok/s`, `~10/s`,
-   `5GB/s`); a name or version over a version (`eryth/0.4.1`, `v0.1/0.2`); a repo id `mlx-community/NAME` or
-   `meta-models/NAME`; an
-   https URL on `huggingface.co` or `github.com`. Any other URL becomes `http:<path>` and so on.
+   so a path never takes the words after it. A token becomes `<path>` when it holds `/`, `\`, a Unicode slash,
+   either one as an HTML entity (`&#47;`) or percent-encoded (`%2F`, `%252F`, `%5C`, `%7E`), or `~` before a name
+   (`~bob`, `~.ssh`), and is not on the allow-list. Text before it up to a `=`, `(`, `{`, `[`, `:`, `,`, `;`, `|`
+   or `*` stays (`NSFilePath=<path>`, `smb:<path>`), up to a part that holds `@` or a dotted name: that goes with
+   the path (`bob@nas.local:/x` gives `<path>`). The allow-list: slashes alone, `draft/verify`, `accepted/drafted`,
+   `prefill/decode`, `application/json`, `text/event-stream`, `and/or`, `n/a`, `I/O`; a fraction (`1/2`, `~2/3`);
+   a unit ratio (`tok/s`, `~10/s`, `5GB/s`); `eryth` or a version over a version (`eryth/0.4.1`, `v0.1/0.2`); a
+   repo id `mlx-community/NAME` or `meta-models/NAME`; and https URLs on `huggingface.co` and `github.com` that
+   are the host alone, `github.com/druse-ai/eryth` or its `/issues`, or one of those two orgs or their repos on
+   `huggingface.co`. Any other path or query on the two hosts is cut (`https://github.com/<path>`), and any other
+   URL becomes `http:<path>` and so on.
 
-Limits: a file name with a space in it keeps the words after the space when they hold no `/`
-(`/Volumes/Disk/My File.txt` gives `<path> File.txt`); a model repo outside `mlx-community` and `meta-models` shows
-as `<path>`.
+Limits: a path with spaces in it keeps the words between its spaces that hold no `/`:
+`/Volumes/Disk/My File.txt` gives `<path> File.txt`, and a folder's name can show:
+`/Volumes/Client AcmeCorp Data/x` gives `<path> AcmeCorp <path>`. A machine name with no dot and no `user@`
+before a path stays (`nas:<path>`). A model repo outside `mlx-community` and `meta-models` shows as `<path>`.
 The tests put the model, the drafters, the cache, the temp dir and the home dir outside `/Users`, run with a
 relative `--model`, make the engine fail with messages that name them (macOS's error text included) and print
 every form above with a marker word in it, and check that none of them, the marker, the user and machine names,
@@ -118,5 +123,5 @@ drafter hashes) is computed on the first request and kept once it is made withou
 computes it again and reports the errors. One report is made at a time (each takes over a second, most of it the
 GPU sample): a request that comes meanwhile gets 503 (`unavailable_error`) and can try again. A report not done
 after 120 s (a probe or a drafter hash that hangs, as on a stuck volume) gives 504 (`timeout_error`) and frees the
-next request. Every probe stops reading a child's output 2 s after the child exits, even if a process it left
-behind holds the pipe open.
+next request, which does not wait for the stuck one. Every probe stops reading a child's output 2 s after the child
+exits, even if a process it left behind holds the pipe open.

@@ -1,10 +1,11 @@
 //! The report's privacy rule (docs/report.md#privacy), failing closed. In every string of the report, each known
 //! path (the model dir, the drafters, the drafter cache, the temp dir, the home dir) is marked for its placeholder;
 //! the user's and the machine's names go, as whole words; then every token that could name a path (it holds `/`,
-//! `\`, `~` before a letter, or `%2F`, `%5C`, `%7E`) becomes `<path>` unless it matches the small allow-list in
-//! allowed(). A token ends at whitespace or a quote, so a path never takes the words after it.
+//! `\` or a look-alike (opens_path), or `~` before a name) becomes `<path>` unless it matches the small allow-list in
+//! allowed(); an https URL on an allowed host keeps at least the host. A token ends at whitespace or a quote, so a
+//! path never takes the words after it. When a name cannot be looked up, every free-text field is withheld.
 
-use crate::report::{sh, Drafters};
+use crate::report::{run, Drafters, PROBE_TIMEOUT};
 use serde_json::Value;
 use std::ffi::{c_char, CStr};
 use std::path::PathBuf;
@@ -13,6 +14,8 @@ pub struct Scrub {
     pairs: Vec<(String, String)>,
     /// (name, placeholder), longest first
     names: Vec<(String, &'static str)>,
+    /// the name lookups that failed (finding no name is not a failure): free text could hold that name
+    unknown: Vec<&'static str>,
 }
 
 /// A name of this many characters or fewer (a host "m5" or "max") is also a word of the report ("Apple M4 Max",
@@ -57,7 +60,13 @@ impl Scrub {
         known.extend(env("TMPDIR").map(|t| (t, "<tmp>")));
         known.push((std::env::temp_dir(), "<tmp>"));
         known.extend(env("HOME").map(|h| (h, "~")));
-        let pw = unsafe { libc::getpwuid(libc::getuid()) };
+        let mut unknown = Vec::new();
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let (mut strs, mut pw) = ([0 as c_char; 16 << 10], std::ptr::null_mut());
+        // no entry for this user: pw stays null, and USER or LOGNAME names them
+        if unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, strs.as_mut_ptr(), strs.len(), &mut pw) } != 0 {
+            unknown.push("getpwuid");
+        }
         let pw_str =
             |p: *const c_char| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
         let (pw_dir, pw_name) =
@@ -69,15 +78,22 @@ impl Scrub {
             let host = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
             names.push((host.split('.').next().unwrap_or("").to_string(), "<host>"));
             names.push((host, "<host>"));
+        } else {
+            unknown.push("gethostname");
         }
-        // the names System Settings shows ("Mac (2)") and Bonjour uses; unset ones give an error, and nothing to hide
+        // the names System Settings shows ("Mac (2)") and Bonjour uses
         for k in ["ComputerName", "LocalHostName"] {
-            names.extend(sh(&["scutil", "--get", k], None).ok().map(|n| (n.trim().to_string(), "<host>")));
+            match run(&["scutil", "--get", k].map(String::from), None, PROBE_TIMEOUT) {
+                Ok((0, out, _)) => names.push((out.trim().to_string(), "<host>")),
+                // an unset one is an error too, with nothing to hide
+                Ok((_, out, err)) if [&out, &err].iter().any(|s| s.trim() == format!("{k}: not set")) => {}
+                _ => unknown.push(k),
+            }
         }
         for u in [std::env::var("USER").ok(), std::env::var("LOGNAME").ok(), pw_name].into_iter().flatten() {
             names.push((u, "<user>"));
         }
-        Scrub::with(&known, names)
+        Scrub { unknown, ..Scrub::with(&known, names) }
     }
 
     /// each path as given and canonical, longest first (the model dir inside the home dir); "/" and "." never
@@ -95,7 +111,7 @@ impl Scrub {
         names.retain(|(n, _)| !n.trim().is_empty());
         names.sort_by_key(|(n, _)| std::cmp::Reverse(n.chars().count()));
         names.dedup();
-        Scrub { pairs, names }
+        Scrub { pairs, names, unknown: Vec::new() }
     }
 
     /// Known paths to marks (MARK + index + MARK_END, which no input keeps), then the names when `names` is given
@@ -115,14 +131,22 @@ impl Scrub {
         redact(&s, &self.pairs)
     }
 
-    /// One string; `free`: a free-text field (STRUCTURED).
+    /// One string; `free`: a free-text field (STRUCTURED), withheld whole when a name could not be looked up.
     pub fn text(&self, s: &str, free: bool) -> String {
+        if free && !self.unknown.is_empty() {
+            return "<withheld>".to_string();
+        }
         self.scrubbed(s, Some(free))
     }
 
     /// Every string value; keys pass the path rule only, so a name ("model", "sweep") never renames a key.
     pub fn value(&self, v: &mut Value) {
         self.walk(v, &mut Vec::new());
+        // why free text is withheld, in words of our own
+        if let Some(Value::Array(errs)) = v.pointer_mut("/machine/probe_errors") {
+            let said = |k: &&str| Value::from(format!("names: {k} failed, so free text is withheld"));
+            errs.extend(self.unknown.iter().map(said));
+        }
     }
 
     fn walk(&self, v: &mut Value, at: &mut Vec<String>) {
@@ -204,15 +228,48 @@ fn redact(s: &str, pairs: &[(String, String)]) -> String {
     out
 }
 
-/// whether a path could start at `s`: `/`, `\`, `~` before a letter (`~bob`) or a name's placeholder, or `%2F`,
-/// `%5C`, `%7E` in any case
+/// '/', '\' and the Unicode characters that look like them
+const SLASHES: [char; 7] = ['/', '\\', '\u{2044}', '\u{2215}', '\u{29F8}', '\u{FF0F}', '\u{FF3C}'];
+/// '/' and '\' as HTML entities
+const ENTITIES: [&str; 6] = ["&#47;", "&#x2f;", "&sol;", "&#92;", "&#x5c;", "&bsol;"];
+
+/// whether a path could start at `s`: one of SLASHES or ENTITIES; `~` before a name (`~bob`, `~_bob`, `~.ssh`) or a
+/// name's placeholder; `%2F`, `%5C`, `%7E` in any case, also encoded again (`%252F`)
 fn opens_path(s: &str) -> bool {
     let mut c = s.chars();
     match c.next() {
-        Some('/' | '\\') => true,
-        Some('~') => c.next().is_some_and(|c| c.is_alphabetic() || c == '<'), // ~bob, and ~<user> once named
-        Some('%') => s.get(..3).is_some_and(|x| ["%2f", "%5c", "%7e"].iter().any(|e| x.eq_ignore_ascii_case(e))),
+        Some(x) if SLASHES.contains(&x) => true,
+        // not "~10 s"; "~<user>" once named
+        Some('~') => match c.next() {
+            Some('.') => c.next().is_some_and(char::is_alphabetic),
+            x => x.is_some_and(|x| x.is_alphabetic() || x == '_' || x == '<'),
+        },
+        Some('%') => {
+            let mut x = &s[1..];
+            while let Some(r) = x.strip_prefix("25") {
+                x = r;
+            }
+            x.get(..2).is_some_and(|x| ["2f", "5c", "7e"].iter().any(|e| x.eq_ignore_ascii_case(e)))
+        }
+        Some('&') => ENTITIES.iter().any(|e| s.get(..e.len()).is_some_and(|x| x.eq_ignore_ascii_case(e))),
         _ => false,
+    }
+}
+
+/// whether a part of a token's lead names a user or a machine, as in scp's "bob@nas.local:/x": it holds '@', or a '.'
+/// between two letters or digits. A bare name ("nas:/x") reads like "file:/x" and stays.
+fn names_a_host(part: &str) -> bool {
+    let c: Vec<char> = part.chars().collect();
+    c.contains(&'@') || c.windows(3).any(|w| w[1] == '.' && w[0].is_alphanumeric() && w[2].is_alphanumeric())
+}
+
+/// where the path of `rest` ends: before the punctuation that ends a token, but "<model>/.." is a path, not its end
+fn path_end(rest: &str) -> usize {
+    let end = rest.trim_end_matches(TRAIL).len();
+    if rest[end..].contains("..") {
+        rest.trim_end_matches(|c| c != '.' && TRAIL.contains(&c)).len()
+    } else {
+        end
     }
 }
 
@@ -221,15 +278,19 @@ fn token(t: &str, pairs: &[(String, String)]) -> String {
     else {
         return t.to_string();
     };
-    if allowed(t.trim_start_matches(['(', '[', '{']).trim_end_matches(TRAIL)) {
+    let body = t.trim_start_matches(['(', '[', '{']);
+    if allowed(body.trim_end_matches(TRAIL)) {
         return t.to_string();
     }
-    let lead = t[..first].rfind(LEAD).map_or(0, |i| i + 1);
-    let rest = &t[lead..];
-    let mut core = rest.trim_end_matches(TRAIL);
-    if rest[core.len()..].contains("..") {
-        core = rest.trim_end_matches(|c| c != '.' && TRAIL.contains(&c)); // "<model>/.." is a path, not its end
+    // an allowed host with another path: the host stays, and all that follows it is one path
+    if let Some((_, head, _)) = url(body) {
+        return format!("{}{head}/<path>{}", &t[..t.len() - body.len()], &body[path_end(body)..]);
     }
+    let lead = t[..first].rfind(LEAD).map_or(0, |i| i + 1);
+    // the lead stops before its first part that names a user or a machine: that part goes with the path
+    let lead: usize = t[..lead].split_inclusive(LEAD).take_while(|p| !names_a_host(p)).map(str::len).sum();
+    let rest = &t[lead..];
+    let core = &rest[..path_end(rest)];
     format!("{}{}{}", &t[..lead], shown(core, pairs), &rest[core.len()..])
 }
 
@@ -269,15 +330,27 @@ const WORDS: [&str; 9] = [
     "N/A",
     "I/O",
 ];
-/// the only URLs kept: https on these hosts
+/// the only URLs kept: https on these hosts, and of their paths only eryth's pages and REPO_ORGS's (allowed())
 const URL_HOSTS: [&str; 2] = ["huggingface.co", "github.com"];
+const ERYTH_PAGES: [&str; 2] = ["/druse-ai/eryth", "/druse-ai/eryth/issues"];
 /// Hugging Face orgs whose repo ids (ORG/NAME) stay: those of the models eryth runs (Qwen4's MLX snapshots, Muse
 /// Glimmer's INT4 checkpoint and its drafter)
 const REPO_ORGS: [&str; 2] = ["mlx-community", "meta-models"];
 
+/// `t` as an https URL on URL_HOSTS: (the host, "https://HOST" as written, what follows: nothing or from a '/')
+fn url(t: &str) -> Option<(&'static str, &str, &str)> {
+    URL_HOSTS.iter().find_map(|&h| {
+        let n = "https://".len() + h.len();
+        let (head, path) = (t.get(..n)?, &t[n..]);
+        let is = head.eq_ignore_ascii_case(&format!("https://{h}")) && (path.is_empty() || path.starts_with('/'));
+        is.then_some((h, head, path))
+    })
+}
+
 /// The allow-list: a token holding a `/` that names no path. Slashes alone ("accepted / drafted"), WORDS, a
-/// fraction (1/2, ~2/3), a unit ratio (tok/s, ~10/s, 5GB/s), a name or version over a version (eryth/0.4.1,
-/// v0.1/0.2), a repo id ORG/NAME of REPO_ORGS, an https URL on URL_HOSTS.
+/// fraction (1/2, ~2/3), a unit ratio (tok/s, ~10/s, 5GB/s), eryth or a version over a version (eryth/0.4.1,
+/// v0.1/0.2), a repo id ORG/NAME of REPO_ORGS, and an https URL on URL_HOSTS that is the host alone, one of
+/// ERYTH_PAGES on github.com, or an org or repo id of REPO_ORGS on huggingface.co.
 fn allowed(t: &str) -> bool {
     let num = |s: &str| {
         !s.is_empty()
@@ -296,26 +369,29 @@ fn allowed(t: &str) -> bool {
         let (n, u) = s.split_at(s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len()));
         (n.is_empty() || num(n)) && (u.is_empty() || UNIT_TOP.contains(&u)) && !s.is_empty()
     };
-    let url = |h: &str| {
-        let p = format!("https://{h}");
-        t.get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(&p))
-            && (t.len() == p.len() || t[p.len()..].starts_with('/'))
-    };
+    let repo =
+        |s: &str| REPO_ORGS.iter().any(|o| s.strip_prefix(o).and_then(|n| n.strip_prefix('/')).is_some_and(ident));
     if t.contains([MARK, MARK_END]) {
         return false;
     }
-    if t.chars().all(|c| c == '/') || WORDS.contains(&t) || URL_HOSTS.iter().any(|h| url(h)) {
-        return true;
+    if let Some((host, _, path)) = url(t) {
+        // any other path, or a query, can hold a private path
+        let p = path.strip_suffix('/').unwrap_or(path);
+        return p.is_empty()
+            || match host {
+                "github.com" => ERYTH_PAGES.contains(&p),
+                _ => p.strip_prefix('/').is_some_and(|r| REPO_ORGS.contains(&r) || repo(r)),
+            };
     }
-    if let Some(n) = REPO_ORGS.iter().find_map(|o| t.strip_prefix(o)?.strip_prefix('/')) {
-        return ident(n);
+    if t.chars().all(|c| c == '/') || WORDS.contains(&t) || repo(t) {
+        return true;
     }
     let Some((a, b)) = t.split_once('/') else { return false };
     if b.contains(['/', '\\', '~', '%']) || a.contains(['\\', '%']) {
         return false;
     }
     let n = a.strip_prefix('~').unwrap_or(a);
-    (num(n) && num(b)) || (rate(n) && UNIT_PER.contains(&b)) || ((version(a) || ident(a)) && version(b))
+    (num(n) && num(b)) || (rate(n) && UNIT_PER.contains(&b)) || ((version(a) || a == "eryth") && version(b))
 }
 
 /// `word` replaced where it is not part of a longer name (letters, digits, '-', '_' around it); `case`: only with
@@ -349,6 +425,7 @@ pub(crate) fn replace_word(s: &str, word: &str, to: &str, case: bool) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::sh;
     use serde_json::json;
 
     fn scrub(names: &[(&str, &'static str)]) -> Scrub {
@@ -487,7 +564,7 @@ mod tests {
         let keep = "tok/s, 1/2 ~2/3 ~1/2 ~10/s (~3/4) 5GB/s draft/verify accepted/drafted accepted / drafted v0.1/0.2 \
                     eryth/0.4.1 application/json mlx-community/Qwen4 mlx-community/Qwen4-35B-A3B-4bit \
                     meta-models/Muse-Glimmer-1.5-30B-INT4-assistant \
-                    https://huggingface.co/x (https://github.com/druse-ai/eryth/issues). // note";
+                    https://huggingface.co/mlx-community (https://github.com/druse-ai/eryth/issues). // note";
         assert_eq!(s.text(keep, true), keep);
         // other orgs, and a repo id with more after it, are paths
         assert_eq!(s.text("alice/Muse-Glimmer meta-models/x/y meta-models/ meta-modelsx/y", true), "<path> <path> <path> <path>");
@@ -507,17 +584,100 @@ mod tests {
             ("https://github.com.evil.example/x", "https:<path>"),
             ("https://github.com@nas/x", "https:<path>"),
             ("HTTP://a.b/c", "HTTP:<path>"),
-            ("https://github.com/x/Users/me/y", "https://github.com/x/Users/me/y"),
+            ("https://github.com,/Volumes/Secret", "https:<path>"),
         ] {
             assert_eq!(s.text(x, true), want, "{x}");
         }
-        // a known path inside a kept URL is still the known path's: no URL keeps a mark
-        assert_eq!(s.text("https://github.com/x/h/me/y", true), "https:<path>");
+    }
+
+    #[test]
+    fn an_allowed_url_keeps_its_host_and_only_an_allow_listed_path() {
+        let s = scrub(&[]);
+        // kept whole: the host alone, eryth's own pages, the orgs and repo ids that stay outside a URL too
+        let keep = "https://github.com https://huggingface.co/ HTTPS://GitHub.com/druse-ai/eryth/ \
+                    (https://github.com/druse-ai/eryth/issues). https://huggingface.co/mlx-community \
+                    https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4";
+        assert_eq!(s.text(keep, true), keep);
+        for (x, want) in [
+            ("https://github.com/x/Users/me/y", "https://github.com/<path>"),
+            ("https://github.com/x,/Volumes/Secret/AcmeCorp", "https://github.com/<path>"),
+            ("(https://github.com/x)/Volumes/Secret", "(https://github.com/<path>"),
+            ("https://huggingface.co/A/p?dir=/Volumes/Secret", "https://huggingface.co/<path>"),
+            ("https://github.com/druse-ai/eryth,/Volumes/Secret", "https://github.com/<path>"),
+            ("https://github.com/druse-ai/eryth/Users/me", "https://github.com/<path>"),
+            ("https://huggingface.co/mlx-community/Qwen4?dir=/Volumes/Secret", "https://huggingface.co/<path>"),
+            ("see https://github.com/x).", "see https://github.com/<path>)."),
+            // a known path inside an allowed URL goes with the rest of it
+            ("https://github.com/x/h/me/y", "https://github.com/<path>"),
+        ] {
+            assert_eq!(s.text(x, true), want, "{x}");
+        }
+    }
+
+    #[test]
+    fn a_lead_that_names_a_user_or_a_machine_goes_with_its_path() {
+        let s = scrub(&[]);
+        for (x, want) in [
+            ("bob@nas.local:/v/m", "<path>"),
+            ("nas.local:8080/m", "<path>"),
+            ("(bob@nas:/v/m).", "(<path>)."),
+            ("rsync=bob@10.0.0.7:/v/m", "rsync=<path>"),
+            ("192.168.1.5:/share", "<path>"),
+        ] {
+            assert_eq!(s.text(x, true), want, "{x}");
+        }
+    }
+
+    #[test]
+    fn a_name_over_a_version_stays_only_for_eryth() {
+        let s = scrub(&[]);
+        let keep = "eryth/0.4.1 v0.1/0.2 1.0/2.1";
+        assert_eq!(s.text(keep, true), keep);
+        for x in ["bob/2.0", "AcmeCorp/1.2", "secret.project/1.0", "nas.local/2.0"] {
+            assert_eq!(s.text(x, true), "<path>", "{x}");
+        }
+    }
+
+    #[test]
+    fn other_ways_to_write_a_separator_and_tilde_names_are_paths() {
+        let s = scrub(&[]);
+        for (x, want) in [
+            ("%252FUsers%252Fbob", "<path>"),
+            ("%25252Fx", "<path>"),
+            ("x%255Cy", "<path>"),
+            ("&#47;Users&#47;bob", "<path>"),
+            ("&#x2F;Users", "<path>"),
+            ("&sol;Users&sol;bob", "<path>"),
+            ("\u{2215}Users\u{2215}bob", "<path>"),
+            ("\u{ff0f}Users", "<path>"),
+            ("C:\u{ff3c}Users", "C:<path>"),
+            ("~.ssh", "<path>"),
+            ("~_bob", "<path>"),
+        ] {
+            assert_eq!(s.text(x, true), want, "{x}");
+        }
+        let keep = "about ~10 s, ~.5x, 100%25 done, AT&T";
+        assert_eq!(s.text(keep, true), keep);
+    }
+
+    #[test]
+    fn the_documented_limits_are_the_scrubbers() {
+        let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/report.md")).unwrap();
+        let s = scrub(&[]);
+        for (text, shown) in [
+            ("/Volumes/Disk/My File.txt", "<path> File.txt"),
+            ("/Volumes/Client AcmeCorp Data/x", "<path> AcmeCorp <path>"),
+        ] {
+            assert_eq!(s.text(text, true), shown);
+            let said = doc.contains(&format!("`{text}`")) && doc.contains(&format!("`{shown}`"));
+            assert!(said, "docs/report.md#privacy does not say that {text} gives {shown}");
+        }
     }
 
     #[test]
     fn every_preset_reason_stays() {
-        // every string literal of every why_ assignment in src/presets.mm, on a Mac named like each of ours
+        // every string literal of every why_ assignment in src/presets.mm, on a Mac whose short names are words a
+        // reason could use
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/presets.mm")).unwrap();
         let mut reasons = Vec::new();
         for (i, _) in src.match_indices(".why_") {
@@ -551,7 +711,7 @@ mod tests {
     #[test]
     fn every_glimmer_reason_stays() {
         // the string literals of Muse Glimmer's info settings (src/glimmer_serve.mm: why, overrides), which the
-        // server's report shows, on a Mac named like each of ours
+        // server's report shows, on a Mac whose short names are words a reason could use
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/glimmer_serve.mm")).unwrap();
         let from = src.find("in.settings = ").expect("glimmer_serve.mm sets info.settings");
         let to = from + src[from..].find("in.snaps").unwrap();

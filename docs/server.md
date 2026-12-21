@@ -18,7 +18,8 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - `GET /props`: `preset`, `settings` ([fields](protocol.md#presets)), `default_generation_settings.n_ctx` and
     `draft_default` (`"preset"`, or the `--spec` / `--mtp` values).
   - `GET /report`: [`eryth report`](report.md) without the sweep, plus the preset and settings this server runs.
-    One at a time: a request that comes while a report is being made gets 503.
+    One at a time: a request that comes while a report is being made gets 503 (`unavailable_error`), and a report
+    not done after 120 s gets 504 (`timeout_error`).
   - `GET /health` answers 503 until the engine's first `info` reply, then 200 with the cache totals.
   - Generation requests run one at a time, in arrival order, on one worker thread that owns the engine.
 - **Prompt.** The model's own `chat_template.jinja` is rendered the way transformers' `apply_chat_template` does it:

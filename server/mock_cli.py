@@ -56,7 +56,10 @@ def leak_forms(model):
     w, env = os.environ.get("MOCK_SECRET", "secret"), os.environ.get
     paths = (f"x/tmp/{w}/y 2/tmp/{w} dir/opt/{w}/x %2FUsers%2F{w} \\u002fUsers\\u002f{w} Users/{w}/x ../../{w}/models/x "
              f"./{w}/x ~{w} {env('TMPDIR')}/x/Users/{w} {model}/../../../../Users/{w}/x {env('HOME')}/work/{w}/secret.txt "
-             f"http://{w}-nas.local:8080/models smb://{w}/x then afp://{w}/y and vnc://{w}/z end")
+             f"http://{w}-nas.local:8080/models smb://{w}/x then afp://{w}/y and vnc://{w}/z end "
+             f"https://github.com/x,/Volumes/{w}/AcmeCorp (https://github.com/x)/Volumes/{w} "
+             f"https://huggingface.co/A/p?dir=/Volumes/{w} {w}@nas.local:/v/m {w}-nas.local:8080/m {w}/1.2 "
+             f"{w}.project/1.0 %252FUsers%252F{w} &#47;Users&#47;{w} \u2215Users\u2215{w} ~_{w} ~.{w}")
     names = (f"on {socket.gethostname()} ({scutil('ComputerName')}, {scutil('LocalHostName')}) as "
              f"{pwd.getpwuid(os.getuid()).pw_name};")
     return paths, f"{names} {KEEP}"
