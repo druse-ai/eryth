@@ -215,6 +215,22 @@ int run_serve(Breeze& br) {
       if (!v->is_int(1, br.max_chunk, &x)) { reply_err("chunk_frames out of range"); continue; }
       r.chunk_frames = (int)x;
     }
+    if (const JV* v = req.get("max_audio_s")) {
+      if (v->t != JV::NUL && (v->t != JV::NUM || v->n <= 0.0 || v->n > 3600.0)) {
+        reply_err("max_audio_s must be in (0, 3600] or null"); continue;
+      }
+      if (v->t == JV::NUM) r.max_audio_s = (float)v->n;
+    }
+    if (const JV* v = req.get("max_pause_s")) {
+      if (v->t != JV::NUM || v->n > 60.0 || (v->n < 0.0 && v->n != -1.0)) {
+        reply_err("max_pause_s must be in [0, 60] or -1 (keep every pause)"); continue;
+      }
+      r.max_pause_s = (float)v->n;
+    }
+    if (const JV* v = req.get("stop_silence_s")) {
+      if (v->t != JV::NUM || v->n < 0.0 || v->n > 60.0) { reply_err("stop_silence_s must be in [0, 60]"); continue; }
+      r.stop_silence_s = (float)v->n;
+    }
     if (!r.ref_audio_path.empty()) {
       std::string werr;
       if (!read_wav_mono_24k(r.ref_audio_path, r.ref_pcm, werr)) {
@@ -249,10 +265,12 @@ int run_serve(Breeze& br) {
     int k = snprintf(meta, sizeof(meta),
         "{\"ok\":true,\"frames\":%d,\"samples\":%d,\"sample_rate\":%d,"
         "\"prompt_ms\":%.2f,\"decode_ms\":%.2f,\"codec_ms\":%.2f,\"ttfa_ms\":%.2f,"
-        "\"total_ms\":%.2f,\"rtf\":%.4f,\"cache_hit\":%s,\"cancelled\":%s",
+        "\"total_ms\":%.2f,\"rtf\":%.4f,\"cache_hit\":%s,\"cancelled\":%s,"
+        "\"stop\":\"%s\",\"trimmed_samples\":%d",
         st.frames, st.samples, br.S.sample_rate,
         st.prompt_ms, st.decode_ms, st.codec_ms, st.ttfa_ms,
-        st.total_ms, st.rtf, st.cache_hit ? "true" : "false", st.cancelled ? "true" : "false");
+        st.total_ms, st.rtf, st.cache_hit ? "true" : "false", st.cancelled ? "true" : "false",
+        st.stop, st.trimmed_samples);
     if (k <= 0 || k >= (int)sizeof(meta)) die("breeze: reply format overflow");
     out_line.assign(meta, (size_t)k);
     if (!r.stream) {
@@ -300,6 +318,9 @@ int breeze_main(int argc, char** argv) {
     else if (a == "--stream") req.stream = true;
     else if (a == "--first-chunk") req.first_chunk_frames = atoi(need(i, "--first-chunk").c_str());
     else if (a == "--chunk") req.chunk_frames = atoi(need(i, "--chunk").c_str());
+    else if (a == "--max-audio-s") req.max_audio_s = (float)atof(need(i, "--max-audio-s").c_str());
+    else if (a == "--max-pause-s") req.max_pause_s = (float)atof(need(i, "--max-pause-s").c_str());
+    else if (a == "--stop-silence-s") req.stop_silence_s = (float)atof(need(i, "--stop-silence-s").c_str());
     else if (a == "--out-wav") out_wav = need(i, "--out-wav");
     else if (a == "--warmup") warmup = atoi(need(i, "--warmup").c_str());
     else if (a == "--bench") bench = atoi(need(i, "--bench").c_str());
@@ -430,6 +451,70 @@ int breeze_main(int argc, char** argv) {
 }
 
 // ------------------------------------------------------------------ CPU-Only Unit Tests (ASan/UBSan CI)
+// Synthetic lines (220 Hz tones at speech and murmur levels, and zeros) fed to the gate in 320 ms codec chunks.
+static int selftest_breeze_gate() {
+  const int sr = 24000, frame = 1920;
+  auto seg = [&](std::vector<float>& v, float secs, float amp) {
+    int n = (int)(secs * sr);
+    for (int i = 0; i < n; ++i) v.push_back(amp * sinf(2.0f * 3.14159265f * 220.0f * (float)(v.size()) / sr));
+  };
+  auto run = [&](const std::vector<float>& in, BreezeGate& g, std::vector<float>& out, int* stop_at) {
+    std::vector<float> chunk;
+    *stop_at = -1;
+    for (size_t i = 0; i < in.size(); i += 4 * frame) {
+      size_t m = std::min(in.size() - i, (size_t)(4 * frame));
+      chunk.assign(in.begin() + (long)i, in.begin() + (long)(i + m));
+      size_t k = g.process(chunk.data(), chunk.size());
+      out.insert(out.end(), chunk.begin(), chunk.begin() + (long)k);
+      if (g.stopped) { *stop_at = (int)(i + m); return; }
+    }
+  };
+  // stalled line: levels from a real stall (speech windows up to -24 dBFS, pause near -56, murmur near -52, then zeros)
+  std::vector<float> in;
+  seg(in, 2.4f, 0.09f); seg(in, 3.0f, 0.0022f); seg(in, 3.2f, 0.09f); seg(in, 9.6f, 0.0035f); seg(in, 10.0f, 0.0f);
+  BreezeGate g(sr, 0.6f, 4.0f);
+  std::vector<float> out;
+  int stop_at = -1;
+  run(in, g, out, &stop_at);
+  const float speech_end = 2.4f + 3.0f + 3.2f;
+  if (stop_at < 0 || stop_at > (int)((speech_end + 4.0f + 0.33f) * sr) || stop_at < (int)((speech_end + 4.0f) * sr)) {
+    fprintf(stderr, "selftest-breeze: gate stopped at %d samples, want 4 s after speech ends\n", stop_at);
+    return 1;
+  }
+  // kept: both speech runs whole, at most 0.6 s of the pause and of the tail
+  const float want_s = 2.4f + 0.6f + 3.2f + 0.6f;
+  if (fabsf((float)out.size() / sr - want_s) > 0.05f) {
+    fprintf(stderr, "selftest-breeze: gate kept %.3f s, want %.3f s\n", (float)out.size() / sr, want_s);
+    return 1;
+  }
+  float loud2 = 0;  // the second speech run is in the output
+  for (size_t i = (size_t)(3.1f * sr); i < (size_t)(6.1f * sr) && i < out.size(); ++i) loud2 = std::max(loud2, fabsf(out[i]));
+  if (loud2 < 0.08f) {
+    fprintf(stderr, "selftest-breeze: gate lost the speech after the pause\n");
+    return 1;
+  }
+  // a normal line: 0.3 s gaps between words, ending on EOS; nothing trimmed, no stop
+  std::vector<float> ok;
+  for (int w = 0; w < 10; ++w) { seg(ok, 0.5f, 0.045f); seg(ok, 0.3f, 0.0f); }
+  BreezeGate g2(sr, 0.6f, 4.0f);
+  std::vector<float> out2;
+  run(ok, g2, out2, &stop_at);
+  if (stop_at >= 0 || out2.size() != ok.size() || g2.trimmed != 0) {
+    fprintf(stderr, "selftest-breeze: gate changed a normal line (stop %d, kept %zu of %zu)\n", stop_at, out2.size(),
+            ok.size());
+    return 1;
+  }
+  // max_pause_s -1 and stop_silence_s 0 turn the gate off
+  BreezeGate g3(sr, -1.0f, 0.0f);
+  std::vector<float> out3;
+  run(in, g3, out3, &stop_at);
+  if (stop_at >= 0 || out3.size() != in.size()) {
+    fprintf(stderr, "selftest-breeze: a gate turned off changed the audio\n");
+    return 1;
+  }
+  return 0;
+}
+
 int selftest_breeze() {
   // 1. MXFP8 E4M3FN + E8M0 bit-for-bit verification against mlx.core.dequantize reference
   auto e4m3_ref = [](uint8_t b) -> float {
@@ -494,6 +579,10 @@ int selftest_breeze() {
     return 1;
   }
 
-  printf("selftest-breeze: PASS (MXFP8, base64, WAV round-trip, config validation)\n");
+  // 5. Speech gate: a stalled line (speech, a 3 s pause, speech, a quiet murmur, then zeros) keeps both speech
+  // runs, shortens the pause to max_pause_s and stops on the zeros; a line with only short pauses passes unchanged.
+  if (int rc = selftest_breeze_gate()) return rc;
+
+  printf("selftest-breeze: PASS (MXFP8, base64, WAV round-trip, config validation, speech gate)\n");
   return 0;
 }

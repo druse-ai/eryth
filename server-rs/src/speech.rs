@@ -157,6 +157,9 @@ impl TtsEngine {
             if msg.get("ok").and_then(Value::as_bool) != Some(true) {
                 return Err(msg.get("error").and_then(Value::as_str).unwrap_or("synthesize failed").into());
             }
+            if let Some(why @ ("silence" | "length")) = msg.get("stop").and_then(Value::as_str) {
+                eprintln!("[breeze-server] line ended early on {why} (the model stalled)");
+            }
             if !stream {
                 if let Some(b64) = msg.get("f32_b64").and_then(Value::as_str) {
                     let pcm = decode_f32_b64(b64)?;
@@ -460,6 +463,7 @@ async fn handle_speech(state: Arc<SpeechState>, body: Value) -> Response<BoxBody
             "stream": stream,
             "first_chunk_frames": state.first_chunk,
             "chunk_frames": state.stream_chunk,
+            "max_audio_s": crate::voices::max_audio_s(seg),
         }));
     }
 

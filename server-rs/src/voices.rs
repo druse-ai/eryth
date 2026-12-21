@@ -355,6 +355,27 @@ pub fn with_accent_entry(voice: Option<&str>, entry: Option<&VoiceEntry>, instru
     }
 }
 
+/// How long a segment may run before the engine ends it (`max_audio_s`): 2.5 times a generous estimate of its
+/// spoken length, at least 5 s. A stalled line (a long murmur, then zeros) otherwise runs to max_tokens. The estimate
+/// reads 14 letters a second, 4 CJK characters a second, and a digit as 3 letters, plus 0.5 s.
+pub fn max_audio_s(text: &str) -> f64 {
+    let mut s: f64 = 0.5;
+    for ch in text.chars() {
+        s += if is_cjk(ch) {
+            1.0 / 4.0
+        } else if ch.is_ascii_digit() {
+            3.0 / 14.0
+        } else {
+            1.0 / 14.0
+        };
+    }
+    (2.5 * s).max(5.0)
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
+}
+
 /// Split input text by newlines and cap each segment at `max_chars` (600, matching `breeze_tts.py`).
 pub fn split_segments(text: &str, max_chars: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -427,6 +448,19 @@ fn split_long_segment(text: &str, max_chars: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_audio_s_scales_with_the_text() {
+        // the stalled line: about 7 s spoken, so the cap sits well past it and well short of the 28 s it ran
+        let line = "About 20 dollars today: 15.28 for code and roughly 5 for the multi-turn run so far.";
+        let cap = max_audio_s(line);
+        assert!((18.0..22.0).contains(&cap), "{cap}");
+        assert_eq!(max_audio_s("Hi."), 5.0);
+        // CJK text is read slower per character than Latin text
+        assert!(max_audio_s("今天大約花了二十美元") > max_audio_s("abcdefghij"));
+        // longer text, longer cap
+        assert!(max_audio_s(&line.repeat(3)) > 2.9 * cap - 5.0);
+    }
 
     #[test]
     fn voice_detail_parses_gender_and_language() {

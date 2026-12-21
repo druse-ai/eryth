@@ -6,6 +6,7 @@
 #include "common.h"
 #include "json.h"
 #include "store.h"
+#include "breeze_gate.h"
 #include <array>
 #include <list>
 #include <memory>
@@ -120,6 +121,9 @@ struct BreezeReq {
   bool stream = false;
   int first_chunk_frames = 1;       // emit first audio chunk after 1 frame (80 ms) for low TTFA
   int chunk_frames = 4;             // steady streaming chunk (320 ms)
+  float max_audio_s = 0.0f;         // end the line past this much generated audio (0: max_tokens only)
+  float max_pause_s = 0.6f;         // silence kept per pause; longer pauses are cut (< 0: keep all)
+  float stop_silence_s = 4.0f;      // silence that ends the line (0: never); see breeze_gate.h
 };
 
 struct BreezeStats {
@@ -133,6 +137,8 @@ struct BreezeStats {
   double rtf = 0;
   bool cache_hit = false;
   bool cancelled = false;
+  int trimmed_samples = 0;          // silence dropped by the gate
+  const char* stop = "eos";         // eos, max_tokens, length (max_audio_s), silence, cancelled
 };
 
 struct Breeze {

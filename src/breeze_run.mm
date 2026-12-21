@@ -696,6 +696,9 @@ BreezeStats Breeze::generate(const BreezeReq& req,
   bool first_sent = false;
   int target_chunk = req.stream ? std::max(1, req.first_chunk_frames) : max_chunk;
 
+  BreezeGate gate(S.sample_rate, req.max_pause_s, req.stop_silence_s);
+  long generated = 0;  // samples the codec produced, before the gate
+  const long max_samples = req.max_audio_s > 0 ? (long)((double)req.max_audio_s * S.sample_rate) : 0;
   auto flush_chunk = [&]() -> bool {
     int nf = (int)(pending.size() / S.num_codebooks);
     if (nf <= 0) return true;
@@ -704,12 +707,15 @@ BreezeStats Breeze::generate(const BreezeReq& req,
     codec_streaming_step(pending.data(), nf, chunk_pcm);
     st_out.codec_ms += (now_s() - tc0) * 1e3;
     pending.clear();
+    generated += (long)chunk_pcm.size();
+    size_t keep = gate.process(chunk_pcm.data(), chunk_pcm.size());
+    if (keep == 0) return true;
     if (!first_sent) {
       st_out.ttfa_ms = (now_s() - t_start) * 1e3;
       first_sent = true;
     }
-    st_out.samples += (int)chunk_pcm.size();
-    return on_chunk ? on_chunk(chunk_pcm.data(), (int)chunk_pcm.size(), nf) : true;
+    st_out.samples += (int)keep;
+    return on_chunk ? on_chunk(chunk_pcm.data(), (int)keep, nf) : true;
   };
 
   // Pre-encode frame f+1 on CPU while the GPU executes frame f (zero inter-frame CPU encoding bubble!).
@@ -736,7 +742,7 @@ BreezeStats Breeze::generate(const BreezeReq& req,
     cur_cb = nil;
 
     const int32_t* fr = (const int32_t*)buf_frame.contents;
-    if (fr[0] == S.vocab_size) break;
+    if (fr[0] == S.vocab_size) break;  // EOS
     pending.insert(pending.end(), fr, fr + S.num_codebooks);
     ++st_out.frames;
     ++cond_pos;
@@ -746,7 +752,10 @@ BreezeStats Breeze::generate(const BreezeReq& req,
     if (nf >= target_chunk) {
       if (!flush_chunk()) { st_out.cancelled = true; break; }
       if (req.stream) target_chunk = std::max(1, req.chunk_frames);
+      if (gate.stopped) { st_out.stop = "silence"; break; }
+      if (max_samples > 0 && generated >= max_samples) { st_out.stop = "length"; break; }
     }
+    if (f + 1 == req.max_tokens) st_out.stop = "max_tokens";
     cur_cb = next_cb;
   }
   if (!st_out.cancelled && !pending.empty()) {
@@ -757,8 +766,10 @@ BreezeStats Breeze::generate(const BreezeReq& req,
     pending = dummy;
     flush_chunk();
   }
+  if (st_out.cancelled) st_out.stop = "cancelled";
+  st_out.trimmed_samples = (int)gate.trimmed;
   st_out.total_ms = (now_s() - t_start) * 1e3;
-  double audio_s = (double)st_out.samples / (double)S.sample_rate;
+  double audio_s = (double)generated / (double)S.sample_rate;  // RTF counts the audio generated, trimmed or not
   st_out.rtf = audio_s > 1e-6 ? (st_out.total_ms / 1e3) / audio_s : 0.0;
   return st_out;
 }

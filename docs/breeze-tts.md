@@ -119,6 +119,14 @@ Endpoints:
     `StreamLevel` (6 dB/s ramp, smooth `tanh` limiter above `-1 dBFS`). Client disconnect cancels generation at the
     next frame boundary.
   - `stream: false` returns a bounded 16-bit mono 24 kHz WAV with `whole_line` loudness leveling.
+  - Stalled lines: a sampled line sometimes stops mid-sentence, then murmurs quietly and emits zeros until
+    `max_tokens`. The engine's speech gate (`src/breeze_gate.h`) treats a 40 ms window more than 22 dB under the
+    loudest window so far as silence, keeps at most 0.6 s of any pause, and ends the line after 4 s of silence.
+    The server also ends each line at 2.5 times its estimated spoken length (`max_audio_s` in
+    `server-rs/src/voices.rs`, at least 5 s). The engine's reply names why the line ended (`stop`: `eos`,
+    `max_tokens`, `length`, `silence` or `cancelled`) and how many samples the gate dropped (`trimmed_samples`);
+    the request fields `max_audio_s`, `max_pause_s` (-1 keeps every pause) and `stop_silence_s` (0: never) change
+    the limits, as do the CLI's `--max-audio-s`, `--max-pause-s` and `--stop-silence-s`.
 
 ### CLI and verification
 
