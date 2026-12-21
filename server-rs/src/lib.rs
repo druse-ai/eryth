@@ -7,17 +7,28 @@ mod chat;
 mod engine;
 mod glimmer;
 mod harness;
+mod loudness;
 mod py;
 mod report;
 mod report_scrub;
 mod report_sweep;
 mod server;
+mod speech;
 mod vision;
+mod voices;
 
 use std::ffi::{c_char, c_int, CStr};
 
 pub use report::main as report_main;
-pub use server::main as server_main;
+
+pub fn server_main(argv: &[String], self_is_engine: bool) -> i32 {
+    if let Ok(args::Parsed::Run(a)) = args::parse_args(argv) {
+        if !a.harness && speech::is_breeze_model(&a.model) {
+            return speech::run_server(&a, self_is_engine);
+        }
+    }
+    server::main(argv, self_is_engine)
+}
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -44,7 +55,7 @@ The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
 /// `--help`/`-h`/`help` and no arguments. Returns the exit code.
 pub fn cli(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
-        Some("server") => server::main(&args[1..], true),
+        Some("server") => server_main(&args[1..], true),
         Some("report") => report::main(&args[1..], true),
         Some("-V") | Some("--version") => {
             println!("eryth {VERSION}");

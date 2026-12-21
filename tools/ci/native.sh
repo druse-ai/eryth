@@ -44,6 +44,7 @@ bin=$PWD/build/eryth-asan
 
 step "sanitized engine: CPU-only paths"
 "$bin" selftest-spec
+"$bin" selftest-breeze
 "$bin" selftest-vision
 expect_exit 1 '^usage: eryth --model' "$bin" --gen 1
 expect_exit 1 'missing value for --model' "$bin" --model

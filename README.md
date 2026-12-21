@@ -1,8 +1,7 @@
 # eryth
 
-eryth is a Metal inference engine for Apple Silicon from Druse AI: kernels written for each model it runs, drafted
-decoding whose greedy output is checked token for token, and an OpenAI-compatible streaming server, in one native
-binary.
+eryth is a Metal inference engine for Apple Silicon from Druse AI: per-model kernels, exact drafted decoding, and an
+OpenAI-compatible streaming server, in one native binary.
 
 ## Models
 
@@ -10,8 +9,9 @@ binary.
 |---|---|---|---|---|---|
 | Qwen4-35B-A3B | MLX 4-bit, 8-bit | 1M | MTP head, DFlash 2 | yes | yes |
 | [Muse Glimmer 1.5 30B](docs/muse-glimmer.md) | Meta's INT4 | 128K | DFlash 2 (Meta's), prompt lookup | yes | no |
+| [Breeze TTS 2](docs/breeze-tts.md) | MLX 8-bit | 1536 | speech | yes (speech) | no |
 
-Both prefill with tensor ops on M5 Macs.
+Qwen4 and Glimmer prefill with tensor ops on M5.
 
 ## Performance
 
@@ -58,9 +58,9 @@ eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server (d
 ```
 <!-- /canon:install -->
 
-`eryth drafters` builds the drafters from upstream into `~/.cache/eryth` (Muse Glimmer: Meta's DFlash 2 drafter).
-`--preset balanced|fastest|exact|max-context` picks context, KV width and drafter per Mac
-([presets](docs/presets.md)). Long context on a 48 GB Mac: `sudo sysctl iogpu.wired_limit_mb=40960`.
+`eryth drafters` builds upstream drafters into `~/.cache/eryth`. `--preset balanced|fastest|exact|max-context`
+picks context, KV width and drafter ([presets](docs/presets.md)). Long context on 48 GB:
+`sudo sysctl iogpu.wired_limit_mb=40960`.
 
 From source (Xcode Command Line Tools, cargo):
 

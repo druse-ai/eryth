@@ -4,6 +4,7 @@
 #include "presets.h"
 #include "models.h"
 #include "glimmer.h"
+#include "breeze.h"
 
 // ------------------------------------------------------------------ main / CLI
 // token ids separated by whitespace and/or commas; every id must be in [0, vocab) and the whole file must parse
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
   }
 #endif
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
+  if (argc > 1 && std::string(argv[1]) == "selftest-breeze") return selftest_breeze();
   if (argc > 1 && std::string(argv[1]) == "selftest-vision") return selftest_vision(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
   if (argc > 1 && std::string(argv[1]) == "selftest-dist") return selftest_dist();
