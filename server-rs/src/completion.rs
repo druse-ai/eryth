@@ -28,14 +28,22 @@ impl Worker {
             tools = None; // the model sees no tools and no output becomes a tool call
         }
         let mut kw = chat::template_kwargs(body, self.fmt.dialect).map_err(ReqErr::bad)?;
-        let format = crate::constraint::request(body, &mut kw, self.fmt.dialect, !stops.is_empty())
+        let format = crate::constraint::request(body, &mut kw, !stops.is_empty())
             .map_err(ReqErr::bad)?;
-        if format.is_some() && self.info.get("glimmer_json") != Some(&Value::Bool(true)) {
-            return Err(ReqErr::bad("engine lacks Glimmer JSON decoding"));
+        if format.is_some() {
+            let capability = if self.fmt.dialect == Dialect::Qwen { "qwen_json" } else { "glimmer_json" };
+            if self.info.get(capability) != Some(&Value::Bool(true)) {
+                return Err(ReqErr::bad("engine lacks JSON decoding for this model"));
+            }
+            // Tool markup inside a JSON string is data, including in streamed answers.
+            tools = None;
         }
         let mut urls = vec![];
-        let norm = chat::normalize_messages(msgs, self.fmt.dialect, self.takes_images().then_some(&mut urls))
+        let mut norm = chat::normalize_messages(msgs, self.fmt.dialect, self.takes_images().then_some(&mut urls))
             .map_err(|e| ReqErr::bad(e.0))?;
+        if format.is_some() && self.fmt.dialect == Dialect::Qwen {
+            crate::constraint::qwen_prompt(&mut norm, &mut kw);
+        }
         let text = self.fmt.render(&Value::Array(norm), tools, true, &kw).map_err(|e| ReqErr::bad(e.0))?;
         let text = match &self.vision {
             Some(c) if !urls.is_empty() => c.mark(text),

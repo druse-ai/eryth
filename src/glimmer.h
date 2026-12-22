@@ -203,7 +203,7 @@ struct Glimmer {
   int spec_rounds = 0;
   double spec_draft_ms = 0, spec_verify_ms = 0;
   std::vector<int> live_generate(int maxn, const SampleP& p, const std::vector<int>& stop_ids, bool& hit_stop,
-                                 class GlimmerJson* grammar = nullptr);
+                                 class JsonConstraint* grammar = nullptr);
   // snapshots: copies of the KV the live state's tokens need (globals: positions 0..n-1; locals: the ring)
   // kv: the target's KV, then (drafter loaded) the drafter's whole ring, which holds positions up to df_n
   struct Snap { std::string name; int n = 0, df_n = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };

@@ -17,8 +17,9 @@ run after [a conversion](glimmer-convert.md).
   per token in 4-bit matvecs (`GL_MVS` sets launch shapes). Decode attention packs 16 query heads per KV head into bf16
   MMAs over 8 keys. Prefill matmuls dequantize to half in threadgroup memory. M5 and later (GPU generation 17+,
   macOS 26.2+) use Metal 4 tensor ops (`g_mmn`, 32-token x 128-row bf16 tiles, `GL_NAX=0` disables them).
-  For chunks of at least 1,024 tokens on M4, global attention shares each 32-key tile across 64 queries of one
-  head. Each query keeps the same key order and softmax reductions as the 32-query kernel.
+  On M4, global attention for chunks of at least 1,024 tokens shares each 32-key tile across 64 queries of
+  one head. Each simdgroup reuses K and V for two sets of eight queries and skips unit softmax rescales.
+  Each query keeps the same key order and reductions.
 - **Serving.** `eryth serve` and `eryth server` run it with the engine protocol of `docs/protocol.md`: prefill, greedy
   or sampled generate, streaming and cancel, snapshots, restore and truncate (the server's prompt cache), and logits.
   A snapshot copies the global layers' KV up to its length and the local rings (and the drafter's ring). `truncate`
@@ -43,7 +44,7 @@ the streamed answer through a running server and the real model, at the card's s
 - **Request.** `reasoning_effort` (top level or in `chat_template_kwargs`) is `low`, `medium`, `high` or `xhigh`
   (the template default); `none` and `minimal` map to `low`, anything else is a 400. Other template variables
   (`current_date`, which defaults to today, `cutoff_date`, `deferred_render_mode`, `response_format`) go in
-  `chat_template_kwargs`. [Structured answers](glimmer-json.md) also take top-level `response_format` and
+  `chat_template_kwargs`. [Structured answers](json.md) also take top-level `response_format` and
   constrain the user message to JSON. Tools may be OpenAI functions or `{"type": "namespace", "name", "tools": [...]}`
   groups, whose functions the model calls as `NAMESPACE.NAME`.
 - **Reply.** The generation prompt ends in `<|start|>assistant`; the model writes messages
@@ -72,11 +73,10 @@ weights, bf16 with fp32 attention and LM head. `tools/glimmer_check.sh MODEL IDS
 - **Per layer.** Relative L2 per token for each half-layer's prefill output. The reference starts each half at
   eryth's dumped hidden state so errors do not compound.
 
-eryth-prompts-v1 built with Glimmer's tokenizer and chat template (`tools/glimmer_prompts.py`, hashes in
-`tools/prompt_set/glimmer_manifest.json`). Rows with host, commit and model hashes:
-[`bench/glimmer-exactness-m4max.jsonl`](bench/glimmer-exactness-m4max.jsonl) (M4 Max, Mac16,6, 40-core GPU, macOS
-26.6.2) and [`bench/glimmer-exactness-m5max.jsonl`](bench/glimmer-exactness-m5max.jsonl) (M5 Max, Mac17,14, 40-core
-GPU, macOS 27.2, prefill matmuls as tensor ops); `tools/glimmer_exact_row.py` makes a row from a check's output.
+`tools/glimmer_prompts.py` builds eryth-prompts-v1 with Glimmer's tokenizer and template (hashes in
+`tools/prompt_set/glimmer_manifest.json`). `tools/glimmer_exact_row.py` records host, commit and model hashes for
+[M4 Max](bench/glimmer-exactness-m4max.jsonl) (Mac16,6, macOS 26.6.2) and
+[M5 Max](bench/glimmer-exactness-m5max.jsonl) (Mac17,14, macOS 27.2, tensor ops). Both have 40 GPU cores.
 
 | machine | prompt (tokens) | greedy agreement | max logprob gap | top-20 abs dlogprob, mean / max | attention half rel. L2, mean / worst token | MLP half rel. L2, mean / worst token |
 |---|---|---|---|---|---|---|
@@ -100,17 +100,15 @@ Plain greedy rows: M4 Max eryth 7fde2d6, M5 Max 84f7b21. The M5 default (DFlash 
 
 ## Speed
 
-`tools/glimmer_bench.sh` runs eryth and upstream llama.cpp's `llama-server` (`-fa on -ngl 99 -b 2048 -ub 512`, f16 KV,
-one slot; `tools/llama_h2h.py ids`) on the same token ids, three rounds per length with the engine order rotated, each
-row under `tools/rowguard.py` (rows it marks contended are counted and left out of the medians). Both warm up on the
-first 1,024 prompt tokens, then prefill the whole prompt and decode 128 tokens greedily, plain; time to first token is
-the prefill wall time, decode tok/s counts the tokens after the first. `tools/glimmer_table.py` makes the tables,
-median (min-max), from [`bench/glimmer-speed-m5max.jsonl`](bench/glimmer-speed-m5max.jsonl) and
-[`bench/glimmer-speed-m4max.jsonl`](bench/glimmer-speed-m4max.jsonl). llama.cpp runs Meta's own GGUFs of the
-checkpoint (`meta-models/Muse-Glimmer-1.5-30B-GGUF` at `916bf4e`): `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (sha256
-`ded20b3b...`) and, for drafting, `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (sha256 `f60ab6de...`).
-Decode tokens per joule: decode tokens over decode energy from SMC system power (`tools/power_log.py`, the whole
-machine); eryth polls the GPU on one CPU core (`QW_SPIN`, [design.md](design.md)), and the energy includes it.
+`tools/glimmer_bench.sh` rotates eryth and llama.cpp's `llama-server` (`-fa on -ngl 99 -b 2048 -ub 512`, f16 KV,
+one slot, `tools/llama_h2h.py ids`) over identical ids for three rounds per length. Both warm up on the first
+1,024 tokens, prefill the full prompt and generate 128 plain greedy tokens. Time to first token is prefill wall
+time. Decode counts tokens after the first. `tools/glimmer_table.py` reports median (min-max) from
+[M5 Max](bench/glimmer-speed-m5max.jsonl) and [M4 Max](bench/glimmer-speed-m4max.jsonl), counting and excluding
+rows `tools/rowguard.py` marks contended. llama.cpp uses Meta's `meta-models/Muse-Glimmer-1.5-30B-GGUF` at
+`916bf4e` with `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (SHA-256 `ded20b3b...`) and, for drafting,
+`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`f60ab6de...`). Decode tokens per joule use SMC system power
+(`tools/power_log.py`), including eryth's CPU core polling the GPU (`QW_SPIN`, [design.md](design.md)).
 
 M5 Max (Mac17,14, 40-core GPU, 128 GB, macOS 27.2), eryth 0300a92, llama.cpp 79513e8fb. llama.cpp's 128 tokens
 equal eryth's in every row.
@@ -143,10 +141,11 @@ eryth's at 2K-16K; at 32K the first 86 do, and token 87 is the near-tie of the E
 The M4 Max is a laptop: every row's GPU peaked at 101-107 C and both engines throttled (eryth's decode pass takes
 30.8 ms cool at depth 2K, 32 tok/s).
 
-On M4 Pro, [chunk timings](bench/glimmer-prefill-m4pro.jsonl) compare bbf6e8d and the 64-query kernel.
-`tools/glimmer_prefill.py` measures plain prefill of 1,792 tokens over zero KV at 32K, 64K and 128K
-(three rotated rounds, median and range, system energy, one CPU core polling for up to 50 ms).
-`tools/glimmer_attn_check.mm` compares output bits on nonzero KV.
+On M4 Pro, `tools/glimmer_prefill.py` compares [32 and 64 queries](bench/glimmer-prefill-m4pro.jsonl)
+(bbf6e8d and c4173b5). `--long` compares [8 and 16 queries per simdgroup](bench/glimmer-prefill-long-m4pro.jsonl)
+against c4173b5 through depth 1,000,000. Both time 1,792 tokens over zero KV in plain mode (three rotated rounds,
+median and range, system energy, one CPU core polling up to 50 ms). `tools/glimmer_attn_check.mm --long` compares
+output bits on nonzero KV.
 
 ## DFlash drafting
 
@@ -160,6 +159,8 @@ Measured on M4 Max unless specified, 2K prefill or decode at depth 2,048 / 131,0
 - **M4 Pro global attention**, 1,792 queries at depth 131,072, three rotated runs (median and range in GPU ms).
   Sharing a tile across 128 queries takes 686 (684-687) versus 599.6 (599.2-599.8) for 64 with the same masking.
   Prefetching the next K/V tile at 64 takes 604 (603.7-604.1).
+  At depth 1,000,000 on M4 Pro, pairing query fragments without reordering the QK and PV loops takes
+  4514 (4505-4515) versus 4448 (4447-4460) for c4173b5. Skipping unit rescales alone ties at 4459 (4443-4490).
 - **Prefill matmul tiles other than 64x64 (2x2 simdgroups, BK 32):** BK 64, 128x64 and 64x128 within 2% (N=1 to
   2), 128x128 9% slower. 64x64 runs at 12.5-13.2 TFLOP/s cool, 81-85% of the 15.5 a register-only half MMA loop gets.
 - **Prefill attention with the GQA heads packed** (each K/V tile staged once for 128 query rows, not 32): 8.9 against

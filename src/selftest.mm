@@ -1,6 +1,6 @@
 // Self-tests that need no model (`eryth selftest-*`).
 #include "cli.h"
-#include "glimmer_json.h"
+#include "json_constraint.h"
 #include "glimmer.h"
 
 // Distribution check for speculative sampling (no GPU): drafts drawn from q, accepted or replaced by spec_accept
@@ -355,8 +355,8 @@ int selftest_bk8() {
 }
 
 // CPU-only mock verify rows. Each choice ranks a forbidden proposal first and a scripted
-// token second. The real Glimmer sampler must reject the proposal even at top_k = 1.
-int selftest_glimmer_json(const std::string& model) {
+// token second. The shared JSON sampler must reject the proposal even at top_k = 1.
+int selftest_json(const std::string& model) {
   std::string line;
   if (!std::getline(std::cin, line)) return 1;
   ServeReq q(line);
@@ -364,8 +364,9 @@ int selftest_glimmer_json(const std::string& model) {
   auto choices = q.ints("choices");
   const int n = (int)q.inum("vocab", 0, 1, 1 << 24);
   const int draft = (int)q.inum("proposal", -1, 0, n - 1);
-  GlimmerJson grammar;
-  if (!q.bad.empty() || draft < 0 || !grammar.init(model, n, line)) return 1;
+  const int prompt_end = (int)q.inum("prompt_end", -1, 0, n - 1);
+  JsonConstraint grammar;
+  if (!q.bad.empty() || draft < 0 || !grammar.init(model, n, line, prompt_end)) return 1;
   std::vector<float> row(n);
   std::vector<int> ids;
   std::mt19937_64 rng(1);

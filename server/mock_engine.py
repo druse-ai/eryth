@@ -189,7 +189,7 @@ def main():
                 if rewind:
                     r["rewind"] = rewind
                 if os.environ.get("MOCK_JSON_BIN"):
-                    r["glimmer_json"] = True
+                    r["glimmer_json" if tok.token_to_id("<|eot|>") is not None else "qwen_json"] = True
                 if not no_stream:
                     r.update(protocol=1, stream=True)
                 if os.environ.get("MOCK_PRESETS", "0") != "0":
@@ -228,7 +228,9 @@ def main():
                 if "response_format" in c:
                     choices = [i for piece in text for i in tok.encode(piece, add_special_tokens=False).ids]
                     req = dict(c, choices=choices, vocab=tok.get_vocab_size(), proposal=tok.token_to_id("<|eot|>"))
-                    result = subprocess.run([os.environ["MOCK_JSON_BIN"], "selftest-glimmer-json", a.model],
+                    if req["proposal"] is None:
+                        req.update(proposal=tok.token_to_id("<|im_end|>"), prompt_end=live[-1])
+                    result = subprocess.run([os.environ["MOCK_JSON_BIN"], "selftest-json", a.model],
                                             input=json.dumps(req), text=True, capture_output=True)
                     if result.returncode:
                         raise ValueError("constrained sampler failed: " + result.stderr)

@@ -18,8 +18,8 @@ speed, MTP or prompt-lookup acceptance when it drafted, `stop`/`length`/`cancell
 On when stderr is a terminal, else off; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1|0`;
 `--quiet` turns them off too. Never on stdout. `eryth server` runs its engine with `ERYTH_LOG=0` and writes its
 own (docs/server.md). The OpenAI-compatible server (`eryth server`, `server-rs/`) owns tokenization, the chat
-template, tool-call and reasoning parsing and the prompt cache. Glimmer also accepts
-[JSON constraints](glimmer-json.md) in `generate.response_format`.
+template, tool-call and reasoning parsing and the prompt cache. Qwen4 and Glimmer accept
+[JSON constraints](json.md) in `generate.response_format`.
 
 All replies carry `"ok": true|false` and, on error, `"error": "<text>"`. Times are milliseconds, measured on the
 engine side around GPU work (command buffer completion), not including the pipe.
@@ -29,7 +29,7 @@ engine side around GPU work (command buffer completion), not including the pipe.
 | `info` | | `model`, `bits`, `vocab`, `ctx`, `n_tokens` (tokens in the live state), `snapshots` (list of names), `mtp` (MTP head loaded), `mtp_default` (MTP drafts per pass of a greedy `generate` that names no drafter; 0 = none), `mtp_default_sampled` (the same for sampled requests), `dflash` (DFlash drafter loaded), `dflash_default` (DFlash drafts per pass at most of a greedy `generate` that names no drafter), `preset` and `settings` (see Presets below), `protocol` (1), `stream` (true), `kv_bits`, `bk_bits`, `kv_bytes_per_token`, `nax` (tensor-op prefill on), `gpu_alloc_bytes`, `snapshot_budget_bytes`, `vision` (takes images), `rewind` (see `truncate`; 0 or absent: none) |
 | `reset` | | clears the live state (`n_tokens` 0) |
 | `prefill` | `ids` (list of int), optional `path` (`batched` or `chunk8`; default by length: under 16 tokens `chunk8`), optional `images` ([vision](vision.md#protocol)) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
-| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most: Qwen4 0-7, greedy only; Muse Glimmer 0-15, greedy and sampled; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
+| `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most: Qwen4 0-7, greedy or constrained; Muse Glimmer 0-15, greedy and sampled; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
 | `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
 | `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` positions back; else `ok: false` |
@@ -82,8 +82,8 @@ context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--df
 | `overrides` | flags that replaced a preset value |
 | `why` | one sentence each for `draft`, `kv`, `ctx`, `kernels` |
 
-A `generate` that names no drafter (no `spec` above 0, no `mtp`, no `dflash`) drafts as the preset chose: `info`'s
-`mtp_default` or `dflash_default` for greedy requests, `mtp_default_sampled` for sampled ones. `"draft": "none"`
+With no explicit drafter, greedy requests use `mtp_default` or `dflash_default`. Sampling uses
+`mtp_default_sampled` unless JSON constraints enable the preset's DFlash drafter. `"draft": "none"`
 decodes plainly, as does `"mtp": 0`; `"draft": "preset"` is the default. Every reply says what drafted (`draft`).
 Greedy tokens are the same in every case (Muse Glimmer's tensor-op verify, its default on M5, is checked against the
 reference instead: `exact` false in `info`, [Glimmer drafting](muse-glimmer-dflash.md)). Sampled tokens follow the
@@ -160,11 +160,11 @@ next-token row is written inside `--dump-dir`; without that flag, or with a path
 
   It also reports, without asserting, the batched prefill against the 8-token path (see "Prefill exactness").
 
-- **`spec`.** `generate` takes an optional `spec` (0-3; verify passes of up to 4 tokens). Greedy only; ignored when
-  sampling. Replies add `spec_drafted`, `spec_accepted` and `passes`. On thinking-mode text it is about even with plain greedy (which keeps two passes in flight).
+- **`spec`.** `generate` takes an optional `spec` (0-3; verify passes of up to 4 tokens). It applies to greedy and
+  constrained requests. Replies add `spec_drafted`, `spec_accepted` and `passes`.
 - **`mtp`.** `generate` takes an optional `mtp` (0-3) when the engine has an MTP head (found by the preset, or
   `--mtp-weights FILE`); absent, the defaults in `info` apply. Each pass verifies the next token plus up
-  to `mtp` drafts from the MTP head. Greedy keeps the longest prefix the model agrees with; sampled uses speculative sampling,
+  to `mtp` drafts from the MTP head. Greedy keeps the longest prefix the model agrees with; ordinary sampling uses speculative sampling,
   so the output follows the model's own distribution. Greedy output is the plain greedy output token for token
   (see [correctness](correctness.md#speculative-decoding)). With both `spec` and `mtp`, `mtp` is used.
 - **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set instead

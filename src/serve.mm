@@ -1,6 +1,7 @@
 // `eryth serve`: the engine behind JSON lines on stdin/stdout (docs/protocol.md).
 #include "cli.h"
 #include "presets.h"
+#include "json_constraint.h"
 
 // serve's `logits` command writes its raw row only into the directory given with --dump-dir, under a plain file name:
 // no path separators, no symbolic links, regular files with one name only. Returns an error text, empty if written.
@@ -120,7 +121,7 @@ int serve_main(int argc, char** argv) {
   if (nonax) e.nax_req = 0;
   e.init(model, nsg, ps.ctx);
   // the drafts of a generate that names no drafter (no spec > 0, mtp or dflash): the preset's (greedy: its drafter;
-  // sampled: MTP); without presets, MTP for both, 2 per pass at 4 bits on M5, else 1 (docs/design.md, fast exact)
+  // sampled: MTP unless JSON uses DFlash). Without presets, MTP for both, 2 per pass at 4 bits on M5, else 1.
   int mtp_g = 0, df_g = 0, mtp_s = 0;
   if (ps.on()) { mtp_g = ps.draft == "mtp" ? ps.k : 0; df_g = ps.draft == "dflash" ? ps.k : 0; mtp_s = ps.mtp_sampled; }
   else mtp_g = mtp_s = plain ? 0 : e.bits < 8 && e.nax ? 2 : 1;
@@ -183,6 +184,9 @@ int serve_main(int argc, char** argv) {
         in.vision = e.vision_error().empty();
         in.preset = ps.name; in.settings = preset_json(ps, e.maxctx);
         reply = info_json(in);
+#ifndef ERYTH_NO_SERVER
+        reply.insert(1, "\"qwen_json\": true, ");
+#endif
       } else if (cmd == "reset") {
         e.flush_commit();
         e.reset();
@@ -224,6 +228,10 @@ int serve_main(int argc, char** argv) {
         if (e.n_tokens == 0) reply = "{\"ok\": false, \"error\": \"empty state: prefill first\"}";
         else {
           GenReq gr = gen_req(q, NTMAX - 1);
+          JsonConstraint grammar;
+          const bool constrained = q.field("response_format") != nullptr;
+          if (bad.empty() && constrained && !grammar.init(model, e.S.VOCAB, line, e.live_toks.back()))
+            q.fail("Qwen JSON requires response_format support, valid format, tokenizer, stop_ids and a prompt ending in <think> or </think>");
           Engine::SampleP p = gr.p;
           // "stream": true -> one {"event": "token", "ids": [...]} line per batch of decoded tokens (docs/protocol.md). A line
           // arriving on stdin meanwhile (the server's cancel) stops generation at the next token; it is then read and
@@ -248,7 +256,7 @@ int serve_main(int argc, char** argv) {
           // a request that names no drafter (spec > 0, mtp or dflash) gets the default drafts above; "draft": "none"
           // decodes plainly, "draft": "preset" is the default
           if (!(spec > 0 || mtp >= 0 || df >= 0) && gr.draft != "none") {
-            if (p.temperature > 0.f) mtp = mtp_s;
+            if (p.temperature > 0.f && !(constrained && df_g)) mtp = mtp_s;
             else { mtp = mtp_g; df = df_g; }
           }
           mtp = std::max(mtp, 0); df = std::max(df, 0);
@@ -262,7 +270,7 @@ int serve_main(int argc, char** argv) {
             reply = "{\"ok\": false, \"error\": \"dflash needs the DFlash drafter: start the engine with --dflash DIR\"}";
           } else {
             const int n0 = e.n_tokens;
-            std::vector<int> out = e.live_generate(maxn, p, stop_ids, hit, spec, mtp);
+            std::vector<int> out = e.live_generate(maxn, p, stop_ids, hit, spec, mtp, true, constrained ? &grammar : nullptr);
             double ms = (now_s() - t0) * 1e3;
             const Engine::GenStats& g = e.gs;
             if (g_status) {
@@ -281,7 +289,7 @@ int serve_main(int argc, char** argv) {
             std::vector<int> dat(g.drafted_at, g.drafted_at + 3), aat(g.accepted_at, g.accepted_at + 3);
             reply = "{\"ok\": true, \"ids\": " + jints(out) + buf + ", \"drafted_at\": " + jints(dat) +
                     ", \"accepted_at\": " + jints(aat) +
-                    ", \"draft\": \"" + (mtp > 0 ? "mtp" : df > 0 && p.temperature <= 0.f ? "dflash" : spec > 0 ? "lookup" : "none") + "\"}";
+                    ", \"draft\": \"" + (mtp > 0 ? "mtp" : df > 0 && (constrained || p.temperature <= 0.f) ? "dflash" : spec > 0 ? "lookup" : "none") + "\"}";
           }
         }
       } else if (cmd == "snapshot") {

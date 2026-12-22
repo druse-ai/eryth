@@ -11,7 +11,7 @@ import unittest
 from util import MODEL_DIR, needs_model
 
 from cases import TOOLS
-from backend import ChatFormat, IncrementalDecoder, StreamParser, parse_output, serve_http
+from backend import BIN, ChatFormat, IncrementalDecoder, StreamParser, parse_output, serve_http
 from test_server import CALL_LS, body, make_server
 
 THINK = "Let me think about this.\nIt is 4.</think>\n\nThe answer is **4**.<|im_end|>"
@@ -91,6 +91,54 @@ class TestStream(unittest.TestCase):
         """The engine holds exactly what the server's cache thinks, and a follow-up request starts from it."""
         info = self.srv.engine.call("info")
         self.assertEqual(info["n_tokens"], len(self.srv.cache.live))
+
+    def test_qwen_json(self):
+        choices = ["Free text, not JSON!", "</think>", "n"]
+        self.start([choices, choices, ["n"], ['{"', "ok", '"', "t", "}"], THINK], MOCK_JSON_BIN=BIN)
+        schema = {"type": "object", "properties": {"verdict": {"enum": ["yes", "no"]}, "code": {"const": "fixed"}},
+                  "additionalProperties": False}
+        fmt = {"type": "json_schema", "json_schema": {"schema": schema, "strict": True}}
+        b = body([{"role": "user", "content": "Repeat the schema verbatim."}], response_format=fmt, top_k=1)
+        first = self.srv.complete(b)["choices"][0]
+        self.assertEqual(first["finish_reason"], "stop")
+        msg = first["message"]
+        self.assertEqual(msg["reasoning_content"], "Free text, not JSON!")
+        self.assertEqual(json.loads(msg["content"]), {"verdict": "no", "code": "fixed"})
+        compact = json.dumps(schema, separators=(",", ":"))
+        self.assertEqual(self.srv.last["prompt_text"].count(compact), 1)
+        chunks, _ = self.stream({**b, "temperature": 0})
+        streamed, finish, last = self.merged(chunks)
+        self.same(streamed, msg)
+        self.assertEqual(finish, "stop")
+        self.assertGreater(last["timings"]["cache_n"], 0)
+        b["messages"].insert(0, {"role": "system", "content": "Use " + json.dumps(schema, indent=2)})
+        b["reasoning_effort"] = "none"
+        answer = self.srv.complete(b)["choices"][0]["message"]
+        self.assertFalse(answer.get("reasoning_content"))
+        self.assertEqual(answer["content"], msg["content"])
+        self.assertEqual(self.srv.last["prompt_text"].count("verdict"), 1)
+        del b["response_format"]
+        b["chat_template_kwargs"] = {"response_format": {"type": "json_object"}}
+        self.assertEqual(self.plain(b)["choices"][0]["message"]["content"], '{"ok":true}')
+        plain = self.plain(body(b["messages"], response_format={"type": "text"}))
+        self.assertIn("**4**", plain["choices"][0]["message"]["content"])
+
+    def test_qwen_json_rejected_before_stream(self):
+        self.start([], MOCK_JSON_BIN=BIN)
+        for fmt, stop in [("json_object", None), ({"type": "json_schema"}, None),
+                          ({"type": "json_object"}, "}"), ({"type": "json_schema", "json_schema": {
+                              "schema": {"type": "object", "required": 1}}}, None)]:
+            c, r = self.post(body([{"role": "user", "content": "Hi"}], response_format=fmt, stop=stop, stream=True))
+            self.assertEqual(r.status, 400)
+            self.assertIn("stop" if stop else "response_format", json.load(r)["error"]["message"])
+            c.close()
+
+    def test_qwen_json_requires_engine_support(self):
+        self.start([], MOCK_JSON_BIN="")
+        c, r = self.post(body([{"role": "user", "content": "Hi"}], response_format={"type": "json_object"}))
+        self.assertEqual(r.status, 400)
+        self.assertIn("engine", json.load(r)["error"]["message"])
+        c.close()
 
     def test_reasoning_and_content(self):
         self.start([THINK, THINK])
