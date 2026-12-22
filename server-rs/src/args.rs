@@ -127,6 +127,10 @@ impl Args {
         if let Some(p) = &self.preset {
             add("--preset", p.clone());
         }
+        // the engine reports the settings (/props) of the drafts every request asks for
+        if let Some(k) = self.mtp.filter(|k| *k > 0) {
+            add("--mtp", k.to_string());
+        }
         // with draft flags, weights no request would use are not loaded
         let off = |unused: bool| (self.draft_flags() && unused).then(|| "off".to_string());
         if let Some(d) = self.dflash.clone().or_else(|| off(true)) {
@@ -345,6 +349,16 @@ mod tests {
         match parse_args(&v)? {
             Parsed::Run(a) => Ok(*a),
             Parsed::Help => Err("help".into()),
+        }
+    }
+
+    #[test]
+    fn mtp_reaches_the_engine() {
+        // the engine's settings (/props) are resolved for the chain length every request asks for
+        let f = run(&["--preset", "fast-lossy", "--mtp", "1"]).unwrap().engine_flags();
+        assert_eq!(f[f.iter().position(|x| x == "--mtp").expect("--mtp is passed to the engine") + 1], "1");
+        for a in [&["--mtp", "0"][..], &["--spec", "2"], &[]] {
+            assert!(!run(a).unwrap().engine_flags().iter().any(|x| x == "--mtp"), "{a:?}");
         }
     }
 

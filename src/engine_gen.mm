@@ -145,7 +145,7 @@ std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::
   const bool greedy = sp_.temperature <= 0.f;
   if (!has_mtp) mtp = 0;
   const bool dfl = has_df && df_k > 0 && (greedy || json) && mtp == 0;
-  if (has_df && fast_margin > 0 && !dfl) { df_from = pos; df_dst = dfCapP; }
+  if (has_df && margin_df && !dfl) { df_from = pos; df_dst = dfCapP; }
   if (dfl) {
     dflash_loop(out, stop_at, maxn, feed_final, is_stop, json);
   } else if (mtp > 0 || (spec > 0 && (greedy || json))) {

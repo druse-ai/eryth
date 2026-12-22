@@ -3,7 +3,7 @@
 v1 has token streaming: `generate` with `"stream": true`, and the `cancel` command. Without `stream` every command
 behaves and replies as in v0. `info` says `"protocol": 1` and `"stream": true`.
 
-`eryth serve --model <dir> [--preset NAME] [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE|off]
+`eryth serve --model <dir> [--preset NAME] [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp K] [--mtp-weights FILE|off]
 [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off]
 [--dump-dir DIR]` loads the model once and reads commands from stdin, one JSON object per line, answering each with
 one JSON line on stdout (logs go to stderr). The preset (default balanced, see Presets below) loads the drafters
@@ -65,8 +65,8 @@ of every request's prompt (before generation) and keep the newest K (what a snap
 ## Presets
 
 `serve --preset fastest|balanced|fast-lossy|max-context|exact|none` (default balanced, or `$QW_PRESET`) picks the KV
-width, the context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights`, `--dflash` and `--fast-accept`
-override it. The rules are in [presets](presets.md). `info` reports `preset` (the name) and `settings`, the values it
+width, the context, the drafter and its weights; `--kv`, `--ctx`, `--mtp`, `--mtp-weights`, `--dflash` and
+`--fast-accept` override it. The rules are in [presets](presets.md). `info` reports `preset` (the name) and `settings`, the values it
 resolved to on this Mac:
 
 | field | meaning |
@@ -114,9 +114,7 @@ One request at a time (the server queues).
 
 ## Serve mode
 
-`build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain]
-[--dump-dir DIR]` implements the
-protocol above (v1): `info`, `reset`, `prefill`, `generate` (streaming or not), `snapshot`, `restore`, `truncate`,
+`build/eryth serve` (options at the top of this page) implements the protocol above (v1): `info`, `reset`, `prefill`, `generate` (streaming or not), `snapshot`, `restore`, `truncate`,
 `drop`, `cancel`, plus a debug `logits` command (`k`, and an optional `dump`: a file name under which the raw fp32
 next-token row is written inside `--dump-dir`; without that flag, or with a path instead of a name, it is an error).
 

@@ -190,9 +190,10 @@ class TestCache(unittest.TestCase):
         self.assertEqual(self.srv.info["kv_bits"], 8)
 
     def test_mtp_flags(self):
-        # --mtp-weights goes to the engine, --mtp K into every generate; the reply's timings report the drafts
+        # --mtp-weights and --mtp K go to the engine, --mtp K also into every generate; the reply's timings report the drafts
         self.srv = make_server(mtp=2, mtp_weights="/nonexistent/mtp.safetensors")
         self.assertEqual(self.srv.engine.cmd[-2:], ["--mtp-weights", "/nonexistent/mtp.safetensors"])
+        self.assertEqual(self.srv.engine.cmd[self.srv.engine.cmd.index("--mtp") + 1], "2")
         r = self.srv.complete(body([{"role": "user", "content": "Hi"}]))
         self.assertEqual(self.srv.last["gen"]["drafts"], {"spec": None, "mtp": 2})
         n = r["timings"]["predicted_n"]

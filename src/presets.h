@@ -14,6 +14,7 @@ struct PresetHost {            // what the rules look at on this Mac
   std::string name, arch, os;  // "Apple M4 Pro", "applegpu_g16s", "26.7.3"
   int cores = 0;               // GPU cores
   bool nax = false;            // tensor ops (M5 and later), the test Engine::init makes
+  bool nax_off = false;        // this GPU has tensor ops, and QW_NAX=0 turns them off
   double ram = 0, ws = 0;      // bytes: RAM, GPU working set (iogpu.wired_limit_mb, else about 75% of RAM)
 };
 struct PresetWeights {         // the model and the optional weights found

@@ -129,7 +129,8 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
       if (!maxctx || room) p.mtpw = mtpw;
     }
   }
-  if (!none && r.serve && (p.draft == "mtp" || p.draft == "dflash") && (!p.mtpw.empty() || w.mtp_builtin)) p.mtp_sampled = 1;
+  if (!none && r.serve && (p.draft == "mtp" || p.draft == "dflash") && (!p.mtpw.empty() || w.mtp_builtin))
+    p.mtp_sampled = r.mtp > 0 ? r.mtp : 1;
 
   // ---- kernels: row split and the parallel expert list (engine defaults) change no arithmetic. Every preset but
   // exact runs fast exact decoding (eryth's default since 0.2.2, --fast-exact); fastest is where a new exact lever
@@ -142,7 +143,8 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
   // fast-lossy sets its margin only where it was timed: 4-bit weights, 16-bit KV and the MTP head at the chain length
   // balanced uses on this chip. Elsewhere (8 bits, DFlash, prompt lookup, nothing that drafts) it decodes as balanced
   // does; --fast-accept still sets a margin there.
-  const bool timed = w.bits == 4 && p.kv == 16 && p.draft == "mtp" && p.k == (h.nax ? 2 : 1);
+  const bool head = !p.mtpw.empty() || w.mtp_builtin, nax_off = h.nax_off || (h.nax && r.nonax);  // M5 without tensor ops
+  const bool timed = w.bits == 4 && p.kv == 16 && p.draft == "mtp" && head && !nax_off && p.k == (m5 ? 2 : 1);
   p.accept = p.name == "fast-lossy" && timed ? FAST_LOSSY_ACCEPT : 0;
   if (r.accept >= 0) { p.accept = r.accept; p.accept_any = true; over("--fast-accept"); }
   // lossy only where a greedy pass drafts: the CLI's drafter (main() reports again once raw flags have picked one),
@@ -203,7 +205,7 @@ static PresetHost preset_host() {
     if (n >= 3 && isdigit(c.arch[n - 3]) && isdigit(c.arch[n - 2]))
       h.nax = (c.arch[n - 3] - '0') * 10 + (c.arch[n - 2] - '0') >= (c.arch[n - 1] == 'p' ? 18 : 17);
   }
-  if (const char* e = getenv("QW_NAX")) h.nax = atoi(e) == 1;
+  if (const char* e = getenv("QW_NAX")) { h.nax_off = h.nax && atoi(e) != 1; h.nax = atoi(e) == 1; }
   h.ram = (double)[NSProcessInfo processInfo].physicalMemory;
   h.ws = (double)MTLCreateSystemDefaultDevice().recommendedMaxWorkingSetSize;
   return h;
@@ -295,6 +297,8 @@ void preset_env(PresetReq& r) {
 // the settings main() and serve_main() both give the engine from the preset
 void preset_apply(Engine& e, const Preset& p) {
   e.fast_margin = p.accept;                      // greedy passes only; fast-lossy: 2 (LOSSY), every other preset 0
+  e.margin_mtp = p.accept > 0;                   // which drafters a request can use with it (Preset::margin)
+  e.margin_df = p.margin(0) > 0;
   if (p.df_adapt >= 0) e.df_adapt = p.df_adapt;  // fixed DFlash width with a margin (preset_resolve)
 }
 Preset preset_for(const std::string& model, const PresetReq& r) {
@@ -544,6 +548,29 @@ int selftest_presets() {
     ok("fast-lossy why: the gain per chip and length", has(a4.why_kernels, "+14.7% at 16K") &&
        has(a4.why_kernels, "not measured beyond 16K") && has(m44.why_kernels, "+13.3-13.4% at 16K") &&
        !has(m44.why_kernels, "near zero")); }
+  // tensor ops turned off on an M5 (--no-nax, QW_NAX=0): nobody timed that, with either chain length
+  for (int k : {-1, 1, 2}) for (bool env : {false, true}) {
+    PresetHost hh = m5; PresetReq q = req("fast-lossy"); q.mtp = k;
+    if (env) { hh.nax = false; hh.nax_off = true; } else q.nonax = true;
+    p = preset_resolve(hh, w4, q);
+    ok("M5 without tensor ops: no margin, no gain quoted", p.draft == "mtp" && p.accept == 0 && !p.lossy &&
+       has(p.why_kernels, "no margin here") && !has(p.why_kernels, "%")); }
+  // serve --mtp K (eryth server --mtp K): the settings are those of the requests, which all draft K tokens
+  for (const PresetHost& hh : {m4, m5}) for (int k : {1, 2, 3}) for (bool acc : {false, true}) {
+    PresetReq q = req("fast-lossy"); q.serve = true; q.mtp = k; q.dfdir = "off"; if (acc) q.accept = 2;
+    p = preset_resolve(hh, w4, q);
+    ok("serve --mtp K: lossy exactly when its requests get a margin", p.draft == "mtp" && p.k == k && p.mtp_sampled == k &&
+       p.lossy == (p.margin(k) > 0) && p.lossy == (acc || k == (hh.nax ? 2 : 1))); }
+  { PresetReq q = req("fast-lossy"); q.mtp = 2; p = preset_resolve(m5, d4, q);
+    ok("--mtp 2 without an MTP head: no margin", p.accept == 0 && !p.lossy); }
+  // the engine keeps a drafter's context independent of older requests only for the drafters that can get a margin
+  { PresetReq q = req("fast-lossy"); q.serve = true; q.mtpw = "/y"; q.dfdir = "/x";
+    Engine a, b, c;
+    preset_apply(a, preset_resolve(m5, w4, q));
+    q.accept = 2; preset_apply(b, preset_resolve(m5, w4, q));
+    preset_apply(c, preset_resolve(m5, w4, req("balanced")));
+    ok("preset_apply: fast-lossy's margin is for MTP drafts, --fast-accept's for both, balanced has none",
+       a.margin_mtp && !a.margin_df && b.margin_mtp && b.margin_df && !c.margin_mtp && !c.margin_df); }
   { PresetReq q = req("fast-lossy"); q.plain = true; p = preset_resolve(m5, w4, q);
     ok("fast-lossy --exact-plain: nothing drafts, not lossy", p.draft == "none" && !p.lossy && p.exact() && !has(preset_output_text(p), "LOSSY"));
     q = req("fast-lossy"); q.diag = true; p = preset_resolve(m5, w4, q); ok("fast-lossy diagnostic run: not lossy", !p.lossy);

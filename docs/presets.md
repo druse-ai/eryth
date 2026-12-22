@@ -40,9 +40,11 @@ drafter it decodes as `balanced`. Every other preset gives the plain greedy toke
   - **Same request, same output.** A margin keeps a near-miss only if it was drafted, so nothing may pick the drafts
     by timing or cache history. With a margin DFlash drafts its full width every round (its adaptive width follows
     GPU timing; at 8 bits, 16K, 2 of 3 streams were the same with it, `repeats_same_stream` in the data file), and
-    `--draft auto` is refused. Snapshots (the server's prompt cache) keep the DFlash drafter's context, and replies
-    DFlash did not draft (sampled, prompt lookup, MTP, undrafted) enter it too. The MTP head has no context for a
-    reply DFlash drafted, so where the live state holds one, MTP drafts are kept without the margin.
+    `--draft auto` is refused. Snapshots (the server's prompt cache) keep the DFlash drafter's context, and where
+    DFlash drafts can have a margin, replies DFlash did not draft (sampled, prompt lookup, MTP, undrafted) enter it
+    too. The MTP head's entry for the last token of a cached prefix is written by the batched prefill kernels, as in
+    one prefill of the whole prompt. The MTP head has no context for a reply DFlash drafted, so where the live state
+    holds one, MTP drafts are kept without the margin.
     `tools/lossy_repeat.py` checks this through the CLI and `eryth serve`. A reply reused by `--cache-generated` can
     still give other tokens than a fresh prefill of it, as without a margin ([server](server.md)).
   - **Reported.** Rows, `info` and `/props` have `settings.lossy` (true where something drafts with a margin) and
@@ -124,8 +126,10 @@ CONFIGS="balanced fast-lossy=QW_DFADAPT=1,--preset,fast-lossy,--fast-accept,2" \
   (`--fast-head 1`) ties on the M5 Max (-0.2%) and is 0.7-1.4% slower on the M4s. The rule: an extra joins the
   preset only if it is faster at every length on every Mac, with ranges that do not overlap `fast-lossy`'s, and
   agrees on at least as many tokens. Neither passes.
-- **Default unchanged.** On the M4 Pro (4-bit) and the M5 Max (8-bit) the default preset's 256 tokens and its
-  64-row top-5 logit dump are byte-identical to the build before `fast-lossy`, at 2K and 16K.
+- **Default unchanged.** On the M5 Max with 4-bit weights the default preset's 256 tokens and its 64-row top-5 logit
+  dump are byte-identical to the build before `fast-lossy`, at 2K and 16K (`tools/bench/fast_lossy.sh identity`).
+  The data file has the same result for the M4 Pro (4-bit) and the M5 Max (8-bit), measured on an earlier build of
+  the preset.
 - **Method.** mlx-community weights, 4-bit 8f55c01 and 8-bit b53e4e4, the drafters `balanced` picks (4-bit: the MTP
   head, 1 draft on M4, a chain of 2 on M5; 8-bit: DFlash, up to 3 drafts); `eryth-prompts-v1` 2K and 16K, context the
   prompt length plus 1,024, warm-up 1,024; every row through `tools/rowguard.py` in the GPU lock, contended rows

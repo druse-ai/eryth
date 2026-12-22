@@ -132,11 +132,12 @@ struct Engine {
   int df_from = INT_MAX;         // capture: target rows at positions >= df_from go to df_dst row (pos - df_from)
   id<MTLBuffer> df_dst;
   int df_k = 0;                  // drafts per round in live generation (0: off)
-  // A margin (fast_margin) keeps a near-miss because it was drafted, so the drafter's context decides the output. With
-  // one, the loops that do not draft with DFlash enter the rows they generate into its KV ring too: those slots would
-  // otherwise hold what an older request left there. Without a margin drafts cannot change the output, and these loops
-  // capture nothing. live_generate starts it (df_from); df_gen_pass goes before each pass of rows at position p, and
-  // enters the captured rows when the pass would not fit next to them; df_gen_end enters the rest, up to end_pos.
+  // A margin (fast_margin) keeps a near-miss because it was drafted, so the drafter's context decides the output. When
+  // DFlash requests can have one (margin_df), the loops that do not draft with DFlash enter the rows they generate into
+  // its KV ring too: those slots would otherwise hold what an older request left there. Without a margin DFlash drafts
+  // cannot change the output, and these loops capture nothing. live_generate starts it (df_from); df_gen_pass goes
+  // before each pass of rows at position p, and enters the captured rows when the pass would not fit next to them;
+  // df_gen_end enters the rest, up to end_pos.
   static const int DF_PEND = 64;  // captured rows waiting for entry, at most (the smallest window df_config takes)
   void df_gen_pass(id<MTLCommandBuffer> cb, int p, int rows);
   void df_gen_end(int end_pos);
@@ -456,6 +457,7 @@ struct Engine {
   // normalizer, so a log-prob margin)
   int fast_vp = getenv("QW_FASTVP") ? atoi(getenv("QW_FASTVP")) : 0;
   double fast_margin = 0.0;
+  bool margin_mtp = false, margin_df = false;  // a request may draft with MTP / DFlash and a margin (preset_apply)
   int fast_relaxed = 0;  // drafts kept that were not the verify row's argmax
   double fast_slope = getenv("QW_FASTSLOPE") ? atof(getenv("QW_FASTSLOPE")) : 0.12;
   // near-tie guard (QW_FASTGUARD = tau in logits, 0 = off): a fast-verified row whose top-2 logit gap is below tau may
@@ -476,6 +478,11 @@ struct Engine {
   // MTP entries of a prefill chunk, batched like the chunk: row t pairs the target state at pos0+t (pH) with token
   // pos0+t+1. The prompt's last row waits in hkeep for the token after it.
   void encode_prefill_mtp(int C, int pos0, int next_tok);
+  // The entry of the last token before a batched prefill (hkeep row 0, position pos), whose next token, tok, starts it.
+  // mtp_flush_pending writes it with the decode kernels, which do not give the batched ones' bits. That cannot change
+  // exact output, but with a margin the drafts would depend on where a cached prefix ends. So when requests can draft
+  // with MTP and a margin, the batched kernels write it, as in one prefill of the whole prompt.
+  void mtp_flush_batched(int tok, int pos);
   int prefill_batched(const std::vector<int>& toks, int pos0);
 
   // ------------------------------------------------------------ prefill: batched, or chunks of 8 (then 4,2,1), one CB

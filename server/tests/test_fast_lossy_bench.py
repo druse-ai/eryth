@@ -1,4 +1,4 @@
-"""tools/bench/fast_lossy.sh's own checks, on a made-up engine (no GPU, no weights): `grid` and `quality` fail when a
+"""tools/bench/fast_lossy.sh's own checks, on a made-up engine (no GPU, no weights): `grid`, `quality` and `energy` fail when a
 config that asks for a relaxed acceptance margin gives a row that is not lossy (it would compare balanced with itself),
 and `repeat` runs a prompt that wraps the DFlash drafter's 2,048-slot KV ring."""
 
@@ -64,7 +64,15 @@ class TestFastLossyBench(unittest.TestCase):
     def test_grid_fails_on_a_row_that_is_not_lossy(self):
         rc, out = self.bench("refs", "grid", lossy=False)
         self.assertEqual(rc, 1, out)
-        self.assertIn("grid fast-lossy 2048: the row is not lossy", out)
+        self.assertIn("grid fast-lossy-2048-r1: the row is not lossy", out)
+
+    def test_energy_fails_on_a_row_that_is_not_lossy(self):
+        rc, out = self.bench("energy")
+        self.assertEqual(rc, 0, out)
+        shutil.rmtree(self.root / "out")
+        rc, out = self.bench("energy", lossy=False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("energy fast-lossy-energy-r1: the row is not lossy", out)
 
     def test_quality_fails_without_a_lossy_row(self):
         self.assertEqual(self.bench("refs", "grid")[0], 0)

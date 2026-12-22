@@ -88,6 +88,10 @@ int serve_main(int argc, char** argv) {
     else if (a == "--nsg") nsg = atoi(nx().c_str());
     else if (a == "--kv") rq.kv = atoi(nx().c_str());
     else if (a == "--fast-accept") rq.accept = preset_accept(nx().c_str(), "--fast-accept");
+    else if (a == "--mtp") {
+      rq.mtp = atoi(nx().c_str());
+      if (rq.mtp < 0 || rq.mtp > 3) die("--mtp K: 0 (no drafts) to 3");
+    }
     else if (a == "--mtp-weights") rq.mtpw = nx();
     else if (a == "--dflash") rq.dfdir = nx();
     else if (a == "--no-nax") nonax = true;
@@ -103,7 +107,7 @@ int serve_main(int argc, char** argv) {
   if (model.empty()) die("usage: eryth serve --model DIR [--preset fastest|balanced|fast-lossy|max-context|exact|none] [--ctx N|auto] [--nsg N]\n"
                          "  [--kv 8|16] [--fast-accept M] (fast-lossy: relaxed acceptance of greedy drafts, M = 2, LOSSY, at 4 bits with\n"
                          "  the MTP head; elsewhere it is balanced. M above 0 is LOSSY wherever a request drafts)\n"
-                           "  [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests]\n"
+                           "  [--mtp K] [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests]\n"
                            "  [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
   g_status = status_wanted(logreq >= 0 ? logreq : quiet ? 0 : -1, getenv("ERYTH_LOG"), isatty(2));
   rq.nonax = nonax; rq.plain = plain;
@@ -131,7 +135,7 @@ int serve_main(int argc, char** argv) {
   // sampled: MTP unless JSON uses DFlash). Without presets, MTP for both, 2 per pass at 4 bits on M5, else 1.
   int mtp_g = 0, df_g = 0, mtp_s = 0;
   if (ps.on()) { mtp_g = ps.draft == "mtp" ? ps.k : 0; df_g = ps.draft == "dflash" ? ps.k : 0; mtp_s = ps.mtp_sampled; }
-  else mtp_g = mtp_s = plain ? 0 : e.bits < 8 && e.nax ? 2 : 1;
+  else mtp_g = mtp_s = rq.mtp >= 0 ? rq.mtp : plain ? 0 : e.bits < 8 && e.nax ? 2 : 1;
   if (!e.has_mtp) mtp_g = mtp_s = 0;
   if (!e.has_df) df_g = 0;
   preset_log(ps, e.maxctx);

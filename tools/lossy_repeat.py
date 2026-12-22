@@ -3,7 +3,7 @@
 GPU work: run it inside the GPU lock (`lockf -k ~/.cache/gpu.lock tools/lossy_repeat.py ...`). Stdlib only.
 
   lossy_repeat.py --model DIR --ids FILE [--exe build/eryth] [--preset fast-lossy] [--reps 3] [--gen 256]
-                  [--ctx N] [--skip-cli] [--skip-serve] [--skip-history] [-- EXTRA ENGINE ARGS]
+                  [--ctx N] [--skip-cli] [--skip-serve] [--skip-history] [--skip-split] [-- EXTRA ENGINE ARGS]
 
 CLI: REPS runs of `eryth --preset P --gen G`, each its own process; every stream must equal the first.
 serve: one `eryth serve --preset P` process: prefill the prompt, snapshot it, then REPS greedy generates with the
@@ -13,9 +13,13 @@ history: in the same serve process, a conversation whose first reply stays in th
 --cache-generated` keeps it), then a temperature-0 reply; once after each of two older requests. For every way to
 decode the first reply (sampled, prompt lookup, undrafted, each drafter loaded) and every drafter loaded for the last
 one, the last reply must not depend on the older request. No drafter loaded is an error.
-It needs a prompt file of at least 3,600 tokens (the older requests are cut from it).
 margin (fast-lossy without --fast-accept): a request with another MTP chain length than the preset's, which nobody
 timed, decodes as `"draft": "none"` does.
+split: in the same serve process, a prompt prefilled in one call against the same prompt continued from a snapshot of
+its first part, with another reply generated in between (as `eryth server` reuses the previous prompt), both through
+the batched path. For every drafter loaded, 48 prompts cut 1, 2 and 9 tokens before their end give the same tokens
+and the same drafts offered and kept at each position.
+history and split need a prompt file of at least 3,600 tokens (their prompts are cut from it).
 Each row and `info` must report the preset asked for. The environment passes through,
 so `QW_DFADAPT=1` (DFlash's adaptive width with a margin) is the control that can differ. With `--preset fast-lossy`
 the rows must be lossy: at 8 bits, or where `balanced` drafts with DFlash, the preset sets no margin, so add
@@ -73,16 +77,51 @@ def first_diff(x, y):
     return next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
 
 
+def loaded_drafters(info):
+    """a greedy generate per drafter the engine has loaded; MTP at the preset's chain length"""
+    st = info.get("settings") or {}
+    out = {}
+    if info.get("dflash"):
+        out["dflash"] = dict(cmd="generate", temperature=0, dflash=3)
+    if info.get("mtp"):
+        out["mtp"] = dict(cmd="generate", temperature=0, mtp=st.get("draft_max") if st.get("draft") == "mtp" else 1)
+    return out
+
+
+SPLIT_N, SPLIT_LEN, SPLIT_CUTS, SPLIT_GEN = 48, 320, (1, 2, 9), 24
+
+
+def split_runs(e, info, prompt):
+    out = []
+    step = (len(prompt) - SPLIT_LEN) // SPLIT_N
+    for name, req in loaded_drafters(info).items():
+        diff = []
+        for i in range(SPLIT_N):
+            p = prompt[i * step:i * step + SPLIT_LEN]
+            e(cmd="reset")
+            e(cmd="prefill", ids=p, path="batched")
+            whole = e(max_tokens=SPLIT_GEN, **req)
+            for cut in SPLIT_CUTS:
+                e(cmd="reset")
+                e(cmd="prefill", ids=p[:-cut], path="batched")
+                e(cmd="snapshot", name="split")
+                e(max_tokens=4, **req)
+                e(cmd="restore", name="split")
+                e(cmd="prefill", ids=p[-cut:], path="batched")
+                r = e(max_tokens=SPLIT_GEN, **req)
+                if any(r[k] != whole[k] for k in ("ids", "drafted_at", "accepted_at")):
+                    diff.append({"prompt": i, "cut": cut, "ids_same": r["ids"] == whole["ids"],
+                                 "first_diff": first_diff(r["ids"], whole["ids"]),
+                                 "accepted_at": [whole["accepted_at"], r["accepted_at"]]})
+        out.append({"drafter": name, "drafted": whole.get("draft"), "pairs": SPLIT_N * len(SPLIT_CUTS), "differ": diff})
+    return out
+
+
 def history_runs(e, info, prompt, gen):
     base, follow = prompt[:600], prompt[600:632]
     older = [prompt[-2800:-1400], prompt[-1400:]]
     greedy = dict(cmd="generate", temperature=0)
-    st = info.get("settings") or {}
-    drafters = {}
-    if info.get("dflash"):
-        drafters["dflash"] = dict(greedy, dflash=3)
-    if info.get("mtp"):
-        drafters["mtp"] = dict(greedy, mtp=st.get("draft_max") if st.get("draft") == "mtp" else 1)
+    drafters = loaded_drafters(info)
     first = {"sampled": dict(cmd="generate", temperature=0.8, seed=7), "lookup": dict(greedy, spec=3),
              "undrafted": dict(greedy, draft="none"), **drafters}
     out = []
@@ -128,8 +167,9 @@ def serve_runs(a, extra, prompt):
             e(cmd="prefill", ids=prompt)
             own.append(e(cmd="generate", max_tokens=a.gen, temperature=0, **req)["ids"])
     hist = None if a.skip_history else history_runs(e, info, prompt, a.gen)
+    split = None if a.skip_split else split_runs(e, info, prompt)
     e.close()
-    return info, out, hist, own
+    return info, out, hist, own, split
 
 
 def main():
@@ -147,12 +187,14 @@ def main():
     ap.add_argument("--skip-cli", action="store_true")
     ap.add_argument("--skip-serve", action="store_true", help="no serve process: no repeats there, no history")
     ap.add_argument("--skip-history", action="store_true")
+    ap.add_argument("--skip-split", action="store_true")
     a = ap.parse_args(argv)
     if a.reps < 2:
         ap.error("--reps must be at least 2")
     prompt = [int(x) for x in open(a.ids).read().replace(",", " ").split()]
-    if not (a.skip_serve or a.skip_history) and len(prompt) < HISTORY_TOKENS:
-        ap.error(f"{a.ids}: {len(prompt)} tokens; the history check needs {HISTORY_TOKENS} (or --skip-history)")
+    if not (a.skip_serve or a.skip_history and a.skip_split) and len(prompt) < HISTORY_TOKENS:
+        ap.error(f"{a.ids}: {len(prompt)} tokens; the history and split checks need {HISTORY_TOKENS} "
+                 "(or --skip-history --skip-split)")
     if a.skip_cli and a.skip_serve:
         ap.error("--skip-cli and --skip-serve leave nothing to check")
     a.ctx = a.ctx or len(prompt) + a.gen + 1024
@@ -177,7 +219,7 @@ def main():
             ok = False
             res["error"] = "fast-lossy set no margin here (8 bits, or DFlash): add -- --fast-accept 2"
     if not a.skip_serve:
-        info, s, hist, own = serve_runs(a, extra, prompt)
+        info, s, hist, own, split = serve_runs(a, extra, prompt)
         res["serve"] = {"same": [r["ids"] == s[0]["ids"] for r in s], "tokens": len(s[0]["ids"]),
                         "draft": s[0].get("draft"), "lossy": (info.get("settings") or {}).get("lossy"),
                         "info_preset": info.get("preset"),
@@ -191,6 +233,9 @@ def main():
         if hist is not None:
             res["history"] = hist
             ok &= bool(hist) and all(h["first_same"] and h["same"] for h in hist)
+        if split is not None:
+            res["split"] = split
+            ok &= bool(split) and not any(d["differ"] for d in split)
     res["ok"] = bool(ok)
     print(json.dumps(res))
     sys.exit(0 if ok else 1)

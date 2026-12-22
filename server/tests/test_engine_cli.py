@@ -505,12 +505,16 @@ class TestPresets(unittest.TestCase):
                                        (m4, ("--preset", "fast-lossy"), {}, ", LOSSY: relaxed acceptance 2)"),
                                        (m4, ("--preset", "fast-lossy", "--fast-accept", "0"), {}, "kv 16)"),
                                        (m4, ("--preset", "fast-lossy", "--mtp-weights", "off"), {}, "kv 16)"),
+                                       (m4, ("--preset", "fast-lossy", "--mtp", "3"), {}, "kv 16)"),
                                        (none, ("--preset", "fast-lossy"), {}, "kv 16)"),
                                        (none, (), {"QW_FASTACC": "0.5"}, ", LOSSY: relaxed acceptance 0.5)")):
             r = run("serve", "--model", model, *args, env={**self.env, "ERYTH_LOG": "1", **env})
             self.assertNotEqual(r.returncode, 0, r)
             line = next(l for l in r.stderr.splitlines() if f"] loading {model}" in l)
             self.assertTrue(line.endswith(want), (args, env, line))
+        r = run("serve", "--model", m4, "--mtp", "4", env=self.env)
+        self.assertEqual(r.returncode, 1, r)
+        self.assertIn("--mtp K: 0 (no drafts) to 3", r.stderr)
         r = run("--model", "/nonexistent", "--ids", "/nonexistent", "--preset", "fast-lossy", "--fast-accept", "2",
                 "--draft", "auto")
         self.assertEqual(r.returncode, 1, r)

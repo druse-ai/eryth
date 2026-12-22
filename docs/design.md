@@ -100,25 +100,25 @@ with 8-bit main weights), so it runs on the decode matvec kernels.
 
 ### Default drafting (fast exact mode)
 
-By default eryth drafts whenever it has drafter weights; `--exact-plain` turns drafting off. `--preset` (default
-`balanced`) applies the rule below and also sets the KV width and context ([presets](presets.md)).
+eryth drafts whenever it has drafter weights, unless `--exact-plain` is given. `--preset` (default `balanced`) applies the rule below and also sets the KV width and context ([presets](presets.md)).
 
 - **Lookup.** `--mtp-weights FILE` and `--dflash DIR`, else the model dir, then `~/.cache/eryth` (`$ERYTH_CACHE`).
   Only what the rule uses is loaded. `eryth drafters --model DIR --list` prints what the lookup finds.
 - **`eryth drafters --model DIR [--with-dflash]`** builds them with no Python: the MTP tensors of
   `Qwen/Qwen4-35B-A3B` (revision c93e56b8) quantized like `tools/mtp_extract.py`, and the DFlash 2 files at revision
   162f0a55, each checked by SHA-256 before it gets its final name. It fetches over https from huggingface.co and its
-  CDN only, caps every reply, and checks each header first (`eryth selftest-drafters` tests this).
+  CDN only, caps every reply and checks each header (`eryth selftest-drafters`).
 - **The rule** (no `--mtp K`, `--df K` or `--draft auto`) is the `balanced` table in [presets](presets.md#rules):
   DFlash at 8 bits; at 4 bits MTP, a chain of 2 on GPUs with tensor ops (M5 and later), else 1 (verify rows cost
-  more there); a found DFlash drafter alone with a 4-bit model on a GPU without tensor ops decodes plainly.
-  `--draft auto` instead probes both for 24 rounds and keeps the faster; the probe costs a few percent. CLI rows
+  more there); a DFlash drafter alone at 4 bits on a GPU without tensor ops decodes plainly.
+  `--draft auto` probes both for 24 rounds and keeps the faster (the probe costs a few percent). CLI rows
   record `draft_choice`.
 - **Serve mode** drafts in every `generate` that names no drafter: greedy ones with the preset's drafter
   (`info.mtp_default` or `dflash_default`), sampled ones with the MTP head. `"draft": "none"` or `"mtp": 0` decodes
   plainly.
 - **Diagnostic runs** (`--dump-logits`, `--profile`, `--verify-bench`, `--tf` and the like) look up no drafters.
-  `--dump-logits` decodes plainly even with drafter weights given and refuses drafting flags and other diagnostics.
+  `--dump-logits` decodes plainly even with drafter weights given. It refuses `--mtp K`, `--df K`, `--draft auto`,
+  `--profile`, `--verify-bench` and `--tf`; `--spec N` (prompt lookup) and `--dump-layers` run with it.
 
 Two levers change no arithmetic and are on in every mode: **row split** (`QW_RSPLIT`) runs `hc_pre`, `hc_post` and
 `out_inject` of an nt-row pass as nt threadgroup rows of the 1-row kernel, which makes verify passes 5-10% cheaper;

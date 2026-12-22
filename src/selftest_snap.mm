@@ -57,6 +57,8 @@ static std::function<void(const CpuCall&)> g_kernel;  // runs a dispatch
 }
 - (id)blitCommandEncoder { return self; }
 - (id)computeCommandEncoder { _call = CpuCall(); return self; }
+- (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)t { return [self computeCommandEncoder]; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s {}
 - (void)endEncoding {}
 - (void)useResources:(const __unsafe_unretained id*)r count:(NSUInteger)n usage:(NSUInteger)u {}
 - (void)copyFromBuffer:(CpuBuffer*)s sourceOffset:(NSUInteger)so toBuffer:(CpuBuffer*)d destinationOffset:(NSUInteger)o size:(NSUInteger)n {
@@ -98,7 +100,8 @@ static std::function<void(const CpuCall&)> g_kernel;  // runs a dispatch
 // ------------------------------------------------------------------ the toy model
 // A row of any activation buffer starts with a Mark: its position, its token and a hash of all it was computed from.
 // The attention kernels hash every KV entry up to the row, the drafter's every KV ring slot in its window, so a stale
-// entry anywhere changes the tokens that follow. Kernels without a case here do nothing.
+// entry anywhere changes the tokens that follow. The batched prefill's kernels add BATCHED to a row's hash: like the
+// real ones, they do not give the decode kernels' bits. Kernels without a case here do nothing.
 struct Mark { int32_t pos, tok; uint64_t h; };
 static uint64_t mix(uint64_t a, uint64_t b) { return splitmix64(a * 31 + b); }
 
@@ -106,6 +109,10 @@ struct Toy {
   const Engine& e;
   uint64_t ring = 0;               // hash of what the drafter's attention read in this drafting pass
   int captured = 0, entered = 0;   // rows captured for the drafter and entered into its ring
+  int mtp_decode = 0, mtp_batched = 0;  // rows the MTP block ran in the decode kernels and in the batched ones
+  static const uint64_t BATCHED = 4096;
+  int chunk0 = 0;                  // batched attention: the chunk's first position, and what each of its rows read
+  std::vector<uint64_t> read = {};
 
   static Mark get(const CpuCall& c, int i, size_t off) { Mark m; memcpy(&m, c.at(i, off, sizeof m), sizeof m); return m; }
   static void put(const CpuCall& c, int i, size_t off, const Mark& m) { memcpy(c.at(i, off, sizeof m), &m, sizeof m); }
@@ -116,7 +123,47 @@ struct Toy {
     auto is = [&](const char* p) { return c.k.compare(0, strlen(p), p) == 0; };
     const size_t us = c.k.find_last_of('_');
     const int nt = us == std::string::npos ? 0 : atoi(c.k.c_str() + us + 1) * (int)c.grid.height;  // _NT, split in rows
-    if (is("embed_")) {
+    if (is("embed_4096")) {
+      const StepP p = c.arg<StepP>(7);
+      for (int r = 0; r < p.nt; ++r) {
+        int t; memcpy(&t, c.at(3, (size_t)r * 4, 4), 4);
+        put(c, 6, r * hcd, Mark{p.pos0 + r, t, mix(p.pos0 + r, t)});
+      }
+    } else if (is("hc_comb_p")) {
+      for (size_t r = 0; r < c.grid.width / S.HID; ++r) {
+        Mark m = get(c, 1, r * hcd);
+        m.h = mix(m.h, BATCHED);
+        put(c, 4, r * hid, m);
+      }
+    } else if (is("attn_prep_0")) {  // the k and v matmuls before it are not run: k is the row they read
+      const StepP p = c.arg<StepP>(15);
+      chunk0 = p.pos0;
+      read.assign(p.nt, 0);
+      for (int r = 0; r < p.nt; ++r) {
+        Mark m; memcpy(&m, (const uint8_t*)e.pMixed.contents + r * hid, sizeof m);
+        put(c, 10, (size_t)(p.pos0 + r) * e.krow, m);
+      }
+    } else if (is("attn_mma_p")) {
+      const StepP p = c.arg<StepP>(6);
+      for (int r = 0; r < p.nt; ++r) {
+        uint64_t h = BATCHED;
+        for (int q = 0; q <= p.pos0 + r; ++q) h = mix(h, get(c, 1, (size_t)q * e.krow).h);
+        read.at(p.pos0 + r - chunk0) = h;
+      }
+    } else if (is("inj_p")) {
+      for (size_t r = 0; r < read.size(); ++r) {
+        Mark m = get(c, 1, r * hcd);
+        m.h = mix(m.h, read[r]);
+        put(c, 1, r * hcd, m);
+      }
+      read.clear();
+    } else if (is("mtp_comb_p")) {
+      mtp_batched += (int)(c.grid.width / S.HCD);
+      for (size_t r = 0; r < c.grid.width / S.HCD; ++r) {
+        Mark m; memcpy(&m, (const uint8_t*)e.pEmb.contents + r * hid, sizeof m);
+        put(c, 2, r * hcd, m);
+      }
+    } else if (is("embed_")) {
       const StepP p = c.arg<StepP>(7);
       for (int r = 0; r < nt; ++r) {
         int t; memcpy(&t, c.at(p.chain ? 4 : 3, (size_t)r * 4, 4), 4);
@@ -172,6 +219,7 @@ struct Toy {
         put(c, 7, r * hid, Mark{m.pos + 1, t, mix(m.h, t)});
       }
     } else if (is("mtp_fuse_")) {
+      mtp_decode += nt;
       for (int r = 0; r < nt; ++r) put(c, 8, r * hcd, get(c, 0, r * hid));
     } else if (is("df_copy2d")) {
       const Engine::DFP p = c.arg<Engine::DFP>(2);
@@ -251,7 +299,9 @@ int selftest_snap() {
   struct Case { const char* name; int W, n, dfn; };
   const Case cases[] = {{"ring wrapped (prompt 400, window 64)", 64, 400, 400},
                         {"ring not full (prompt 5, window 64)", 64, 5, 5},
-                        {"drafter context behind the live state (df_n 77, n 80)", 64, 80, 77}};
+                        {"drafter context behind the live state (df_n 77, n 80)", 64, 80, 77},
+                        {"ring not full, drafter context behind (df_n 20, n 30)", 64, 30, 20},
+                        {"ring not full, drafter context ahead (df_n 30, n 20)", 64, 20, 30}};
   for (const Case& c : cases) {
     const std::unique_ptr<Engine> p = cpu_engine(c.W);
     Engine& e = *p;
@@ -304,7 +354,15 @@ int selftest_snap() {
     const size_t old = (size_t)e.nlin * e.state_bytes() + (size_t)e.nlin * (e.S.CONVK - 1) * e.S.CONVD * 2 + e.pconv_bytes() + e.S.HCD * 2;
     e.has_df = false;
     ok("no drafter: no ring in a snapshot", e.rec_bytes(64) == old && e.df_snap_slots() == 0);
-    e.has_df = true; e.df_W = 2048; e.n_tokens = 16384; e.df_n = 16384;
+    e.has_df = true;
+    struct Slots { int n, dfn, want; };
+    bool count = true;
+    for (const Slots& x : {Slots{0, 0, 0}, {5, 5, 5}, {30, 20, 30}, {20, 30, 30}, {63, 63, 63}, {64, 64, 64}, {65, 65, 64}, {400, 397, 64}}) {
+      e.n_tokens = x.n; e.df_n = x.dfn;
+      count = count && e.df_snap_slots() == x.want;
+    }
+    ok("a snapshot keeps the ring slots of every position held, and no others", count);
+    e.df_W = 2048; e.n_tokens = 16384; e.df_n = 16384;
     ok("16K context: the whole ring, 10,485,760 bytes", e.df_snap_slots() == 2048 && e.rec_bytes(2048) - e.rec_bytes(0) == 10485760);
   }
 
@@ -312,13 +370,14 @@ int selftest_snap() {
   // greedy reply with a margin. An older request ran before it, or none did: the same tokens, whatever drafted the
   // first reply. The toy's drafts always pass the margin, so a drafter that reads one stale entry changes the output.
   struct Draft { const char* name; float temp; int spec, mtp, df; };
-  const Draft dflash{"DFlash", 0, 0, 0, 3}, mtp2{"MTP", 0, 0, 2, 0};
+  const Draft dflash{"DFlash", 0, 0, 0, 3}, mtp2{"MTP", 0, 0, 2, 0}, mtp1{"MTP, 1 draft", 0, 0, 1, 0};
   const Draft firsts[] = {{"sampled", 0.8f, 0, 0, 0}, {"sampled, MTP drafts", 0.8f, 0, 1, 0}, {"prompt lookup", 0, 3, 0, 0},
-                          mtp2, {"undrafted", 0, 0, 0, 0}, dflash};
+                          mtp2, mtp1, {"undrafted", 0, 0, 0, 0}, dflash};
   const std::unique_ptr<Engine> pe = cpu_engine(64);
   Engine& e = *pe;
   Toy toy{e};
   g_kernel = [&](const CpuCall& c) { toy.run(c); };
+  auto margin = [&](double m) { e.fast_margin = m; e.margin_mtp = e.margin_df = m > 0; };
   auto prompt = [](int n, uint64_t seed) { std::vector<int> v(n); for (int i = 0; i < n; ++i) v[i] = (int)(mix(seed, i) % 16); return v; };
   auto gen = [&](const Draft& d, int n) {
     Engine::SampleP sp; sp.temperature = d.temp; sp.seed = 5;
@@ -334,11 +393,12 @@ int selftest_snap() {
   };
   for (const Draft& second : {dflash, mtp2})
     for (const Draft& first : firsts)
-      for (int n1 : {9, 30, 100}) {  // within the window; more rows than wait for entry at once, so past the window
+      // within the window; 65: the last token is fed alone next to 64 waiting rows; more rows than wait at once
+      for (int n1 : {9, 30, 65, 100}) {
         std::vector<int> want1, want2, plain, fresh;
         bool same = true;
         for (int k = 0; k < 3; ++k) {
-          e.fast_margin = 2;
+          margin(2);
           older(k);
           e.live_prefill(prompt(20, 1));
           const std::vector<int> r1 = gen(first, n1);
@@ -352,7 +412,7 @@ int selftest_snap() {
           if (!k) {
             want1 = r1; want2 = r2;
             older(2); e.live_prefill(toks); fresh = gen(second, 40);
-            e.fast_margin = 0; older(0); e.live_prefill(toks); plain = gen({"plain", 0, 0, 0, 0}, 40);
+            margin(0); older(0); e.live_prefill(toks); plain = gen({"plain", 0, 0, 0, 0}, 40);
           }
           same = same && r1 == want1 && r2 == want2;
         }
@@ -364,7 +424,7 @@ int selftest_snap() {
            gap ? want2 == plain : want2 == fresh && want2 != plain);
       }
   // a reply that ends at a stop token, continued with no prefill between: the context ends with the reply
-  e.fast_margin = 2;
+  margin(2);
   for (const Draft& first : firsts) {
     bool same = true;
     int stops = 0;
@@ -380,14 +440,44 @@ int selftest_snap() {
     }
     ok(std::string(first.name) + " reply ended by a stop token, then DFlash: as after a prefill of the same tokens", same && stops);
   }
-  // without a margin (every default) those loops capture and enter nothing for the drafter, and the output is plain greedy
-  e.fast_margin = 0;
-  for (const Draft& first : firsts) {
-    if (first.df) continue;
+  // without a margin (every default) those loops capture and enter nothing for the drafter
+  // (nor with one that DFlash requests do not get: the fast-lossy preset's, for MTP drafts)
+  for (bool mtp_only : {false, true})
+    for (const Draft& first : firsts) {
+      if (first.df) continue;
+      margin(mtp_only ? 2 : 0); e.margin_df = false;
+      older(0); e.live_prefill(prompt(20, 1));
+      toy.captured = toy.entered = 0;
+      gen(first, 30);
+      ok(std::string(first.name) + (mtp_only ? " reply with a margin for MTP drafts only" : " reply without a margin") +
+         ": nothing captured or entered for the drafter", !toy.captured && !toy.entered);
+    }
+
+  // The prompt cache (eryth server): a prompt continued from a snapshot of its first part, both parts through the batched
+  // path, gives what the prompt in one call gives. The MTP entry of the first part's last token waits for the token
+  // after it, so it is written when the second part arrives: with a margin by the batched kernels, as in one call.
+  // Without a margin it cannot change the output, and the decode kernels write it.
+  e.prefill_mode = 2;
+  for (const Draft& d : {mtp2, mtp1, dflash}) {
+    bool same = true;
+    margin(2);
+    for (int cut : {1, 5, 40}) {
+      const std::vector<int> all = prompt(90, 11), a(all.begin(), all.end() - cut), b(all.end() - cut, all.end());
+      older(1); e.live_prefill(all);
+      const std::vector<int> whole = gen(d, 40);
+      older(2); e.live_prefill(a); e.take_snapshot("c"); gen(d, 20); e.restore_snapshot(*e.find_snap("c")); e.drop_snap("c");
+      e.live_prefill(b);
+      same = same && gen(d, 40) == whole && whole.size() == 40;
+    }
+    ok(std::string("a prompt continued from a snapshot, then ") + d.name + ": as after one prefill", same);
+  }
+  for (bool m : {false, true}) {
+    margin(m ? 2 : 0);
     older(0); e.live_prefill(prompt(20, 1));
-    toy.captured = toy.entered = 0;
-    gen(first, 30);
-    ok(std::string(first.name) + " reply without a margin: nothing captured or entered for the drafter", !toy.captured && !toy.entered);
+    toy.mtp_decode = toy.mtp_batched = 0;
+    e.live_prefill(prompt(6, 2));  // enters positions 19 to 24
+    ok(m ? "with a margin the batched kernels write the waiting MTP entry" : "without a margin the decode kernels write the waiting MTP entry",
+       m ? toy.mtp_decode == 0 && toy.mtp_batched == 6 : toy.mtp_decode == 1 && toy.mtp_batched == 5);
   }
   g_kernel = nullptr;
   printf("selftest-snap: %s\n", fail ? "FAILED" : "ok");

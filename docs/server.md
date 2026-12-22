@@ -123,7 +123,8 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
 - **Draft flags** replace the preset's choice for every request: `--mtp K` (1-3; the preset finds the head, or
   `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly
   (Qwen4; Muse Glimmer's prompt lookup is part of its DFlash drafting, and it refuses both). The two are exclusive.
-  `--mtp K` without an MTP head is an error at startup.
+  `--mtp K` without an MTP head is an error at startup. The engine gets `--mtp K` too, so `settings` in `/props`
+  describes the drafts requests get: `fast-lossy` with a chain length it was not timed with is not lossy.
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed). One that does not come up again is tried again after 1 s, 2 s and so on up to every
   minute; until then requests get 503.

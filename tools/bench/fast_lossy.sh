@@ -12,7 +12,8 @@
 #             decoding picks the config's token (top1_eq_tf); every repeat's stream must equal the first, and a
 #             config that asks for a margin needs grid's row of that stream, lossy
 #   energy    REPS x CONFIGS rows of a long decode (the 2K prompt, --gen EGEN), order rotated: tokens per joule of the
-#             whole row (load, warm-up, prefill, decode) from SMC system power, tag TAG/CONFIG-energy-rREP
+#             whole row (load, warm-up, prefill, decode) from SMC system power, tag TAG/CONFIG-energy-rREP; rows must
+#             be lossy as in grid
 #   repeat    tools/lossy_repeat.py inside the GPU lock, per config with a --preset (its other flags passed on): CLI
 #             and serve greedy streams identical across REPEAT_N runs, and independent of older requests, one JSON
 #             line each in repeat.jsonl. It runs the shortest of LENGTHS from 4096 on: a prompt that wraps the DFlash
@@ -84,6 +85,12 @@ run1() {  # run1 OUT CMD...: one unbenchmarked GPU run inside the lock; stdout t
   ${LOCKS[@]+"${LOCKS[@]}"} "$@" > "$o.json" 2> "$o.err" < /dev/null
 }
 
+margin_held() {  # margin_held STEP LABEL, after cfg: 1, and a failure, when the config asks for a margin and its row is not lossy
+  wants_margin || return 0
+  lossy_row "$2"  # no row (2): reported at the end
+  [[ $? != 1 ]] || { bad "$1 $2: the row is not lossy, so it times balanced; $1 stopped (8 bits: --fast-accept 2)"; return 1; }
+}
+
 identity() {
   [[ -n $OLD ]] || { log "identity: no OLD build given"; bad "identity not run"; return; }
   for d in $LENGTHS; do
@@ -128,10 +135,7 @@ grid() {
         EVIDENCE=$S row "$(cname "$c")-$d-r$rep" env ${CENV[@]+"${CENV[@]}"} "$E" --model "$MODEL" \
           --ids "$PROMPTS/ids_$d.txt" --gen 256 --ctx "$((d + 1024))" --warmup 1024 --quiet --results - --tag "$TAG/$(cname "$c")-$d-r$rep" \
           --ref-tokens "$OUT/streams/plain_$d.ids" --out "$S" "${CARGS[@]}"
-        if wants_margin; then
-          lossy_row "$(cname "$c")-$d-r$rep"  # no row (2): reported at the end
-          [[ $? != 1 ]] || { bad "grid $(cname "$c") $d: the row is not lossy, so it times balanced; grid stopped (8 bits: --fast-accept 2)"; return; }
-        fi
+        margin_held grid "$(cname "$c")-$d-r$rep" || return
       done
     done
   done
@@ -177,6 +181,7 @@ energy() {
       row "$(cname "$c")-energy-r$rep" env ${CENV[@]+"${CENV[@]}"} "$E" --model "$MODEL" --ids "$I" --gen "$EGEN" \
         --ctx "$((2048 + EGEN + 1024))" --warmup 1024 --quiet --results - --tag "$TAG/$(cname "$c")-energy-r$rep" \
         --out "$OUT/streams/$(cname "$c")_energy_r$rep.ids" "${CARGS[@]}"
+      margin_held energy "$(cname "$c")-energy-r$rep" || return
     done
   done
 }
