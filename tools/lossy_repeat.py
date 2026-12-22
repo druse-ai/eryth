@@ -21,10 +21,11 @@ the batched path. For every drafter loaded, 48 prompts cut 1, 2 and 9 tokens bef
 With a margin (`settings.lossy`) the drafts offered and kept at each position are the same too. Without one they may
 differ: the decode kernels write the MTP entry of a cached prefix's last token, which cannot change the tokens.
 history and split need a prompt file of at least 3,600 tokens (their prompts are cut from it).
-Each row and `info` must report the preset asked for. The environment passes through,
+Each row and `info` must report the preset asked for and `settings.lossy`. The environment passes through,
 so `QW_DFADAPT=1` (DFlash's adaptive width with a margin) is the control that can differ. With `--preset fast-lossy`
-the rows must be lossy: at 8 bits, or where `balanced` drafts with DFlash, the preset sets no margin, so add
-`-- --fast-accept 2` there (a 16K prompt wraps the DFlash drafter's 2,048-slot KV ring, which a restore must give back).
+the rows must be lossy: at 8 bits, where `balanced` drafts with DFlash, or on an M5 without tensor ops, the preset
+sets no margin, so add `-- --fast-accept 2` there (a 16K prompt wraps the DFlash drafter's 2,048-slot KV ring, which
+a restore must give back).
 Prints one JSON line (the streams' agreement, what drafted, tok/s); exit 0 only when every check passed.
 """
 import argparse
@@ -33,6 +34,14 @@ import os
 import subprocess
 import sys
 import tempfile
+
+
+def is_lossy(settings, where):
+    """settings.lossy, which decides what must agree: an engine that does not report it is an error"""
+    v = (settings or {}).get("lossy")
+    if not isinstance(v, bool):
+        sys.exit(f"{where}: settings.lossy is {json.dumps(v)}, not true or false")
+    return v
 
 
 def cli_runs(a, extra, tmp):
@@ -45,6 +54,7 @@ def cli_runs(a, extra, tmp):
         if p.returncode != 0 or not p.stdout.strip():
             sys.exit(f"CLI run {i} failed ({p.returncode}): {p.stderr[-2000:]}")
         row = json.loads(p.stdout.strip().splitlines()[-1])
+        is_lossy(row.get("settings"), f"CLI run {i}")
         out.append({"ids": open(ids).read().split(), "row": row})
     return out
 
@@ -94,7 +104,7 @@ SPLIT_N, SPLIT_LEN, SPLIT_CUTS, SPLIT_GEN = 48, 320, (1, 2, 9), 24
 
 def split_runs(e, info, prompt):
     out = []
-    keys = ("ids", "drafted_at", "accepted_at") if (info.get("settings") or {}).get("lossy") is True else ("ids",)
+    keys = ("ids", "drafted_at", "accepted_at") if is_lossy(info.get("settings"), "serve info") else ("ids",)
     step = (len(prompt) - SPLIT_LEN) // SPLIT_N
     for name, req in loaded_drafters(info).items():
         diff = []
@@ -150,6 +160,7 @@ def history_runs(e, info, prompt, gen):
 def serve_runs(a, extra, prompt):
     e = Serve(a, extra)
     info = e(cmd="info")
+    is_lossy(info.get("settings"), "serve info")
     gen = dict(cmd="generate", max_tokens=a.gen, temperature=0, draft="preset")
     e(cmd="prefill", ids=prompt)
     e(cmd="snapshot", name="A")
@@ -219,7 +230,7 @@ def main():
         ok &= all(res["cli"]["same"]) and all(r["row"].get("preset") == a.preset for r in c)
         if want_lossy and st.get("lossy") is not True:
             ok = False
-            res["error"] = "fast-lossy set no margin here (8 bits, or DFlash): add -- --fast-accept 2"
+            res["error"] = "fast-lossy set no margin here (8 bits, DFlash, or an M5 without tensor ops): add -- --fast-accept 2"
     if not a.skip_serve:
         info, s, hist, own, split = serve_runs(a, extra, prompt)
         res["serve"] = {"same": [r["ids"] == s[0]["ids"] for r in s], "tokens": len(s[0]["ids"]),

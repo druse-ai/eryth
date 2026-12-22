@@ -26,9 +26,9 @@ weights and prompt.
   (accept a draft with probability min(1, p/q), otherwise draw from max(0, p - q) renormalized), so its output is
   distributed as the model's own; a seed can give different tokens than plain sampling with that seed.
 - **The exception: a relaxed acceptance margin.** With `--fast-accept M` above 0, or `--preset fast-lossy` where it
-  sets one (4 bits with the MTP head, [presets](presets.md#rules)), a greedy verify pass also keeps a draft whose logit
-  is within M of the top token's. Greedy output then leaves plain greedy decoding after a few tokens
-  (`settings.lossy` true). It is still the same on every run, and does not depend on older requests or on where a
+  sets one (4 bits with the MTP head and, on M5 and later, tensor ops: [presets](presets.md#rules)), a greedy verify
+  pass also keeps a draft whose logit is within M of the top token's. Greedy output then leaves plain greedy decoding
+  after a few tokens (`settings.lossy` true). It is still the same on every run, and does not depend on older requests or on where a
   cached prompt prefix ends (`tools/lossy_repeat.py`), unless `QW_DFADAPT=1` lets GPU timing pick DFlash's width.
   Sampled output is not affected.
 - **Chunk invariance.** The batched prefill gives the same result however the prompt is split: A+B in one prefill and

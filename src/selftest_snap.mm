@@ -3,7 +3,9 @@
 // live_generate) on stand-ins for the Metal objects it calls: buffers in memory, command buffers that run their work
 // on the CPU when they are committed, and a toy model in place of the kernels.
 #include "cli.h"
+#include <array>
 #include <memory>
+#include <string_view>
 
 // ------------------------------------------------------------------ Metal on the CPU: what those functions call, no more
 @interface CpuBuffer : NSObject
@@ -18,32 +20,37 @@
 - (void)dealloc { free(_contents); }
 @end
 
-struct CpuBind { CpuBuffer* buf = nil; size_t off = 0; std::vector<uint8_t> bytes; };
-struct CpuCall {  // one dispatch: the kernel, its grid and what was bound
-  std::string k;
+// One dispatch: the kernel, its grid and what was bound. Every dispatch copies one, so it is flat: with allocations in it
+// the sanitized build spends most of its time here. Buffers and names are not retained (nor does the engine's Metal).
+struct CpuBind { __unsafe_unretained CpuBuffer* buf; size_t off, size; std::array<uint8_t, 96> bytes; };  // a buffer or bytes
+struct CpuCall {
+  std::string_view k;  // a CpuNamed's name
   MTLSize grid;
-  std::map<int, CpuBind> b;
+  std::array<CpuBind, 31> b;  // Metal's argument table
   uint8_t* at(int i, size_t off, size_t n) const {  // n bytes at off in binding i
     const CpuBind& x = b.at(i);
-    if (!x.buf || x.off + off + n > x.buf.length) die("%s: binding %d read or written out of bounds", k.c_str(), i);
+    if (!x.buf || x.off + off + n > x.buf.length) die("%s: binding %d read or written out of bounds", k.data(), i);
     return (uint8_t*)x.buf.contents + x.off + off;
   }
   template <typename T> T arg(int i) const {
     T v;
-    if (b.at(i).bytes.size() != sizeof(T)) die("%s: binding %d has %zu bytes", k.c_str(), i, b.at(i).bytes.size());
-    memcpy(&v, b.at(i).bytes.data(), sizeof(T));
+    const CpuBind& x = b.at(i);
+    if (x.buf || x.size != sizeof(T)) die("%s: binding %d has %zu bytes", k.data(), i, x.size);
+    memcpy(&v, x.bytes.data(), sizeof(T));
     return v;
   }
 };
 static std::function<void(const CpuCall&)> g_kernel;  // runs a dispatch
 
-@interface CpuNamed : NSObject  // library, function and pipeline: a name is all they have
-@property std::string name;
+@interface CpuNamed : NSObject {  // library, function and pipeline: a name is all they have
+ @public
+  std::string name;
+}
 @property(readonly) NSUInteger maxTotalThreadsPerThreadgroup;
 @end
 @implementation CpuNamed
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return NSUIntegerMax; }
-- (id)newFunctionWithName:(NSString*)n { CpuNamed* f = [CpuNamed new]; f.name = n.UTF8String; return f; }
+- (id)newFunctionWithName:(NSString*)n { CpuNamed* f = [CpuNamed new]; f->name = n.UTF8String; return f; }
 @end
 
 @interface CpuCommands : NSObject  // a command buffer and its encoders
@@ -65,10 +72,16 @@ static std::function<void(const CpuCall&)> g_kernel;  // runs a dispatch
   if (!s || !d || so + n > s.length || o + n > d.length) die("blit out of bounds");
   _work.push_back([=] { memmove((uint8_t*)d.contents + o, (uint8_t*)s.contents + so, n); });
 }
-- (void)setComputePipelineState:(CpuNamed*)p { _call.k = p.name; }
-- (void)setBuffer:(CpuBuffer*)b offset:(NSUInteger)o atIndex:(NSUInteger)i { _call.b[(int)i] = CpuBind{b, o, {}}; }
+- (void)setComputePipelineState:(CpuNamed*)p { _call.k = p->name; }
+- (void)setBuffer:(CpuBuffer*)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+  CpuBind& x = _call.b.at(i);
+  x.buf = b; x.off = o; x.size = 0;
+}
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i {
-  _call.b[(int)i] = CpuBind{nil, 0, std::vector<uint8_t>((const uint8_t*)p, (const uint8_t*)p + n)};
+  CpuBind& x = _call.b.at(i);
+  if (n > x.bytes.size()) die("%s: %zu bytes at binding %zu", _call.k.data(), (size_t)n, (size_t)i);
+  x.buf = nil; x.size = n;
+  memcpy(x.bytes.data(), p, n);
 }
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
   _call.grid = g;
@@ -122,7 +135,7 @@ struct Toy {
     const size_t hid = (size_t)S.HID * 2, hcd = (size_t)S.HCD * 2;
     auto is = [&](const char* p) { return c.k.compare(0, strlen(p), p) == 0; };
     const size_t us = c.k.find_last_of('_');
-    const int nt = us == std::string::npos ? 0 : atoi(c.k.c_str() + us + 1) * (int)c.grid.height;  // _NT, split in rows
+    const int nt = us == c.k.npos ? 0 : atoi(c.k.data() + us + 1) * (int)c.grid.height;  // _NT, split in rows
     if (is("embed_4096")) {
       const StepP p = c.arg<StepP>(7);
       for (int r = 0; r < p.nt; ++r) {

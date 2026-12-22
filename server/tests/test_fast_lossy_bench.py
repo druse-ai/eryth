@@ -35,13 +35,18 @@ ROWLIB = """row() { shift; "$@" >> "$RESULTS"; }
 
 # `eryth` and `eryth serve` for tools/lossy_repeat.py: a reply is a function of the tokens in the state. After a prefill
 # in more than one call the run's preset in SPLIT_COUNTS keeps fewer drafts, and the one in SPLIT_IDS gives other tokens.
+# LOSSY_FIELD replaces settings.lossy of the command it names ("cli null"; "serve" alone: no such field).
 SERVE = """#!%s
 import json, os, sys
 arg = lambda name: sys.argv[sys.argv.index(name) + 1]
 if sys.argv[1] == "presets":
     sys.exit(0)
 preset = arg("--preset")
-settings = {"lossy": preset == "fast-lossy", "draft": "mtp", "draft_max": 2}
+settings = {"lossy": preset == "fast-lossy" or "--fast-accept" in sys.argv, "draft": "mtp", "draft_max": 2}
+where, _, value = os.environ.get("LOSSY_FIELD", "").partition(" ")
+if where == ("serve" if sys.argv[1] == "serve" else "cli"):
+    del settings["lossy"]
+    settings.update({"lossy": json.loads(value)} if value else {})
 if sys.argv[1] != "serve":
     open(arg("--out"), "w").write("1 2 3")
     print(json.dumps({"preset": preset, "settings": settings}))
@@ -167,6 +172,18 @@ class TestFastLossyBench(unittest.TestCase):
             rc, out, res = self.repeat(SPLIT_IDS=preset)
             self.assertEqual(rc, 1, out)
             self.assertEqual((res[preset]["ok"], res[other]["ok"]), (False, True), res)
+
+    def test_lossy_repeat_refuses_an_engine_that_does_not_say_whether_it_is_lossy(self):
+        # with a margin the draft counts must agree too; without the field that comparison would be left out unnoticed
+        self.repeat()  # installs the real script and the made-up engine
+        cmd = [sys.executable, str(self.root / "tools/lossy_repeat.py"), "--model", "m", "--ids", str(self.root / "prompts/ids_16384.txt"),
+               "--preset", "balanced", "--", "--fast-accept", "2"]
+        for field in ("serve", "cli", "serve null", "cli 1", 'serve "true"'):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "LOSSY_FIELD": field})
+            self.assertEqual(r.returncode, 1, (field, r))
+            self.assertIn("settings.lossy", r.stderr, field)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r)
 
 
 if __name__ == "__main__":

@@ -112,11 +112,11 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding); Muse Glimmer drafts
   both with DFlash 2 and prompt lookup ([Glimmer drafting](muse-glimmer-dflash.md)). Greedy replies are the plain
   greedy replies (Glimmer's default on M5 checks them against the reference instead), except where a relaxed
-  acceptance margin applies: `fast-lossy` at 4 bits with the MTP head (at 8 bits, with DFlash or without a drafter it is
-  `balanced`), or `--fast-accept M` above 0 where something drafts. Those are lossy (`settings.lossy` in `/props`,
-  LOSSY in the engine ready line), and their drafts depend on neither timing nor cache history
-  ([presets](presets.md)); sampled ones follow the model's distribution (a `seed` gives other tokens than without
-  drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted a reply, and
+  acceptance margin applies: `fast-lossy` at 4 bits with the MTP head (at 8 bits, with DFlash, without a drafter or on an
+  M5 without tensor ops it is `balanced`), or `--fast-accept M` above 0 where something drafts. Those are lossy
+  (`settings.lossy` in `/props`, LOSSY in the engine ready line), and their drafts depend on neither timing nor cache
+  history ([presets](presets.md)); sampled ones follow the model's distribution (a `seed` gives other tokens than
+  without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted a reply, and
   `draft_n` / `draft_n_accepted` how many draft tokens there were and how many were kept.
 - **`--fast-accept M`** passes the relaxed acceptance margin to the engine (a finite number >= 0; above 0, lossy where
   something drafts).
