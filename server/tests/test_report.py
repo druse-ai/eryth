@@ -65,7 +65,8 @@ STRUCTURED = {"report", "eryth.version", "eryth.commit", "eryth.install", "machi
               "model.dflash.sha256", "sweep.prompt", "sweep.prompt_sha256", "sweep.rule", "sweep.rows.*.mode",
               "sweep.rows.*.args.*", "sweep.rows.*.tokens_sha256"}
 KEEP = ("keep: tok/s 1/2 ~2/3 ~1/2 ~10/s (~3/4) draft/verify accepted/drafted v0.1/0.2 eryth/0.4.1 application/json "
-        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth")
+        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth "
+        "url=https://github.com/druse-ai/eryth")
 
 
 def check(node, v, where="$"):

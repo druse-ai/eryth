@@ -78,7 +78,7 @@ The report holds no path, no host or user name and no prompt of the user's. The 
 revision, drafters by file name, other processes by name only. `eryth report` and the server's report make
 the model dir absolute (symlinks resolved) before their engine probes see it, so a relative `--model` is found in
 their text like any other. Every string is scrubbed, engine and tool messages included
-(`server-rs/src/report_scrub.rs`), in three steps:
+(`server-rs/src/report_scrub.rs`), in four steps:
 
 1. **Known paths** become placeholders: the model dir `<model>`, the DFlash dir `<dflash>`, the MTP head `<mtp>`,
    `$ERYTH_CACHE` `<cache>`, the temp dir (`$TMPDIR`) `<tmp>`, the home directory `~`. A placeholder keeps one
@@ -91,23 +91,42 @@ their text like any other. Every string is scrubbed, engine and tool messages in
    `STRUCTURED` in the source). `Apple M4 Max` survives on a Mac named `max`; on one named `Max`, a reason that says
    `M4 Max` reads `M4 <host>`. Keys are never renamed. When a lookup fails (an unset name is no failure),
    `probe_errors` says so and every free-text field reads `<withheld>`, since the name could be in it.
-3. **Every other path, failing closed.** Text splits into tokens at whitespace and quotes (ASCII and Unicode),
-   so a path never takes the words after it. A token becomes `<path>` when it holds `/`, `\`, a Unicode slash,
-   either one as an HTML entity (`&#47;`) or percent-encoded (`%2F`, `%252F`, `%5C`, `%7E`), or `~` before a name
-   (`~bob`, `~.ssh`), and is not on the allow-list. Text before it up to a `=`, `(`, `{`, `[`, `:`, `,`, `;`, `|`
-   or `*` stays (`NSFilePath=<path>`, `smb:<path>`), up to a part that holds `@` or a dotted name: that goes with
-   the path (`bob@nas.local:/x` gives `<path>`). The allow-list: slashes alone, `draft/verify`, `accepted/drafted`,
-   `prefill/decode`, `application/json`, `text/event-stream`, `and/or`, `n/a`, `I/O`; a fraction (`1/2`, `~2/3`);
-   a unit ratio (`tok/s`, `~10/s`, `5GB/s`); `eryth` or a version over a version (`eryth/0.4.1`, `v0.1/0.2`); a
-   repo id `mlx-community/NAME` or `meta-models/NAME`; and https URLs on `huggingface.co` and `github.com` that
-   are the host alone, `github.com/druse-ai/eryth` or its `/issues`, or one of those two orgs or their repos on
-   `huggingface.co`. Any other path or query on the two hosts is cut (`https://github.com/<path>`), and any other
-   URL becomes `http:<path>` and so on.
+3. **Every other path, failing closed.** Text splits into tokens at whitespace only, so a path never takes the
+   words after it and a quote in a file name never ends it (`/a/O'Brien.pdf` gives `<path>`). A token becomes
+   `<path>` when it holds `/`, `\`, a Unicode character that looks like one (U+2044, U+2215, U+2216, U+29F5,
+   U+FE68, ...), one of these encoded, or `~` before a name (`~bob`, `~.ssh`), and is not on the allow-list. Encoded
+   means an HTML entity (`&#47;`, `&#x002F;`, `&sol;`, `&amp;#47;`), percent-encoded (`%2F`, `%252F`, `%u002F`,
+   `%E2%88%95`) or quoted-printable in capitals (`=2F`); an encoded `~` counts too. The brackets and quotes around
+   the path and the punctuation after it stay, and so does a label (`NSFilePath=<path>`, `smb:<path>`,
+   `open(<path>)`) that an absolute path, or after `=` a `user@host:/path`, follows. Anything else before the first slash goes with the path
+   (`Client(AcmeCorp)/x`, `AcmeCorp,Inc/x` and `bob@nas.local:/x` give `<path>`). The allow-list: slashes alone,
+   `draft/verify`, `accepted/drafted`, `prefill/decode`, `application/json`, `text/event-stream`, `and/or`, `n/a`,
+   `I/O`; a fraction (`1/2`, `~2/3`); a unit ratio (`tok/s`, `~10/s`, `5GB/s`); `eryth` or a version over a version
+   (`eryth/0.4.1`, `v0.1/0.2`); a repo id `mlx-community/NAME` or `meta-models/NAME`; and https URLs on
+   `huggingface.co` and `github.com` that are the host alone, `github.com/druse-ai/eryth` or its `/issues`, or one of
+   those two orgs or their repos on `huggingface.co`, also after a label (`url=https://github.com/druse-ai/eryth`).
+   Any other path or query on the two hosts is cut (`https://github.com/<path>`), and any other URL becomes
+   `http:<path>` and so on.
+4. **Names of other users and machines** become `<name>` where their form shows them: `bob@nas.local`, and what
+   follows `host=`, `hostname=`, `user=` or `username=` (or `:`) with no space between, unless it is a number,
+   `localhost`, `127.0.0.1`, `0.0.0.0`, or `true`, `false`, `none` or `null`. A size or a version after `@` is no
+   host (`decode@2K`).
 
-Limits: a path with spaces in it keeps the words between its spaces that hold no `/`:
-`/Volumes/Disk/My File.txt` gives `<path> File.txt`, and a folder's name can show:
-`/Volumes/Client AcmeCorp Data/x` gives `<path> AcmeCorp <path>`. A machine name with no dot and no `user@`
-before a path stays (`nas:<path>`). A model repo outside `mlx-community` and `meta-models` shows as `<path>`.
+Limits, the forms that still show a name:
+
+- A path with spaces keeps the words between its spaces that hold no `/`: `/Volumes/Disk/My File.txt` gives
+  `<path> File.txt`, and a folder's name can show: `/Volumes/Client AcmeCorp Data/x` gives
+  `<path> AcmeCorp <path>`.
+- A label before an absolute path stays, also when it is a machine's name: `nas:/x` gives `nas:<path>`.
+- A classic Mac (HFS) path has no slash and stays whole: `Macintosh HD:Users:bob:secret`.
+- A file, machine or user name alone, in no form of step 4, stays: `AcmeCorp.pdf`, `no route to bobs-nas.local`,
+  `host: nas`, `10.0.0.7`.
+- This Mac's and the user's own names are found only as macOS spells them: the same name with its accents as
+  separate characters (Unicode NFD, as some file systems store it) stays when it stands outside a path.
+- Any other encoding stays: Base64, `bob%40nas.local`, `=2f` in small letters.
+
+A model repo outside `mlx-community` and `meta-models` shows as `<path>`.
+
 The tests put the model, the drafters, the cache, the temp dir and the home dir outside `/Users`, run with a
 relative `--model`, make the engine fail with messages that name them (macOS's error text included) and print
 every form above with a marker word in it, and check that none of them, the marker, the user and machine names,
