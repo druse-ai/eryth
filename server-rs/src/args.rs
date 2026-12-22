@@ -3,11 +3,11 @@
 use crate::vision;
 
 pub const USAGE: &str = "\
-usage: eryth server --model DIR [--preset fastest|balanced|max-context|exact|none] [--host HOST] [--port PORT]
+usage: eryth server --model DIR [--preset fastest|balanced|fast-lossy|max-context|exact|none] [--host HOST] [--port PORT]
                     [--ctx N|auto] [--kv {8,16}] [--spec N | --mtp K] [--mtp-weights FILE|off] [--dflash DIR|off]
-                    [--exact-plain] [--engine CMD] [--engine-args ARGS] [--engine-log FILE] [--model-id ID]
-                    [--snapshots K] [--snapshot-gb GB] [--stats-log FILE] [--cache-generated] [--max-queue N]
-                    [--max-connections N] [--http-timeout S] [--keep-alive S] [--image-max-pixels N]
+                    [--exact-plain] [--fast-accept M] [--engine CMD] [--engine-args ARGS] [--engine-log FILE]
+                    [--model-id ID] [--snapshots K] [--snapshot-gb GB] [--stats-log FILE] [--cache-generated]
+                    [--max-queue N] [--max-connections N] [--http-timeout S] [--keep-alive S] [--image-max-pixels N]
                     [--image-min-pixels N] [--voices-dir DIR] [--gains FILE]
                     [--first-chunk N] [--stream-chunk N]
                     [--log-requests | --no-log-requests]
@@ -18,8 +18,9 @@ engine has loaded).
 
 options:
   --model DIR         model snapshot dir (chat_template.jinja, tokenizer.json, weights)
-  --preset NAME       engine settings in one word (README, Presets; `eryth presets` shows what each means on this
-                      Mac); default: the engine's, balanced. --ctx, --kv and the draft flags below override it
+  --preset NAME       engine settings in one word (`eryth presets` shows each on this Mac; fast-lossy is LOSSY at 4
+                      bits with the MTP head, and balanced elsewhere);
+                      default: the engine's, balanced. --ctx, --kv and the draft flags below override it
   --engine CMD        engine command (shell words); 'serve --model M --ctx N' is appended.
                       Default: this eryth binary
   --engine-args ARGS  extra engine args after --ctx (shell words)
@@ -39,6 +40,9 @@ options:
   --mtp-weights FILE  the MTP head for the engine, or off (default: found by the preset; `eryth drafters --model DIR`)
   --dflash DIR        the DFlash drafter for the engine, or off (default: found by the preset)
   --exact-plain       no drafting unless --mtp K (the exact preset, or no drafter loaded with another preset)
+  --fast-accept M     LOSSY above 0 where a drafter runs: greedy requests also keep a draft within M logits of the
+                      top token (a finite number >= 0; default: the preset's, 2 in fast-lossy at 4 bits with the MTP
+                      head, else 0)
   --stats-log FILE    append one JSON line per request (timings, cache) here
   --cache-generated   also reuse the engine state holding a reply's generated tokens for the next turn
                       (faster agent turns, but NOT exact: decode and prefill arithmetic differ, so the next
@@ -91,6 +95,8 @@ pub struct Args {
     pub http_timeout: f64,
     /// --keep-alive: idle time between requests (and time for a request's headers) before a connection is closed
     pub keep_alive: f64,
+    /// --fast-accept M: the engine's relaxed acceptance margin (lossy above 0); None: the preset's
+    pub fast_accept: Option<f64>,
     /// --image-min-pixels, 0: the model's own
     pub image_min_pixels: u64,
     /// --image-max-pixels
@@ -132,6 +138,9 @@ impl Args {
         if let Some(k) = self.kv {
             add("--kv", k.to_string());
         }
+        if let Some(m) = self.fast_accept {
+            add("--fast-accept", m.to_string());
+        }
         if self.exact_plain {
             v.push("--exact-plain".into());
         }
@@ -140,7 +149,7 @@ impl Args {
     }
 }
 
-pub const PRESETS: [&str; 5] = ["fastest", "balanced", "max-context", "exact", "none"];
+pub const PRESETS: [&str; 6] = ["fastest", "balanced", "fast-lossy", "max-context", "exact", "none"];
 
 pub enum Parsed {
     Run(Box<Args>),
@@ -172,6 +181,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         max_connections: 256,
         http_timeout: 60.0,
         keep_alive: 300.0,
+        fast_accept: None,
         image_min_pixels: 0,
         image_max_pixels: vision::DEFAULT_MAX_PIXELS,
         log_requests: None,
@@ -269,6 +279,11 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 a.keep_alive =
                     v.parse().ok().filter(|s| (0.1..=86400.0).contains(s)).ok_or_else(|| bad("--keep-alive", &v))?;
             }
+            "--fast-accept" => {
+                let v = val()?;
+                // inf would make invalid JSON in the engine's settings, a negative margin means nothing
+                a.fast_accept = Some(v.parse().ok().filter(|m: &f64| m.is_finite() && *m >= 0.0).ok_or_else(|| bad("--fast-accept", &v))?);
+            }
             "--image-max-pixels" => {
                 let v = val()?;
                 a.image_max_pixels = v
@@ -318,4 +333,33 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         return Err("arguments --mtp and --spec are exclusive".into());
     }
     Ok(Parsed::Run(Box::new(a)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(extra: &[&str]) -> Result<Args, String> {
+        let mut v: Vec<String> = ["--model", "m"].map(String::from).to_vec();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        match parse_args(&v)? {
+            Parsed::Run(a) => Ok(*a),
+            Parsed::Help => Err("help".into()),
+        }
+    }
+
+    #[test]
+    fn fast_accept_reaches_the_engine() {
+        let f = run(&["--preset", "balanced", "--fast-accept", "1.5"]).unwrap().engine_flags();
+        let i = f.iter().position(|x| x == "--fast-accept").expect("--fast-accept is passed to the engine");
+        assert_eq!(f[i + 1], "1.5");
+        let f = run(&["--fast-accept=0"]).unwrap().engine_flags();
+        assert_eq!(f[f.iter().position(|x| x == "--fast-accept").unwrap() + 1], "0");
+        // not given: the preset's margin, so nothing is passed
+        assert!(!run(&["--preset", "fast-lossy"]).unwrap().engine_flags().iter().any(|x| x == "--fast-accept"));
+        for bad in ["inf", "-inf", "NaN", "-1", "x", ""] {
+            assert!(matches!(run(&["--fast-accept", bad]), Err(e) if e.contains("--fast-accept")), "{bad:?} accepted");
+        }
+        assert!(USAGE.contains("[--fast-accept M]") && USAGE.contains("--fast-accept M     LOSSY"));
+    }
 }

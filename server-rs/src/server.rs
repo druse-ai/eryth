@@ -17,7 +17,7 @@
 
 use crate::args::{parse_args, Args, Parsed, USAGE};
 use crate::chat::{self, ChatFormat, Dialect};
-use crate::engine::{obj, Engine, EngineErr, PromptCache, Reply, Totals};
+use crate::engine::{obj, ready_lossy, Engine, EngineErr, PromptCache, Reply, Totals};
 use crate::{py, vision};
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
@@ -339,9 +339,9 @@ impl Worker {
         self.publish();
         if STATUS.load(Ordering::Relaxed) {
             let i = |k: &str| self.info.get(k).map(|v| v.to_string()).unwrap_or_else(|| "?".into());
-            let d = self.drafter();
+            let d = Some(self.drafter()).filter(|d| !d.is_empty()).unwrap_or_else(|| "no drafter".into());
             log(&format!(
-                "engine ready in {:.1} s: {}{} {}-bit · ctx {} · kv {} · {}",
+                "engine ready in {:.1} s: {}{} {}-bit · ctx {} · kv {} · {d}{}",
                 t0.elapsed().as_secs_f64(),
                 self.info.get("model").and_then(|v| v.as_str()).unwrap_or("?"),
                 match self.info.get("preset").and_then(|v| v.as_str()) {
@@ -351,7 +351,7 @@ impl Worker {
                 i("bits"),
                 self.ctx,
                 i("kv_bits"),
-                if d.is_empty() { "no drafter" } else { &d }
+                ready_lossy(&self.info)
             ));
         } else {
             log(&format!("engine ready: {}", Value::Object(self.info.clone())));

@@ -59,7 +59,7 @@ eryth server --model <snapshot dir> --port 8105    # OpenAI-compatible server (d
 <!-- /canon:install -->
 
 `eryth drafters` builds upstream drafters into `~/.cache/eryth`. `--preset balanced|fastest|exact|max-context`
-picks context, KV width and drafter ([presets](docs/presets.md)). Long context on 48 GB:
+picks context, KV, drafter; `fast-lossy`: lossy at 4 bits with MTP ([presets](docs/presets.md)). Long context, 48 GB:
 `sudo sysctl iogpu.wired_limit_mb=40960`.
 
 From source (Xcode Command Line Tools, cargo):

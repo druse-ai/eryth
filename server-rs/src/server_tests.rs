@@ -14,6 +14,15 @@ fn status_lines_follow_flag_then_env_then_terminal() {
 }
 
 #[test]
+fn ready_line_says_lossy() {
+    let info = |s: Value| json!({ "settings": s }).as_object().unwrap().clone();
+    assert_eq!(ready_lossy(&info(json!({"lossy": true, "fast_accept": 2}))), " · LOSSY (relaxed acceptance 2)");
+    assert_eq!(ready_lossy(&info(json!({"lossy": true, "fast_accept": 1.5}))), " · LOSSY (relaxed acceptance 1.5)");
+    assert_eq!(ready_lossy(&info(json!({"lossy": false, "fast_accept": 0}))), "");
+    assert_eq!(ready_lossy(&Map::new()), "");
+}
+
+#[test]
 fn request_line_format() {
     let resp = json!({"usage": {"prompt_tokens": 16384}, "choices": [{"finish_reason": "stop"}],
         "timings": {"cache_n": 16000, "prompt_n": 384, "prompt_per_second": 2803.4, "predicted_n": 128,

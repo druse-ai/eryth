@@ -21,6 +21,7 @@ print(*[json.dumps(functools.reduce(lambda o, k: o[k], a.split("."), r)).strip("
 ok "selftest-bk8" "$L $FIX selftest-bk8 > $T/bk8.txt; r=\$?; cat $T/bk8.txt; [ \$r = 0 ]"
 ok "selftest-spec" "$L $FIX selftest-spec > /dev/null"
 ok "selftest-dist" "$L $FIX selftest-dist > /dev/null"
+ok "selftest-snap" "$FIX selftest-snap > /dev/null"
 ok "selftest-nan" "$L $FIX selftest-nan > /dev/null"
 ok "selftest-presets" "$FIX selftest-presets > $T/ps.txt; r=\$?; cat $T/ps.txt; [ \$r = 0 ]"
 run $FIX --ids $I --gen 16 --ctx 4096 --out $T/g_fix.txt --dump-logits $T/d_fix.txt
@@ -99,7 +100,8 @@ if [ -n "${MTP:-}" ]; then
 fi
 grep -h "note:" $T/last.err | head -1
 fi
-# presets: exact, balanced and fastest = plain greedy, max-context = plain greedy with kv 8; flags win; rows say what ran
+# presets: exact, balanced and fastest = plain greedy, max-context = plain greedy with kv 8, fast-lossy labelled lossy;
+# flags win; rows say what ran
 unset QW_PRESET
 for p in exact balanced fastest; do
   run $FIX --ids $I --gen 16 --preset $p --out $T/p_$p.txt
@@ -114,8 +116,13 @@ run $FIX --ids $I --gen 4 --preset balanced --mtp 0 --ctx 4096 --fast-rsplit 0
 ok "explicit flags win over the preset" "[ \"\$(f settings.draft settings.ctx settings.rsplit settings.puniq)\" = 'none 4096 0 1' ] && [ \$(f settings.overrides | tr ',' '\\n' | wc -l) = 3 ]"
 run $FIX --ids $I --gen 4 --dump-logits $T/d_def.txt
 ok "a logit dump decodes plainly under the default preset" "[ \"\$(f settings.draft)\" = none ] && cmp -s $T/d_def.txt <(head -4 $T/d_fix.txt)"
-ok "unknown preset rejected" "! run $FIX --ids $I --gen 2 --preset turbo && grep -q 'use fastest' $T/last.err"
-ok "presets lists all four" "$FIX presets --model $M --json | python3 -c 'import json,sys; m=json.load(sys.stdin)[\"models\"][0]; assert m[\"bits\"] in (4,8) and set(m[\"presets\"]) == {\"fastest\",\"balanced\",\"max-context\",\"exact\"}'"
+ok "unknown preset rejected" "! run $FIX --ids $I --gen 2 --preset turbo && grep -q 'use fastest, balanced, fast-lossy' $T/last.err"
+ok "presets lists all five, only fast-lossy lossy, its margin only where timed" "$FIX presets --model $M --json | python3 -c 'import json,sys; m=json.load(sys.stdin)[\"models\"][0]; ps=m[\"presets\"]; assert m[\"bits\"] in (4,8) and set(ps) == {\"fastest\",\"balanced\",\"fast-lossy\",\"max-context\",\"exact\"} and {n for n in ps if ps[n][\"lossy\"]} <= {\"fast-lossy\"} and ps[\"fast-lossy\"][\"fast_accept\"] == (2 if m[\"bits\"] == 4 and ps[\"balanced\"][\"draft\"] == \"mtp\" else 0)'"
+want=$($FIX presets --model $M --json | python3 -c 'import json,sys; p=json.load(sys.stdin)["models"][0]["presets"]["fast-lossy"]; a="%g" % p["fast_accept"]; print("fast-lossy", str(p["lossy"]).lower(), str(p["exact"]).lower(), a, a)')
+run $FIX --ids $I --gen 16 --preset fast-lossy
+ok "--preset fast-lossy: balanced's drafter, the margin presets reports, LOSSY when lossy" "[ \"\$(f preset settings.lossy settings.exact settings.fast_accept fast_accept)\" = '$want' ] && { [ \"\$(f settings.lossy)\" = false ] || grep -q 'preset fast-lossy: .*LOSSY' $T/last.err; }"
+run $FIX --ids $I --gen 4 --ctx 4096 --fast-accept 2 --spec 2
+ok "--preset none with a margin: the startup log says LOSSY" "[ \"\$(f settings.lossy)\" = true ] && grep -q 'greedy output LOSSY' $T/last.err"
 echo "cli tests: $pass pass, $fail fail"
 rm -rf $T
 [ $fail = 0 ]

@@ -647,3 +647,13 @@ pub fn obj(v: Value) -> Map<String, Value> {
         _ => Map::new(),
     }
 }
+
+/// " · LOSSY (relaxed acceptance M)" for the server's ready line when the engine's `info` settings say greedy output
+/// may differ from plain greedy decoding (fast-lossy, or another preset with --fast-accept / QW_FASTACC), else ""
+pub fn ready_lossy(info: &Map<String, Value>) -> String {
+    let st = info.get("settings");
+    match st.and_then(|s| s.get("lossy")).and_then(|v| v.as_bool()) {
+        Some(true) => format!(" · LOSSY (relaxed acceptance {})", st.and_then(|s| s.get("fast_accept")).unwrap_or(&Value::Null)),
+        _ => String::new(),
+    }
+}

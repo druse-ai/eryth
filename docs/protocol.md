@@ -30,7 +30,7 @@ engine side around GPU work (command buffer completion), not including the pipe.
 | `reset` | | clears the live state (`n_tokens` 0) |
 | `prefill` | `ids` (list of int), optional `path` (`batched` or `chunk8`; default by length: under 16 tokens `chunk8`), optional `images` ([vision](vision.md#protocol)) | appends to the live state; `n_tokens`, `prompt_n`, `prompt_ms` |
 | `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most: Qwen4 0-7, greedy or constrained; Muse Glimmer 0-15, greedy and sampled; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
-| `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
+| `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row, the DFlash drafter's KV ring, when loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
 | `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` positions back; else `ok: false` |
 | `drop` | `name` | frees a snapshot (`ok: false`, "no such snapshot", if there is none) |
@@ -60,15 +60,14 @@ prefix with (a) the live state and (b) each snapshot; restore the best one at or
 rest. Exact caching (`eryth server`'s default) sends `"path": "batched"` on every prefill and never reuses a live
 state whose tail was generated: batched prefill is split-invariant, but the 8-token path and decode use different
 arithmetic (`tools/cache_exact_test.py`, [correctness](correctness.md#prompt-caching)). Take a snapshot at the end
-of every request's prompt (before generation) and keep the newest K. Attention KV snapshots share storage with the
-live KV (copy-on-write by position), so a snapshot of a long context is cheap; the recurrent states are small (fixed
-size per delta layer).
+of every request's prompt (before generation) and keep the newest K (what a snapshot copies: Snapshots, below).
 
 ## Presets
 
-`serve --preset fastest|balanced|max-context|exact|none` (default balanced, or `$QW_PRESET`) picks the KV width, the
-context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--dflash` override it. The rules are in
-[presets](presets.md). `info` reports `preset` (the name) and `settings`, the values it resolved to on this Mac:
+`serve --preset fastest|balanced|fast-lossy|max-context|exact|none` (default balanced, or `$QW_PRESET`) picks the KV
+width, the context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights`, `--dflash` and `--fast-accept`
+override it. The rules are in [presets](presets.md). `info` reports `preset` (the name) and `settings`, the values it
+resolved to on this Mac:
 
 | field | meaning |
 |---|---|
@@ -78,6 +77,8 @@ context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--df
 | `mtp_weights`, `dflash` | file and directory names of the loaded draft weights, or null |
 | `rsplit`, `puniq`, `fast_exact` | exact kernel levers, and whether fast exact decoding is on (false: `exact`, `--exact-plain`) |
 | `exact` | greedy tokens equal plain greedy decoding with the 16-bit KV cache |
+| `fast_accept`, `lossy` | relaxed acceptance margin of greedy drafts; true: greedy tokens may differ from plain greedy decoding |
+| `dflash_adaptive` | false: DFlash drafts its full width every round (with a margin) |
 | `fits` | false: the weights do not fit the GPU working set |
 | `overrides` | flags that replaced a preset value |
 | `why` | one sentence each for `draft`, `kv`, `ctx`, `kernels` |
@@ -85,9 +86,9 @@ context, the drafter and its weights; `--kv`, `--ctx`, `--mtp-weights` and `--df
 With no explicit drafter, greedy requests use `mtp_default` or `dflash_default`. Sampling uses
 `mtp_default_sampled` unless JSON constraints enable the preset's DFlash drafter. `"draft": "none"`
 decodes plainly, as does `"mtp": 0`; `"draft": "preset"` is the default. Every reply says what drafted (`draft`).
-Greedy tokens are the same in every case (Muse Glimmer's tensor-op verify, its default on M5, is checked against the
-reference instead: `exact` false in `info`, [Glimmer drafting](muse-glimmer-dflash.md)). Sampled tokens follow the
-same distribution, but a given `seed` gives different tokens with and without drafts.
+Greedy tokens are the same in every case unless `settings.lossy` is true (Muse Glimmer's tensor-op verify, its
+default on M5, is checked against the reference instead: `exact` false in `info`, [Glimmer drafting](muse-glimmer-dflash.md)).
+Sampled tokens follow the same distribution, but a given `seed` gives different tokens with and without drafts.
 
 ## Streaming (v1)
 
@@ -110,7 +111,6 @@ A v0 engine ignores `stream` and replies once; `eryth server` then sends the who
 stream's deltas when it arrives.
 
 One request at a time (the server queues).
-
 
 ## Serve mode
 
@@ -135,7 +135,7 @@ next-token row is written inside `--dump-dir`; without that flag, or with a path
     encoding), not the pipe.
 - **Snapshots.**
   - Copied: the delta recurrent state (slot `cur`), the delta and PLE conv states, token history and next-token
-    logits. That is ~65 MB per snapshot.
+    logits: ~65 MB, plus up to 10.5 MB of DFlash KV ring.
   - Attention KV and indexer keys are shared with the live buffers by position. A snapshot gets its own copy of
     positions `[q, n)` only when the live state is about to overwrite them (copy-on-write at the next
     `prefill`/`generate`/`restore`). So `bytes` grows when you restore an older snapshot and write past it.
@@ -164,9 +164,9 @@ next-token row is written inside `--dump-dir`; without that flag, or with a path
   constrained requests. Replies add `spec_drafted`, `spec_accepted` and `passes`.
 - **`mtp`.** `generate` takes an optional `mtp` (0-3) when the engine has an MTP head (found by the preset, or
   `--mtp-weights FILE`); absent, the defaults in `info` apply. Each pass verifies the next token plus up
-  to `mtp` drafts from the MTP head. Greedy keeps the longest prefix the model agrees with; ordinary sampling uses speculative sampling,
+  to `mtp` MTP drafts. Greedy keeps the longest prefix the model agrees with; ordinary sampling is speculative,
   so the output follows the model's own distribution. Greedy output is the plain greedy output token for token
   (see [correctness](correctness.md#speculative-decoding)). With both `spec` and `mtp`, `mtp` is used.
-- **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set instead
+- **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set
   (`tools/prompts.py`, `docs/benchmarks.md`).
 

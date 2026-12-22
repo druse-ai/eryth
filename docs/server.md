@@ -107,14 +107,19 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
     engine that does not, the size at snapshot time is used.
 - **Images.** `image_url` content parts with `data:` URLs (PNG, JPEG, WebP, GIF); the server never fetches a URL.
   Limits, resizing and the timing fields: [vision](vision.md), [Muse Glimmer](glimmer-vision.md).
-- **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|max-context|exact|none`,
+- **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|fast-lossy|max-context|exact|none`,
   default balanced; [presets](presets.md)) loads the drafters `eryth drafters --model DIR` made, and every request
   drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding); Muse Glimmer drafts
   both with DFlash 2 and prompt lookup ([Glimmer drafting](muse-glimmer-dflash.md)). Greedy replies are the plain
-  greedy replies (Glimmer's default on M5 checks them against the reference instead), sampled ones follow the model's
-  distribution (a `seed` gives other tokens than without drafts). `--exact-plain` (or `--preset exact`) turns drafting
-  off. `timings.draft` says what drafted a reply, and `draft_n` / `draft_n_accepted` how many draft tokens there were
-  and how many were kept.
+  greedy replies (Glimmer's default on M5 checks them against the reference instead), except where a relaxed
+  acceptance margin applies: `fast-lossy` at 4 bits with the MTP head (at 8 bits, with DFlash or without a drafter it is
+  `balanced`), or `--fast-accept M` above 0 where something drafts. Those are lossy (`settings.lossy` in `/props`,
+  LOSSY in the engine ready line), and their drafts depend on neither timing nor cache history
+  ([presets](presets.md)); sampled ones follow the model's distribution (a `seed` gives other tokens than without
+  drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted a reply, and
+  `draft_n` / `draft_n_accepted` how many draft tokens there were and how many were kept.
+- **`--fast-accept M`** passes the relaxed acceptance margin to the engine (a finite number >= 0; above 0, lossy where
+  something drafts).
 - **Draft flags** replace the preset's choice for every request: `--mtp K` (1-3; the preset finds the head, or
   `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly
   (Qwen4; Muse Glimmer's prompt lookup is part of its DFlash drafting, and it refuses both). The two are exclusive.
@@ -127,7 +132,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
 - **Status lines.** For a person watching, the server writes one short line per event to stderr: the engine ready
-  (load time, model, preset, bits, context, KV bits, the default drafter), each request done (a counter, prompt tokens and how many came
+  (load time, model, preset, bits, context, KV bits, the default drafter, LOSSY and the margin when lossy), each request done (a counter, prompt tokens and how many came
   from the cache, prefill and decode speed, the drafter's acceptance rate when it drafted, the finish reason or
   `client gone` / `client not reading`, wall time), a client that leaves while queued or during prefill, and
   requests refused or failed. The numbers are the reply's `usage` and `timings`.

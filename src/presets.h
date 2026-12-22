@@ -1,4 +1,6 @@
-// Presets (--preset fastest|balanced|max-context|exact, default balanced; README "Presets").
+// Presets (--preset fastest|balanced|fast-lossy|max-context|exact, default balanced; docs/presets.md).
+// fast-lossy is the one lossy preset: balanced plus relaxed acceptance (--fast-accept 2), at 4 bits with the MTP head;
+// elsewhere it sets no margin and is balanced. It is never the default.
 // A preset fills in the settings the command line left open: KV width, context, the drafter and its weights, the
 // exact kernel levers. An explicit flag always wins. `--preset none` (or QW_PRESET=none) is the engine without
 // presets: fast exact decoding with the drafter rule in main() / serve_main() (CLI context 32768). preset_resolve() is
@@ -30,6 +32,9 @@ struct PresetReq {             // the command line; -1 / "" = not given
   bool serve = false;
   bool diag = false;           // a diagnostic run (--profile, --dump-logits, ...) needs the plain decode path
   int kv = -1, ctx = -1, spec = -1, mtp = -1, df = -1, rsplit = -1, puniq = -1;
+  int df_adapt = -1;           // QW_DFADAPT: 0 drafts DFlash's full width every round, 1 adapts it to GPU timing
+  double accept = -1;          // --fast-accept (or QW_FASTACC), checked by preset_accept: keep a draft within this
+                               // many logits of the top
   bool draft_auto = false, draft_test = false, plain = false, nonax = false;  // --exact-plain, --no-nax
   std::string mtpw, dfdir;     // "off": do not use one
 };
@@ -43,7 +48,10 @@ struct Preset {
   bool mtp_builtin = false;
   int rsplit = 1, puniq = 1;   // the engine's defaults
   bool fast_exact = false;     // fast exact decoding (eryth's default) on; false: --exact-plain
-  bool lossy = false;          // a lossy knob is on (--fast-accept, --fast-head 1, ...)
+  double accept = 0;           // relaxed acceptance margin in logits (0: a draft is kept only if it is the argmax)
+  bool accept_any = false;     // --fast-accept set it: it applies to every draft, not only to those the preset was timed with
+  int df_adapt = -1;           // DFlash width: 0 fixed (relaxed acceptance: see preset_resolve), 1 adaptive, -1 engine's
+  bool lossy = false;          // a lossy knob is on and something drafts (--fast-accept, --fast-head 1, ...)
   int ctx_est = 0;             // expected context (auto)
   bool fits = true;            // false: the weights do not fit the GPU working set with room to run
   double weights = 0;          // bytes of the model and the chosen drafters
@@ -51,13 +59,19 @@ struct Preset {
   std::vector<std::string> overrides;  // explicit flags that replaced a preset value
   bool found = false;          // drafter weights were found (on disk, not given)
   bool on() const { return name != "none"; }
+  // the margin of a serve request that drafts mtp tokens per pass with the MTP head (0: another drafter, or none)
+  double margin(int mtp) const { return accept_any || (draft == "mtp" && mtp == k) ? accept : 0; }
   bool exact() const { return kv == 16 && !lossy; }  // greedy output = plain greedy decoding with 16-bit KV
 };
 
 // presets.mm
+double preset_accept(const char* v, const char* what);  // a relaxed acceptance margin, or a clear error
 void preset_env(PresetReq& r);
 Preset preset_for(const std::string& model, const PresetReq& r);
 std::string preset_json(const Preset& p, int ctx);
+std::string preset_output_text(const Preset& p);
 void preset_log(const Preset& p, int ctx);
+struct Engine;
+void preset_apply(Engine& e, const Preset& p);  // the engine settings main() and serve_main() both take from it
 int presets_main(int argc, char** argv);
 int selftest_presets();

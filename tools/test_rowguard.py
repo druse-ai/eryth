@@ -70,9 +70,10 @@ class World:
     """The fake machine. fail = {probe: when}, when "always", "baseline" (after the gates, before the start) or "row"
     (after the start)."""
 
-    def __init__(self, fail=None, pressure="nominal"):
+    def __init__(self, fail=None, pressure="nominal", gpu_temp=41.0):
         self.fail = fail or {}
         self.pressure = pressure
+        self.gpu_temp = gpu_temp
         self.started = False
         self.events = []      # (event, virtual time)
         self.clock = Clock()
@@ -131,7 +132,7 @@ def run_guard(world, pause_sleep=0.0):
 
         def read(self):
             return {"thermal_pressure": None if world.failing("thermal_pressure") else world.pressure,
-                    "gpu_temp_c": None, "cpu_temp_c": None}
+                    "gpu_temp_c": world.gpu_temp, "cpu_temp_c": 45.0}
     rg.Thermal = FakeThermal
 
     real_stop = rg.Pauser.stop
@@ -280,6 +281,16 @@ class TestRowguard(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(info["contended_pid_rule"])
         self.assertIn("thermal_pressure", probes(info, "row_record"))
+
+    def test_missing_gpu_temperature_is_recorded(self):
+        # a laptop's power-gated GPU sensor reads nothing: the row runs (the gate does not use it), and says so
+        code, info = run_guard(World(gpu_temp=None))
+        self.assertEqual(code, 0)
+        self.assertFalse(info["contended_pid_rule"])
+        self.assertEqual(info["thermal_start"]["no_reading"], ["gpu_temp_c"])
+        self.assertIn("gpu_temp_c", probes(info, "start_record"))
+        code, info = run_guard(World())
+        self.assertEqual(info["thermal_start"]["no_reading"], [])
 
     def test_hot_start_is_refused(self):
         code, info = run_guard(World(pressure="moderate"))
