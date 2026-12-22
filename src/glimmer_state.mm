@@ -3,7 +3,7 @@
 #include "glimmer.h"
 #include "engine.h"
 #include "cli.h"
-#include "glimmer_json.h"
+#include "json_constraint.h"
 
 void Glimmer::live_prefill(const std::vector<int>& toks) {
   if (toks.empty()) return;
@@ -25,7 +25,7 @@ void Glimmer::live_prefill(const std::vector<int>& toks) {
 }
 
 std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::vector<int>& stop_ids, bool& hit_stop,
-                                        GlimmerJson* grammar) {
+                                        JsonConstraint* grammar) {
   hit_stop = false;
   passes = 0;
   std::vector<int> out;

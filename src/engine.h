@@ -9,6 +9,9 @@
 #include "store.h"
 
 // ------------------------------------------------------------------ engine
+class JsonConstraint;
+struct JsonSampler;
+
 struct Layer {
   bool linear;
   QMat hcA_down, hcA_inj, hcA_up, hcM_down, hcM_inj, hcM_up;
@@ -496,18 +499,19 @@ struct Engine {
   int mtp_wrong = getenv("QW_MTP_WRONG") ? atoi(getenv("QW_MTP_WRONG")) : 0;  // test: 1 every draft wrong, 2 some
 
   // Generate up to maxn tokens. Every emitted token is fed (feed_final: the last one too, so the live state holds it
-  // and nextlog the logits after it). Plain greedy keeps two passes in flight, chained on the GPU argmax. spec: up to
-  // spec prompt-lookup drafts per pass (greedy only); mtp: up to mtp MTP drafts per pass (greedy or sampled).
+  // and nextlog the logits after it). Unconstrained plain greedy chains two passes on the GPU argmax.
+  // Prompt lookup (spec) works for greedy and JSON requests. MTP also supports ordinary sampling.
+  // With a grammar, JsonSampler decides every emitted token from the target row, even during verification.
   std::vector<int> live_generate(int maxn, const SampleP& sp_, const std::vector<int>& stop_ids, bool& hit_stop,
-                                 int spec = 0, int mtp = 0, bool feed_final = true);
-  // DFlash 2 speculative decoding (greedy). Each round: enter the rows the last verify kept into the drafter's KV
+                                 int spec = 0, int mtp = 0, bool feed_final = true, JsonConstraint* grammar = nullptr);
+  // DFlash 2 speculative decoding (greedy or constrained). Each round: enter the rows the last verify kept into the drafter's KV
   // ring, draft up to df_k tokens after the anchor (the last emitted token) in one drafter pass, then verify anchor +
   // drafts in one target pass (smode 0, delta state per row) that also captures the rows' tapped features. The
   // longest agreeing prefix plus the target's next token is kept. The verify pass runs the decode kernels, whose
   // per-row arithmetic does not depend on the pass width (MTLMathModeSafe), so the output equals plain greedy
   // decode token for token. Invariant at the top of the loop: every emitted token but the last is fed.
   template <typename StopF>
-  void dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool feed_final, StopF is_stop);
+  void dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool feed_final, StopF is_stop, JsonSampler* json);
   int df_wrong = getenv("QW_DF_WRONG") ? atoi(getenv("QW_DF_WRONG")) : 0;  // test: 1 every draft wrong, 2 some
   const bool df_trace = getenv("QW_DFTRACE") != nullptr;  // print every DFlash round's width and time
   int df_adapt = getenv("QW_DFADAPT") ? atoi(getenv("QW_DFADAPT")) : 1;  // 0: always draft df_k
@@ -531,7 +535,7 @@ struct Engine {
   // Invariant at the top of the loop: every emitted token but the last is fed, none of them is a stop.
   template <typename StopF>
   void spec_loop(std::vector<int>& out, int& stop_at, int maxn, const SampleP& sp_, std::mt19937_64& rng, int K,
-                 bool use_mtp, bool feed_final, StopF is_stop, int fed0 = 0, const std::vector<int>* ptok0 = nullptr);
+                 bool use_mtp, bool feed_final, StopF is_stop, JsonSampler* json, int fed0 = 0, const std::vector<int>* ptok0 = nullptr);
 
 
   // One pass with an encoder per dispatch and GPU timestamps; prints time per kernel family.

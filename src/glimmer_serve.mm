@@ -3,7 +3,7 @@
 // found or given (docs/muse-glimmer-dflash.md says what each verify mode guarantees). No presets yet (info says so).
 #include "cli.h"
 #include "glimmer.h"
-#include "glimmer_json.h"
+#include "json_constraint.h"
 #include <poll.h>
 #include <sys/stat.h>
 
@@ -199,7 +199,7 @@ int glimmer_serve_main(int argc, char** argv) {
         }
       } else if (cmd == "generate") {
         GenReq gr = gen_req(q, Glimmer::NTMAX - 1);
-        GlimmerJson grammar;
+        JsonConstraint grammar;
         const bool constrained = q.field("response_format") != nullptr;
         if (bad.empty() && constrained && !grammar.init(model, e.S.VOCAB, line))
           q.fail("invalid response_format, stop_ids or tokenizer for Glimmer JSON decoding");
