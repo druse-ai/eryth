@@ -17,8 +17,9 @@ margin (fast-lossy without --fast-accept): a request with another MTP chain leng
 timed, decodes as `"draft": "none"` does.
 split: in the same serve process, a prompt prefilled in one call against the same prompt continued from a snapshot of
 its first part, with another reply generated in between (as `eryth server` reuses the previous prompt), both through
-the batched path. For every drafter loaded, 48 prompts cut 1, 2 and 9 tokens before their end give the same tokens
-and the same drafts offered and kept at each position.
+the batched path. For every drafter loaded, 48 prompts cut 1, 2 and 9 tokens before their end give the same tokens.
+With a margin (`settings.lossy`) the drafts offered and kept at each position are the same too. Without one they may
+differ: the decode kernels write the MTP entry of a cached prefix's last token, which cannot change the tokens.
 history and split need a prompt file of at least 3,600 tokens (their prompts are cut from it).
 Each row and `info` must report the preset asked for. The environment passes through,
 so `QW_DFADAPT=1` (DFlash's adaptive width with a margin) is the control that can differ. With `--preset fast-lossy`
@@ -93,6 +94,7 @@ SPLIT_N, SPLIT_LEN, SPLIT_CUTS, SPLIT_GEN = 48, 320, (1, 2, 9), 24
 
 def split_runs(e, info, prompt):
     out = []
+    keys = ("ids", "drafted_at", "accepted_at") if (info.get("settings") or {}).get("lossy") is True else ("ids",)
     step = (len(prompt) - SPLIT_LEN) // SPLIT_N
     for name, req in loaded_drafters(info).items():
         diff = []
@@ -109,7 +111,7 @@ def split_runs(e, info, prompt):
                 e(cmd="restore", name="split")
                 e(cmd="prefill", ids=p[-cut:], path="batched")
                 r = e(max_tokens=SPLIT_GEN, **req)
-                if any(r[k] != whole[k] for k in ("ids", "drafted_at", "accepted_at")):
+                if any(r[k] != whole[k] for k in keys):
                     diff.append({"prompt": i, "cut": cut, "ids_same": r["ids"] == whole["ids"],
                                  "first_diff": first_diff(r["ids"], whole["ids"]),
                                  "accepted_at": [whole["accepted_at"], r["accepted_at"]]})

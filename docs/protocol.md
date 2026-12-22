@@ -4,11 +4,11 @@ v1 has token streaming: `generate` with `"stream": true`, and the `cancel` comma
 behaves and replies as in v0. `info` says `"protocol": 1` and `"stream": true`.
 
 `eryth serve --model <dir> [--preset NAME] [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp K] [--mtp-weights FILE|off]
-[--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off]
-[--dump-dir DIR]` loads the model once and reads commands from stdin, one JSON object per line, answering each with
-one JSON line on stdout (logs go to stderr). The preset (default balanced, see Presets below) loads the drafters
-`eryth drafters` made, if it finds them (docs/design.md, fast exact decoding), unless `--exact-plain`; without any it
-prints one hint line to stderr (`--quiet` silences it).
+[--dflash DIR|off] [--fast-accept M] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax]
+[--tune FILE|off] [--dump-dir DIR]` loads the model once and reads commands from stdin, one JSON object per line,
+answering each with one JSON line on stdout (logs go to stderr). The preset (default balanced, see Presets below) loads
+the drafters `eryth drafters` made, if it finds them (docs/design.md, fast exact decoding), unless `--exact-plain`;
+without any it prints one hint line to stderr (`--quiet` silences it).
 
 Status lines on stderr, for a person watching: one when loading starts (with the preset), one when ready (load time,
 preset, bits, context, KV bits, the default drafter), one per `generate` (a counter, the tokens in the state, how many
@@ -66,8 +66,8 @@ of every request's prompt (before generation) and keep the newest K (what a snap
 
 `serve --preset fastest|balanced|fast-lossy|max-context|exact|none` (default balanced, or `$QW_PRESET`) picks the KV
 width, the context, the drafter and its weights; `--kv`, `--ctx`, `--mtp`, `--mtp-weights`, `--dflash` and
-`--fast-accept` override it. The rules are in [presets](presets.md). `info` reports `preset` (the name) and `settings`, the values it
-resolved to on this Mac:
+`--fast-accept` override it. The rules are in [presets](presets.md). `info` reports `preset` (the name) and
+`settings`, the values it resolved to on this Mac:
 
 | field | meaning |
 |---|---|
@@ -114,9 +114,10 @@ One request at a time (the server queues).
 
 ## Serve mode
 
-`build/eryth serve` (options at the top of this page) implements the protocol above (v1): `info`, `reset`, `prefill`, `generate` (streaming or not), `snapshot`, `restore`, `truncate`,
-`drop`, `cancel`, plus a debug `logits` command (`k`, and an optional `dump`: a file name under which the raw fp32
-next-token row is written inside `--dump-dir`; without that flag, or with a path instead of a name, it is an error).
+`build/eryth serve` (options above) implements this protocol: `info`, `reset`, `prefill`, `generate` (streaming or
+not), `snapshot`, `restore`, `truncate`, `drop`, `cancel`, plus a debug `logits` command (`k`, and an optional `dump`:
+a file name under which the raw fp32 next-token row is written inside `--dump-dir`; without that flag, or with a path
+instead of a name, it is an error).
 
 - **Ready signal.** Loading and paging in the weights takes ~10-20 s; the first reply comes after that. Send
   `info` first and wait for it.
@@ -163,8 +164,9 @@ next-token row is written inside `--dump-dir`; without that flag, or with a path
 - **`mtp`.** `generate` takes an optional `mtp` (0-3) when the engine has an MTP head (found by the preset, or
   `--mtp-weights FILE`); absent, the defaults in `info` apply. Each pass verifies the next token plus up
   to `mtp` MTP drafts. Greedy keeps the longest prefix the model agrees with; ordinary sampling is speculative,
-  so the output follows the model's own distribution. Greedy output is the plain greedy output token for token
-  (see [correctness](correctness.md#speculative-decoding)). With both `spec` and `mtp`, `mtp` is used.
+  so the output follows the model's own distribution. Greedy output is the plain greedy output token for token,
+  except with a margin (`settings.lossy`; [correctness](correctness.md#what-exact-means)). With both `spec` and
+  `mtp`, `mtp` is used.
 - **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set
   (`tools/prompts.py`, `docs/benchmarks.md`).
 

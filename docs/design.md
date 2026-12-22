@@ -52,9 +52,9 @@ with `--draft-test FILE:wrong`).
 
 ## Speculative decoding
 
-Each round verifies the next token plus K drafts in one pass of K+1 tokens. Conv rows and the delta slot advance
-only for kept tokens; KV is overwritten by position. Since verify reproduces sequential decode, drafted greedy
-output is the plain greedy output, whatever the drafts are.
+Each round verifies the next token plus K drafts in one pass. Conv rows and the delta slot advance only for kept
+tokens; KV is overwritten by position. So drafted greedy output is the plain greedy output, whatever the drafts are,
+except with a margin ([presets](presets.md)).
 
 - `--spec K`: prompt lookup (3-gram, then 2-gram), greedy only, K at most 3.
 - `--mtp K`: drafts from the model's multi-token-prediction head, greedy or sampled, K at most 3.

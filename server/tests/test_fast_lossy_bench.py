@@ -1,11 +1,13 @@
 """tools/bench/fast_lossy.sh's own checks, on a made-up engine (no GPU, no weights): `grid`, `quality` and `energy` fail when a
 config that asks for a relaxed acceptance margin gives a row that is not lossy (it would compare balanced with itself),
-and `repeat` runs a prompt that wraps the DFlash drafter's 2,048-slot KV ring."""
+and `repeat` runs a prompt that wraps the DFlash drafter's 2,048-slot KV ring. `repeat` also runs with the real
+tools/lossy_repeat.py on a made-up engine whose drafts, or tokens, depend on how the prompt was split."""
 
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +32,42 @@ echo "{\\"tag\\": \\"$tag\\", \\"decode_tps\\": 1, \\"settings\\": {\\"lossy\\":
 """
 ROWLIB = """row() { shift; "$@" >> "$RESULTS"; }
 """
+
+# `eryth` and `eryth serve` for tools/lossy_repeat.py: a reply is a function of the tokens in the state. After a prefill
+# in more than one call the run's preset in SPLIT_COUNTS keeps fewer drafts, and the one in SPLIT_IDS gives other tokens.
+SERVE = """#!%s
+import json, os, sys
+arg = lambda name: sys.argv[sys.argv.index(name) + 1]
+if sys.argv[1] == "presets":
+    sys.exit(0)
+preset = arg("--preset")
+settings = {"lossy": preset == "fast-lossy", "draft": "mtp", "draft_max": 2}
+if sys.argv[1] != "serve":
+    open(arg("--out"), "w").write("1 2 3")
+    print(json.dumps({"preset": preset, "settings": settings}))
+    sys.exit(0)
+state, saved = ([], 0), {}  # the tokens, and in how many calls they were prefilled
+for line in sys.stdin:
+    q, r = json.loads(line), {"ok": True}
+    ids, calls = state
+    if q["cmd"] == "info":
+        r.update(preset=preset, mtp=True, dflash=None, settings=settings)
+    elif q["cmd"] == "reset":
+        state = ([], 0)
+    elif q["cmd"] == "prefill":
+        state = (ids + q["ids"], calls + 1)
+    elif q["cmd"] == "snapshot":
+        saved[q["name"]] = state
+    elif q["cmd"] == "restore":
+        state = saved[q["name"]]
+    elif q["cmd"] == "generate":
+        n, split = q["max_tokens"], calls > 1
+        new = [(sum(ids) + 7 * i + (split and preset == os.environ.get("SPLIT_IDS"))) %% 1000 for i in range(n)]
+        kept = n // 2 - (split and preset == os.environ.get("SPLIT_COUNTS"))
+        state = (ids + new, calls)
+        r.update(ids=new, draft="mtp", drafted_at=[n], accepted_at=[kept], predicted_n=n, predicted_ms=1, predicted_tps=1)
+    print(json.dumps(r), flush=True)
+""" % sys.executable
 
 
 class TestFastLossyBench(unittest.TestCase):
@@ -104,6 +142,31 @@ class TestFastLossyBench(unittest.TestCase):
         rc, out = self.bench("repeat", LENGTHS="2048")
         self.assertEqual(rc, 1, out)
         self.assertIn("no prompt wraps the DFlash ring", out)
+
+    def repeat(self, **env):
+        """`repeat` with the default CONFIGS and the real tools/lossy_repeat.py: exit code, output, each config's result"""
+        shutil.copy(ROOT / "tools/lossy_repeat.py", self.root / "tools/lossy_repeat.py")
+        (self.root / "build/eryth").write_text(SERVE)
+        (self.root / "prompts/ids_16384.txt").write_text(" ".join(str(i * i % 997) for i in range(4000)))
+        shutil.rmtree(self.root / "out", ignore_errors=True)
+        rc, out = self.bench("repeat", **env)
+        return rc, out, {c: json.loads((self.root / f"out/repeat_{c}.json").read_text()) for c in ("balanced", "fast-lossy")}
+
+    def test_repeat_allows_other_draft_counts_only_without_a_margin(self):
+        # without a margin the MTP entry of a cached prefix's last token may give other drafts, never other tokens
+        rc, out, res = self.repeat(SPLIT_COUNTS="balanced")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(res["balanced"]["ok"] and res["fast-lossy"]["ok"], res)
+        rc, out, res = self.repeat(SPLIT_COUNTS="fast-lossy")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(res["balanced"]["ok"], res)
+        self.assertEqual([(len(d["differ"]), d["differ"][0]["ids_same"]) for d in res["fast-lossy"]["split"]], [(144, True)])
+
+    def test_repeat_fails_when_a_split_changes_the_tokens(self):
+        for preset, other in (("balanced", "fast-lossy"), ("fast-lossy", "balanced")):
+            rc, out, res = self.repeat(SPLIT_IDS=preset)
+            self.assertEqual(rc, 1, out)
+            self.assertEqual((res[preset]["ok"], res[other]["ok"]), (False, True), res)
 
 
 if __name__ == "__main__":

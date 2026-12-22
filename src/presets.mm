@@ -34,7 +34,7 @@ static long preset_ctx_fit(const PresetWeights& w, double ws, double weights, in
 static std::string fast_lossy_gain(const Preset& p, bool timed, bool m5) {
   if (p.accept != FAST_LOSSY_ACCEPT) return "not measured at this margin";
   if (p.draft == "dflash" && p.df_adapt == 0) return "not measured with DFlash at a fixed width";
-  if (!timed) return "gain not measured with these weights, drafts and KV width";
+  if (!timed) return "gain not measured with these weights, drafts, KV width and GPU kernels";
   return m5 ? "over balanced on M5 Max: +7.6% at 2K, +14.7% at 16K; not measured beyond 16K"
             : "over balanced on M4 Max and M4 Pro: +7.4-7.7% at 2K, +13.3-13.4% at 16K; not measured beyond 16K";
 }
@@ -141,8 +141,8 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
                 : p.name == "fastest" ? "fast exact decoding: every lever that keeps plain greedy output (today: balanced's)"
                 : "fast exact decoding: row split and parallel expert list, same arithmetic per token, cheaper verify passes";
   // fast-lossy sets its margin only where it was timed: 4-bit weights, 16-bit KV and the MTP head at the chain length
-  // balanced uses on this chip. Elsewhere (8 bits, DFlash, prompt lookup, nothing that drafts) it decodes as balanced
-  // does; --fast-accept still sets a margin there.
+  // balanced uses on this chip, with tensor ops where the GPU has them. Elsewhere (8 bits, DFlash, prompt lookup, an M5
+  // without tensor ops, nothing that drafts) it decodes as balanced does; --fast-accept still sets a margin there.
   const bool head = !p.mtpw.empty() || w.mtp_builtin, nax_off = h.nax_off || (h.nax && r.nonax);  // M5 without tensor ops
   const bool timed = w.bits == 4 && p.kv == 16 && p.draft == "mtp" && head && !nax_off && p.k == (m5 ? 2 : 1);
   p.accept = p.name == "fast-lossy" && timed ? FAST_LOSSY_ACCEPT : 0;
@@ -173,7 +173,8 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
   if (p.name == "fast-lossy" && !timed && r.accept < 0)
     p.why_kernels += p.draft == "none" ? "; no margin here: nothing drafts"
                                        : "; no margin here: fast-lossy is timed only at 4 bits with 16-bit KV and the MTP "
-                                         "head at its default chain length (--fast-accept 2 sets one anyway)";
+                                         "head at its default chain length, on M5 and later with tensor ops" +
+                                             std::string(nax_off ? ", which are off here" : "") + " (--fast-accept 2 sets one anyway)";
   if (r.rsplit >= 0) { p.rsplit = r.rsplit; over("--fast-rsplit"); }
   if (r.puniq >= 0) { p.puniq = r.puniq; over("--fast-puniq"); }
 
@@ -196,16 +197,22 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
 }
 
 // ------------------------------------------------------------------ this Mac and its files
+// tensor ops: the test Engine::init makes, from the GPU's generation, the macOS version (os: 26.2 or later) and QW_NAX
+static void host_nax(PresetHost& h, bool os, const char* env) {
+  const std::string& a = h.arch;
+  const size_t n = a.size();
+  const bool gpu = n >= 3 && isdigit(a[n - 3]) && isdigit(a[n - 2]) &&
+                   (a[n - 3] - '0') * 10 + (a[n - 2] - '0') >= (a[n - 1] == 'p' ? 18 : 17);
+  h.nax = env ? atoi(env) == 1 : gpu && os;
+  h.nax_off = gpu && !h.nax;
+}
 static PresetHost preset_host() {
   PresetHost h;
   const Chip c = chip_info();
   h.name = c.name; h.arch = c.arch; h.os = c.os; h.cores = c.cores;
-  if (@available(macOS 26.2, *)) {
-    const size_t n = c.arch.size();
-    if (n >= 3 && isdigit(c.arch[n - 3]) && isdigit(c.arch[n - 2]))
-      h.nax = (c.arch[n - 3] - '0') * 10 + (c.arch[n - 2] - '0') >= (c.arch[n - 1] == 'p' ? 18 : 17);
-  }
-  if (const char* e = getenv("QW_NAX")) { h.nax_off = h.nax && atoi(e) != 1; h.nax = atoi(e) == 1; }
+  bool os = false;
+  if (@available(macOS 26.2, *)) os = true;
+  host_nax(h, os, getenv("QW_NAX"));
   h.ram = (double)[NSProcessInfo processInfo].physicalMemory;
   h.ws = (double)MTLCreateSystemDefaultDevice().recommendedMaxWorkingSetSize;
   return h;
@@ -548,13 +555,26 @@ int selftest_presets() {
     ok("fast-lossy why: the gain per chip and length", has(a4.why_kernels, "+14.7% at 16K") &&
        has(a4.why_kernels, "not measured beyond 16K") && has(m44.why_kernels, "+13.3-13.4% at 16K") &&
        !has(m44.why_kernels, "near zero")); }
-  // tensor ops turned off on an M5 (--no-nax, QW_NAX=0): nobody timed that, with either chain length
-  for (int k : {-1, 1, 2}) for (bool env : {false, true}) {
+  // which Macs have tensor ops, and which M5s run without them
+  { struct { const char* arch; bool os; const char* env; bool nax, off; } hosts[] = {
+      {"applegpu_g17s", true, nullptr, true, false}, {"applegpu_g17s", true, "0", false, true}, {"applegpu_g17s", true, "1", true, false},
+      {"applegpu_g17s", false, nullptr, false, true}, {"applegpu_g17s", false, "0", false, true}, {"applegpu_g17p", true, nullptr, false, false},
+      {"applegpu_g16s", true, nullptr, false, false}, {"applegpu_g16s", false, nullptr, false, false}, {"applegpu_g16s", true, "0", false, false}};
+    for (const auto& x : hosts) {
+      PresetHost hh; hh.arch = x.arch; host_nax(hh, x.os, x.env);
+      ok("tensor ops from the GPU, macOS and QW_NAX", hh.nax == x.nax && hh.nax_off == x.off); } }
+  // an M5 without tensor ops (--no-nax, QW_NAX=0, macOS before 26.2): nobody timed that, with either chain length
+  for (int k : {-1, 1, 2}) for (int how : {0, 1, 2}) {
     PresetHost hh = m5; PresetReq q = req("fast-lossy"); q.mtp = k;
-    if (env) { hh.nax = false; hh.nax_off = true; } else q.nonax = true;
+    if (how == 0) q.nonax = true;
+    else { hh = PresetHost(); hh.arch = "applegpu_g17s"; hh.ram = m5.ram; hh.ws = m5.ws; host_nax(hh, how == 1, how == 1 ? "0" : nullptr); }
     p = preset_resolve(hh, w4, q);
-    ok("M5 without tensor ops: no margin, no gain quoted", p.draft == "mtp" && p.accept == 0 && !p.lossy &&
-       has(p.why_kernels, "no margin here") && !has(p.why_kernels, "%")); }
+    ok("M5 without tensor ops: no margin, no gain quoted, said in why", p.draft == "mtp" && p.accept == 0 && !p.lossy &&
+       has(p.why_kernels, "no margin here") && has(p.why_kernels, "tensor ops, which are off here") && !has(p.why_kernels, "%"));
+    q.accept = 2; p = preset_resolve(hh, w4, q);
+    ok("M5 without tensor ops, --fast-accept 2: a margin, no gain quoted", p.lossy && has(p.why_kernels, "GPU kernels") && !has(p.why_kernels, "%")); }
+  p = preset_resolve(m4, w8, req("fast-lossy"));
+  ok("no margin on an M4: nothing about tensor ops being off", has(p.why_kernels, "no margin here") && !has(p.why_kernels, "off here"));
   // serve --mtp K (eryth server --mtp K): the settings are those of the requests, which all draft K tokens
   for (const PresetHost& hh : {m4, m5}) for (int k : {1, 2, 3}) for (bool acc : {false, true}) {
     PresetReq q = req("fast-lossy"); q.serve = true; q.mtp = k; q.dfdir = "off"; if (acc) q.accept = 2;

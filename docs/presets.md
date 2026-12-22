@@ -31,8 +31,9 @@ drafter it decodes as `balanced`. Every other preset gives the plain greedy toke
 - **`fast-lossy`** is `balanced` plus relaxed acceptance (`--fast-accept 2`): a greedy verify pass keeps a draft
   token whose logit is within 2 of the row's top logit, where `balanced` keeps only the top token. Drafts are kept
   more often, and the output leaves plain greedy decoding after a few tokens ([measured](#fast-lossy-measured)).
-  - **Where.** The margin is set only where it was timed: 4-bit weights, 16-bit KV and the MTP head at `balanced`'s
-    chain length. Elsewhere (8 bits, DFlash, prompt lookup, another `--mtp K`, no drafter) `fast-lossy` decodes as
+  - **Where.** The margin is set only where it was timed: 4-bit weights, 16-bit KV, the MTP head at `balanced`'s
+    chain length and, on M5 and later, tensor ops. Elsewhere (8 bits, DFlash, prompt lookup, another `--mtp K`, no
+    drafter, or an M5 with tensor ops off: `--no-nax`, `QW_NAX=0` or macOS before 26.2) `fast-lossy` decodes as
     `balanced` does, and so does a request to `eryth serve` that names another drafter. Sampled requests are not
     affected.
   - **`--fast-accept M`** (CLI, `eryth serve`, `eryth server`, or `QW_FASTACC`) sets the margin for every drafter, a
@@ -111,9 +112,10 @@ stream; `balanced` agrees on all 256 in every cell).
 | | 16K | 108.4 (107.9-108.8) | 122.8 (122.7-122.9) | +13.3% | 3 / 228 |
 
 The table covers 2K and 16K prompts only. The data file also has 8-bit rows (M5 Max, DFlash, margin 2) at adaptive
-width: +0.5% at 2K (163.4 against 162.5) and +8.3% at 16K (151.5 against 139.9). There GPU timing picks the drafts, so
-the output is not repeatable (2 of 3 streams the same at 16K). With a margin DFlash drafts a fixed width, which no row
-times, so at 8 bits `fast-lossy` sets no margin. To reproduce those rows, ask for the margin and the adaptive width:
+width, measured on an earlier build of the preset: +0.5% at 2K (163.4 against 162.5) and +8.3% at 16K (151.5 against
+139.9). There GPU timing picks the drafts, so the output is not repeatable (2 of 3 streams the same at 16K). With a
+margin DFlash drafts a fixed width, which no row times, so at 8 bits `fast-lossy` sets no margin. To reproduce those
+rows, ask for the margin and the adaptive width:
 
 ```
 CONFIGS="balanced fast-lossy=QW_DFADAPT=1,--preset,fast-lossy,--fast-accept,2" \
@@ -133,9 +135,10 @@ CONFIGS="balanced fast-lossy=QW_DFADAPT=1,--preset,fast-lossy,--fast-accept,2" \
 - **Method.** mlx-community weights, 4-bit 8f55c01 and 8-bit b53e4e4, the drafters `balanced` picks (4-bit: the MTP
   head, 1 draft on M4, a chain of 2 on M5; 8-bit: DFlash, up to 3 drafts); `eryth-prompts-v1` 2K and 16K, context the
   prompt length plus 1,024, warm-up 1,024; every row through `tools/rowguard.py` in the GPU lock, contended rows
-  retried and left out (6 of 90). On the M4s the GPU temperature probe read nothing at most row starts, so rows there
-  rested 60 s instead of waiting for a temperature (`thermal_start.no_reading` names such probes). Runs: `tools/bench/fast_lossy.sh`, tables: `tools/bench/fast_lossy_table.py`, rows:
-  [`bench/fast-lossy-2026-12-18.jsonl`](bench/fast-lossy-2026-12-18.jsonl).
+  retried and left out (6 of 90). The 4-bit rows too come from an earlier build of the preset. On the M4s the GPU
+  temperature probe read nothing at most row starts, so rows there rested 60 s instead of waiting for a temperature
+  (`thermal_start.no_reading` names such probes). Runs: `tools/bench/fast_lossy.sh`, tables:
+  `tools/bench/fast_lossy_table.py`, rows: [`bench/fast-lossy-2026-12-18.jsonl`](bench/fast-lossy-2026-12-18.jsonl).
 - **Machines:** Mac Studio Mac17,14 (M5 Max, 18-core CPU: 6 Super + 12 Performance, 40-core GPU, 128 GB, 614 GB/s,
   macOS 27.2, wired limit 122,880 MB), MacBook Pro Mac16,6 (M4 Max, 16-core CPU, 40-core GPU, 48 GB, 546 GB/s, macOS
   26.6.2, wired limit 40,960 MB) and MacBook Pro Mac16,7 (M4 Pro, 14-core CPU, 20-core GPU, 48 GB, 273 GB/s, macOS
