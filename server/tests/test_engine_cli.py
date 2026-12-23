@@ -431,3 +431,17 @@ class TestGlimmerOptions(unittest.TestCase):
         r = run("--model", self.model, "--ids", self.ids, "--dflash", self.tmp.name, "--prefill-at", "3000")
         self.assertEqual(r.returncode, 1, r)
         self.assertIn("drafting refuses", r.stderr)
+
+
+class TestPrivate(unittest.TestCase):
+    """serve --private refuses to run with what writes down or prints its computations."""
+
+    def test_refusals(self):
+        with tempfile.TemporaryDirectory() as d:
+            for args, env, what in ((["--dump-dir", d], {}, "--dump-dir"), ([], {"QW_DUMP2": f"{d}/x"}, "QW_DUMP2"),
+                                    ([], {"QW_DFTRACE": "1"}, "QW_DFTRACE")):
+                for config in ({}, glimmer_config()):  # each engine reads the flags itself
+                    (Path(d) / "config.json").write_text(json.dumps(config))
+                    r = run("serve", "--model", d, "--private", *args, env=env)
+                    self.assertEqual((r.returncode, r.stdout), (1, ""))
+                    self.assertIn(what, r.stderr)

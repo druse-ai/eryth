@@ -1,0 +1,279 @@
+// Overwriting memory that held chats (wipe.h), and the self-test that searches for what is left.
+#define __STDC_WANT_LIB_EXT1__ 1  // memset_s: an overwrite the compiler may not drop
+#include "wipe.h"
+#include "cli.h"
+#include "glimmer.h"
+#include <atomic>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <malloc/malloc.h>
+#include <new>
+#include <set>
+
+#ifndef ERYTH_NO_SERVER
+extern "C" void eryth_make_private(void);  // server-rs/src/constraint.rs: the same for Rust's allocations
+#endif
+
+static std::atomic<bool> g_private{false};
+std::vector<id<MTLBuffer>>* g_watched = nullptr;
+
+bool is_private() { return g_private.load(std::memory_order_relaxed); }
+
+void make_private() {
+  const struct rlimit none = {0, 0};
+  if (setrlimit(RLIMIT_CORE, &none) != 0) die("--private: cannot turn core files off: %s", strerror(errno));
+  g_private = true;
+#ifndef ERYTH_NO_SERVER
+  eryth_make_private();
+#endif
+}
+
+std::string private_refused() {
+  for (const char* k : {"QW_DUMP2", "QW_DFTRACE"})
+    if (getenv(k)) return std::string("--private: ") + k + " writes what the engine computes";
+  return "";
+}
+
+// ------------------------------------------------------------------ operator new and delete
+// The other forms (arrays, sized, nothrow) call these.
+static void wiped_free(void* p) noexcept {
+  if (p && is_private()) {
+    const size_t n = malloc_size(p);
+    memset_s(p, n, 0, n);
+  }
+  free(p);
+}
+static void* take(size_t n, size_t align) {
+  while (true) {
+    void* p = nullptr;
+    if (!align) p = malloc(n ? n : 1);
+    else if (posix_memalign(&p, std::max(align, sizeof(void*)), n ? n : 1) != 0) p = nullptr;
+    if (p) return p;
+    const std::new_handler h = std::get_new_handler();
+    if (!h) throw std::bad_alloc();
+    h();
+  }
+}
+void* operator new(size_t n) { return take(n, 0); }
+void* operator new(size_t n, std::align_val_t a) { return take(n, (size_t)a); }
+void operator delete(void* p) noexcept { wiped_free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { wiped_free(p); }
+
+// ------------------------------------------------------------------ GPU buffers
+void Wiper::shred(id<MTLCommandQueue> q, const std::vector<id<MTLBuffer>>& bufs) {
+  if (!is_private() || std::none_of(bufs.begin(), bufs.end(), [](id<MTLBuffer> b) { return b != nil; })) return;
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    if (!bl) die("purge: no command encoder");
+    for (id<MTLBuffer> b : bufs)
+      if (b) [bl fillBuffer:b range:NSMakeRange(0, b.length) value:0];
+    [bl endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) die("purge: the GPU did not overwrite the buffers");
+  }
+}
+
+// ------------------------------------------------------------------ stdin and stdout
+WipedStdio::WipedStdio() {
+  if (!is_private()) return;
+  in.resize(1 << 16);
+  out.resize(1 << 16);
+  if (setvbuf(stdin, in.data(), _IOFBF, in.size()) != 0 || setvbuf(stdout, out.data(), _IOFBF, out.size()) != 0)
+    die("--private: cannot set the stdio buffers");
+}
+void WipedStdio::wipe() {
+  if (in.empty()) return;
+  fflush(stdout);
+  memset_s(out.data(), out.size(), 0, out.size());
+  // Darwin's FILE: _p is the next unread byte, _r how many there are
+  const size_t at = stdin->_r > 0 ? (size_t)((char*)stdin->_p - in.data()) : 0, n = stdin->_r > 0 ? (size_t)stdin->_r : 0;
+  if (at + n > in.size()) die("purge: stdin is not in its buffer");
+  memset_s(in.data(), at, 0, at);
+  memset_s(in.data() + at + n, in.size() - at - n, 0, in.size() - at - n);
+}
+
+// ------------------------------------------------------------------ self-test (needs a GPU and a model)
+// Token ids the test must not find in its own notes: kept with some bits flipped.
+struct Masked {
+  static constexpr int M = 0x2a55aa55;
+  std::vector<int> v;
+  void add(const std::vector<int>& ids) { for (int x : ids) v.push_back(x ^ M); }
+  std::vector<int> plain() const { std::vector<int> r; for (int x : v) r.push_back(x ^ M); return r; }
+};
+
+// Two neighbouring ids of a chat, as the engine holds them (int32) or as its messages write them ("12345,2"...).
+struct Traces {
+  static constexpr uint64_t M = 0x5aa5c33c69960ff0ull;
+  std::vector<uint64_t> known;  // sorted, masked
+  std::vector<bool> maybe = std::vector<bool>(1 << 20);
+  static size_t slot(uint64_t x) { return (x * 0x9E3779B97F4A7C15ull) >> 44; }
+  void add(const std::vector<int>& ids) {
+    for (size_t i = 0; i + 1 < ids.size(); ++i) {
+      if (ids[i] < 10000 || ids[i + 1] < 10000 || ids[i] == ids[i + 1]) continue;
+      uint64_t x;
+      memcpy(&x, &ids[i], 8);
+      put(x);
+      const std::string t = std::to_string(ids[i]) + "," + std::to_string(ids[i + 1]);
+      memcpy(&x, t.data(), 8);
+      put(x);
+    }
+    std::sort(known.begin(), known.end());
+  }
+  void put(uint64_t x) { known.push_back(x ^ M); maybe[slot(x ^ M)] = true; }
+  bool has(uint64_t x) const { return maybe[slot(x ^ M)] && std::binary_search(known.begin(), known.end(), x ^ M); }
+};
+
+// How many traces the memory this process can write holds.
+static long search_memory(const Traces& t) {
+  const size_t CHUNK = 1 << 20;
+  uint8_t* const buf = (uint8_t*)mmap(nullptr, CHUNK + 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (buf == MAP_FAILED) die("selftest-purge: mmap failed");
+  long found = 0;
+  size_t seen = 0;
+  mach_vm_address_t a = 0;
+  natural_t depth = 0;
+  while (true) {
+    mach_vm_size_t n = 0;
+    vm_region_submap_info_data_64_t r;
+    mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (mach_vm_region_recurse(mach_task_self(), &a, &n, &depth, (vm_region_recurse_info_t)&r, &c) != KERN_SUCCESS) break;
+    if (r.is_submap) { ++depth; continue; }
+    const bool ours = (uint8_t*)a <= buf && buf < (uint8_t*)a + n;
+    if ((r.protection & VM_PROT_WRITE) && (r.pages_resident || r.pages_swapped_out) && !ours) {
+      for (mach_vm_size_t o = 0; o < n; o += CHUNK) {
+        const size_t want = (size_t)std::min<mach_vm_size_t>(CHUNK + 8, n - o);
+        mach_vm_size_t got = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), a + o, want, (mach_vm_address_t)buf, &got) != KERN_SUCCESS) continue;
+        seen += got;
+        for (size_t i = 0; i + 8 <= got && i < CHUNK; ++i) {
+          uint64_t x;
+          memcpy(&x, buf + i, 8);
+          found += x && t.has(x);
+        }
+      }
+    }
+    a += n;
+  }
+  munmap(buf, CHUNK + 8);
+  if (seen < CHUNK) die("selftest-purge: could not read this process's memory");
+  return found;
+}
+
+// Bytes that are not zero, over all buffers.
+static size_t nonzero(const std::vector<id<MTLBuffer>>& bufs) {
+  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> q = [dev newCommandQueue];
+  const size_t CHUNK = 64 << 20;
+  id<MTLBuffer> to = [dev newBufferWithLength:CHUNK options:MTLResourceStorageModeShared];
+  size_t bad = 0;
+  for (id<MTLBuffer> b : bufs)
+    for (size_t o = 0; o < b.length; o += CHUNK)
+      @autoreleasepool {
+        const size_t n = std::min(CHUNK, (size_t)b.length - o);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:b sourceOffset:o toBuffer:to destinationOffset:0 size:n];
+        [bl endEncoding];
+        [cb commit];
+        Engine::wait_ok(cb, "selftest-purge");
+        const uint8_t* p = (const uint8_t*)to.contents;
+        for (size_t i = 0; i < n; ++i) bad += p[i] != 0;
+      }
+  return bad;
+}
+
+int selftest_purge(int argc, char** argv) {
+  std::vector<id<MTLBuffer>> bufs;
+  g_watched = &bufs;
+  make_private();  // this test's own strings
+  int in[2], out[2];
+  const int report = dup(1);
+  if (report < 0 || pipe(in) || pipe(out) || dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0) die("selftest-purge: %s", strerror(errno));
+  std::vector<std::string> args = {"eryth", "serve", "--model", argv[2], "--ctx", "8192", "--exact-plain", "--preset", "none", "--private"};
+  for (int i = 3; i < argc; ++i) args.push_back(argv[i]);
+  std::thread serve([&] {
+    std::vector<char*> av;
+    for (auto& a : args) av.push_back(a.data());
+    if ((is_glimmer(argv[2]) ? glimmer_serve_main : serve_main)((int)av.size(), av.data()) != 0) die("selftest-purge: serve failed");
+  });
+  int bad = 0;
+  auto check = [&](const char* what, bool ok) { dprintf(report, "%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+  auto call = [&](const std::string& cmd) {
+    const std::string line = cmd + "\n";
+    for (size_t o = 0; o < line.size();) {
+      const ssize_t n = write(in[1], line.data() + o, line.size() - o);
+      if (n <= 0) die("selftest-purge: write: %s", strerror(errno));
+      o += (size_t)n;
+    }
+    std::string got;
+    while (got.empty() || got.back() != '\n') {
+      std::vector<char> b(1 << 16);
+      const ssize_t n = read(out[0], b.data(), b.size());
+      if (n <= 0) die("selftest-purge: read: %s", strerror(errno));
+      got.append(b.data(), (size_t)n);
+    }
+    ServeReq r(got);
+    if (!r.bad.empty() || !r.flag("ok")) die("selftest-purge: %s: %s", cmd.substr(0, 40).c_str(), got.substr(0, 200).c_str());
+    return r;
+  };
+  ServeReq info = call("{\"cmd\": \"info\"}");
+  check("info says the process is private and can purge", info.flag("purge"));
+  const int vocab = (int)info.inum("vocab", 0, 20000, INT32_MAX);
+  if (!vocab) die("selftest-purge: needs a vocabulary of at least 20000");
+  Traces t;
+  std::mt19937_64 rng(std::random_device{}());
+  auto prompt = [&](int n) {
+    std::vector<int> v;
+    for (int i = 0; i < n; ++i) v.push_back(10000 + (int)(rng() % (uint64_t)(vocab - 10000)));
+    t.add(v);
+    Masked m;
+    m.add(v);
+    return m;
+  };
+  auto prefill = [&](const Masked& m) { call("{\"cmd\": \"prefill\", \"ids\": " + jints(m.plain()) + "}"); };
+  auto generate = [&] {
+    const std::vector<int> v = call("{\"cmd\": \"generate\", \"max_tokens\": 24, \"stop_ids\": [], \"draft\": \"none\"}").ints("ids");
+    t.add(v);
+    Masked m;
+    m.add(v);
+    return m.v;
+  };
+  auto named = [&](const char* cmd, const char* name) { call(std::string("{\"cmd\": \"") + cmd + "\", \"name\": \"" + name + "\"}"); };
+  const Masked p = prompt(700), q = prompt(90);
+  prefill(p);
+  const std::vector<int> a = generate();
+  named("snapshot", "a");
+  prefill(q);
+  named("snapshot", "b");
+  const std::vector<int> b = generate();
+  check("the model answers", a.size() == 24 && b.size() == 24);
+  dprintf(report, "     distinct ids in its answers: %zu and %zu\n", std::set<int>(a.begin(), a.end()).size(), std::set<int>(b.begin(), b.end()).size());
+  ServeReq r = call("{\"cmd\": \"purge\"}");
+  check("a purge empties the live state and keeps the snapshots",
+        r.inum("n_tokens", -1, 0, INT32_MAX) == 0 && r.field("snapshot_bytes") && r.field("snapshot_bytes")->o.size() == 2);
+  named("restore", "b");
+  check("a snapshot taken before a purge continues as before", generate() == b);
+  named("restore", "a");
+  prefill(q);
+  check("so does one that shared the live KV", generate() == b);
+  const long traces = search_memory(t);
+  const size_t bytes = nonzero(bufs);
+  dprintf(report, "     before the last purge: %ld traces in memory, %zu bytes in %zu GPU buffers\n", traces, bytes, bufs.size());
+  check("the search finds a chat that is there", traces > 0 && bytes > 0);
+  named("drop", "a");
+  named("drop", "b");
+  call("{\"cmd\": \"purge\"}");
+  const long left = search_memory(t);
+  const size_t left_bytes = nonzero(bufs);
+  dprintf(report, "     after it: %ld traces in memory, %zu bytes in GPU buffers\n", left, left_bytes);
+  check("nothing of the chats is left in memory", left == 0);
+  check("nothing of them is left in GPU buffers", left_bytes == 0);
+  prefill(p);
+  check("the engine answers as before the purge", generate() == a);
+  close(in[1]);  // the server is gone
+  serve.join();
+  check("nothing is left when the server is gone", search_memory(t) == 0 && nonzero(bufs) == 0);
+  return bad ? 1 : 0;
+}

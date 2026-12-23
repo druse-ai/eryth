@@ -209,6 +209,8 @@ def main():
                 live, live_im = [], []
                 r["n_tokens"] = 0
             elif cmd == "purge":
+                if not a.private:
+                    raise ValueError("purge needs eryth serve --private")
                 if os.environ.get("MOCK_PURGE_FAILS") == "1":
                     raise ValueError("purge: refused")
                 live, live_im = [], []

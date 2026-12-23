@@ -213,7 +213,7 @@ bool Glimmer::evict_snap() {
   for (int i = 1; i < (int)snaps.size(); ++i) if (snaps[i].used < snaps[vi].used) vi = i;
   fprintf(stderr, "[eryth] evicting snapshot %s (%zu bytes): GPU memory budget\n", snaps[vi].name.c_str(), snap_bytes(snaps[vi]));
   evicted.push_back(snaps[vi].name);
-  snaps.erase(snaps.begin() + vi);
+  erase_snap(vi);
   return true;
 }
 
@@ -233,7 +233,7 @@ size_t Glimmer::take_snapshot(const std::string& name) {
   if ((size_t)dev.currentAllocatedSize + need > snap_budget()) return 0;
   Snap s;
   s.name = name; s.n = n_tokens; s.df_n = df_n; s.toks = live_toks; s.imgs = live_imgs; s.nextlog = nextlog; s.used = ++use_clock;
-  s.kv = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
+  s.kv = watched([dev newBufferWithLength:need options:MTLResourceStorageModePrivate]);  // not raw(): nil is an answer
   if (!s.kv) return 0;
   snap_copy(s, true);
   snaps.push_back(std::move(s));
@@ -269,5 +269,17 @@ std::string Glimmer::rewind(int n) {
 }
 
 void Glimmer::drop_snap(const std::string& name) {
-  snaps.erase(std::remove_if(snaps.begin(), snaps.end(), [&](const Snap& s) { return s.name == name; }), snaps.end());
+  for (size_t i = snaps.size(); i-- > 0;) if (snaps[i].name == name) erase_snap(i);
+}
+
+void Glimmer::erase_snap(size_t i) {
+  Wiper::shred(queue, {snaps[i].kv});
+  snaps.erase(snaps.begin() + i);
+}
+
+void Glimmer::purge() {
+  wiper.wipe(queue);
+  reset();
+  std::vector<int>().swap(live_toks);  // freed, not only empty: overwritten (wipe.h)
+  std::vector<float>().swap(nextlog);
 }

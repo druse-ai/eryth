@@ -62,11 +62,11 @@ id<MTLComputePipelineState> Engine::pso(const std::string& name) {
   return p;
 }
 
-id<MTLBuffer> Engine::mk(size_t bytes, bool shared) {
+id<MTLBuffer> Engine::raw(size_t bytes, bool shared) {
   id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16)
                                      options:shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
   if (!b) die("alloc %zu failed", bytes);
-  return b;
+  return watched(b);
 }
 
 void Engine::wait_ok(id<MTLCommandBuffer> cb, const char* what) {

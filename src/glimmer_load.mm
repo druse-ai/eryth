@@ -103,11 +103,11 @@ size_t Glimmer::put(const std::vector<float>& v) {
   return o;
 }
 
-id<MTLBuffer> Glimmer::mk(size_t bytes, bool shared) {
+id<MTLBuffer> Glimmer::raw(size_t bytes, bool shared) {
   id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16)
                                      options:shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
   if (!b) die("alloc %zu failed", bytes);
-  return b;
+  return watched(b);
 }
 
 id<MTLComputePipelineState> Glimmer::pso(const char* name) {

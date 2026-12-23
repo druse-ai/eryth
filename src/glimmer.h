@@ -6,6 +6,7 @@
 #include "json.h"
 #include "store.h"
 #include "vision.h"
+#include "wipe.h"
 #include <array>
 #include <functional>
 #include <map>
@@ -78,7 +79,9 @@ struct Glimmer {
   void alloc();
   GMat mat(const std::string& n, int rows, int K);
   size_t put(const std::vector<float>& v);
-  id<MTLBuffer> mk(size_t bytes, bool shared = false);
+  id<MTLBuffer> raw(size_t bytes, bool shared = false);
+  id<MTLBuffer> mk(size_t bytes, bool shared = false) { id<MTLBuffer> b = raw(bytes, shared); wiper.hold(b); return b; }
+  Wiper wiper;  // of mk()'s buffers; raw() is for weights and what is let go earlier (as in struct Engine)
   id<MTLComputePipelineState> pso(const char* name);
 
   int mvnsg = getenv("GL_MVNSG") ? atoi(getenv("GL_MVNSG")) : 2;  // decode matvec: simdgroups per threadgroup
@@ -212,6 +215,8 @@ struct Glimmer {
   uint64_t use_clock = 0;
   size_t snap_bytes(const Snap& s) const { return (s.kv ? s.kv.length : 0) + s.nextlog.size() * 4 + s.toks.size() * 4; }
   size_t snap_budget() const;
+  void erase_snap(size_t i);
+  void purge();       // reset(), and in a private process overwrite what the live state was; snapshots stay
   bool evict_snap();  // drop the least recently used one; false: there is none
   bool snap_is_prefix(const Snap& s) const;  // of the live state: the same tokens and images
   size_t take_snapshot(const std::string& name);  // 0: does not fit the budget

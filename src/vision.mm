@@ -188,7 +188,7 @@ void Engine::vision_compile() {
   };
   const VisionCfg& c = vis->c;
   if (vis->patch_hwc) {
-    id<MTLBuffer> w = mk((size_t)vis->patch.out * vis->patch.in * 2, true);
+    id<MTLBuffer> w = raw((size_t)vis->patch.out * vis->patch.in * 2, true);
     patch_channels_first(vis->patch_hwc, (uint16_t*)w.contents, vis->patch.out, c.patch);
     vis->patch.w = {w, 0};
   }
@@ -207,6 +207,7 @@ void Engine::vision_compile() {
 
 // One image through the tower; its features (bf16, one row of HID per token) go to out at row out_row.
 void Engine::vision_run(const ImageIn& im, id<MTLBuffer> out, int out_row) {
+  const Wiper::Scope scope(wiper, queue);
   const Vision& v = *vis;
   const VisionCfg& c = v.c;
   const int gh = im.h / c.patch, gw = im.w / c.patch, N = gh * gw, H = c.hid, D = H / c.heads, M2 = c.merge * c.merge;
@@ -364,8 +365,8 @@ std::string Engine::add_images(const std::vector<int>& ids, const std::vector<Im
   while (!fits(need)) if (!evict_lru(nullptr)) return "images: not enough GPU memory for an image of this size";
   const double t0 = now_s();
   vision_compile();
-  img_feat = mk(rows * S.HID * 2, true);
-  img_rows = mk((size_t)CMAX * 4, true);
+  img_feat = raw(rows * S.HID * 2, true);
+  img_rows = raw((size_t)CMAX * 4, true);
   img_at.assign(ids.size(), -1);
   img_pos0 = n_tokens;
   int row = 0;
@@ -379,11 +380,16 @@ std::string Engine::add_images(const std::vector<int>& ids, const std::vector<Im
   return "";
 }
 
-void Engine::drop_features() { img_feat = img_rows = nil; img_at.clear(); }
+void Engine::drop_features() {
+  Wiper::shred(queue, {img_feat, img_rows});
+  img_feat = img_rows = nil;
+  img_at.clear();
+}
 
 // ------------------------------------------------------------------ in the text model's passes
 void Engine::set_positions() {
   rope_nd[0] = rope_nd[1] = 0;
+  Wiper::shred(queue, {rope_tab});
   if (live_imgs.empty()) { rope_tab = nil; return; }
   vision_compile();
   std::vector<int> tab;
