@@ -1,6 +1,7 @@
 #!/bin/bash
 # What `eryth serve --private` leaves in memory after a purge, on models of random weights (tools/synthetic_model.py):
-# searches the process's memory and its GPU buffers for the chats. Needs a GPU, 200 MB of disk and about 15 seconds.
+# searches the process's memory and its GPU buffers for the chats, with images and every drafter. Needs a GPU, 400 MB of
+# disk and about a minute.
 #   tools/purge_check.sh [ERYTH_BINARY]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,8 +14,10 @@ run() {
 }
 for m in qwen4 glimmer; do python3 tools/synthetic_model.py "$m" "$tmp/$m"; done
 run "$tmp/qwen4"
-run "$tmp/qwen4" --kv 8
+run "$tmp/qwen4" --kv 8 --dflash "$tmp/qwen4/dflash"
+QW_FASTVP=1 run "$tmp/qwen4" --dflash "$tmp/qwen4/dflash"  # drafts checked by the batched pass and head
 run "$tmp/glimmer"
+run "$tmp/glimmer" --dflash "$tmp/glimmer/dflash"
 # a server that is killed while the engine streams: the engine stops by itself and purges on its way out, instead of
 # dying of the broken pipe
 for m in qwen4 glimmer; do

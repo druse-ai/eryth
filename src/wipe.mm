@@ -8,6 +8,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <malloc/malloc.h>
+#include <map>
 #include <new>
 #include <set>
 
@@ -131,10 +132,13 @@ struct Traces {
     for (size_t i = 0; i + 2 < ids.size(); ++i) {
       if (ids[i] < 10000 || ids[i + 1] < 10000 || ids[i + 2] < 10000 || ids[i] == ids[i + 1]) continue;
       put(&ids[i]);
-      put((std::to_string(ids[i]) + "," + std::to_string(ids[i + 1]) + ",").data());
+      std::string text;
+      text.reserve(32);  // on the heap, where it is overwritten: a short string is on the stack
+      put((text += std::to_string(ids[i]) + ",", text += std::to_string(ids[i + 1]) + ",").data());
     }
-    std::sort(known.begin(), known.end());
+    sort();
   }
+  void sort() { std::sort(known.begin(), known.end()); }
   void put(const void* p) { known.push_back(masked(p)); maybe[slot(known.back().first)] = true; }
   bool has(const void* p) const {
     const auto k = masked(p);
@@ -174,14 +178,17 @@ static long search_memory(const Traces& t) {
   return found;
 }
 
-// Bytes that are not zero, over all buffers.
-static size_t nonzero(const std::vector<id<MTLBuffer>>& bufs) {
+// Bytes that are not zero, over all buffers. Those that hold weights, made as the engine loads, do not count while they
+// hold just what they did then: `start` gets the hash of every buffer that is not empty, if it is given to be filled.
+static size_t nonzero(const std::vector<id<MTLBuffer>>& bufs, std::map<void*, uint64_t>& start, bool fill = false) {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> q = [dev newCommandQueue];
   const size_t CHUNK = 64 << 20;
   id<MTLBuffer> to = [dev newBufferWithLength:CHUNK options:MTLResourceStorageModeShared];
   size_t bad = 0;
-  for (id<MTLBuffer> b : bufs)
+  for (id<MTLBuffer> b : bufs) {
+    size_t set = 0;
+    uint64_t hash = 0;
     for (size_t o = 0; o < b.length; o += CHUNK)
       @autoreleasepool {
         const size_t n = std::min(CHUNK, (size_t)b.length - o);
@@ -192,9 +199,35 @@ static size_t nonzero(const std::vector<id<MTLBuffer>>& bufs) {
         [cb commit];
         Engine::wait_ok(cb, "selftest-purge");
         const uint8_t* p = (const uint8_t*)to.contents;
-        for (size_t i = 0; i < n; ++i) bad += p[i] != 0;
+        for (size_t i = 0; i < n; ++i) { set += p[i] != 0; hash = (hash ^ p[i]) * 0x100000001b3ull; }
       }
+    void* const key = (__bridge void*)b;
+    if (fill && set) start[key] = hash;
+    if (const auto s = start.find(key); s == start.end() || s->second != hash) bad += set;
+  }
   return bad;
+}
+
+static std::string base64(const uint8_t* p, int n) {  // n: a multiple of 3
+  static const char* const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string s;
+  s.reserve(32);  // see Traces::add
+  for (int i = 0; i < n; i += 3) {
+    const unsigned x = (unsigned)p[i] << 16 | (unsigned)p[i + 1] << 8 | p[i + 2];
+    for (int k = 18; k >= 0; k -= 6) s += A[x >> k & 63];
+  }
+  return s;
+}
+
+// The id of the model's image token (config.json).
+static int image_token(const std::string& dir) {
+  const std::string s = read_file(dir + "/config.json");
+  JP p{s.data(), s.data() + s.size()};
+  const JV c = p.doc();
+  const JV* v = p.bad ? nullptr : c.get("image_token_id");
+  long long x = 0;
+  if (!v || !v->is_int(0, INT32_MAX, &x)) die("selftest-purge: no image_token_id");
+  return (int)x;
 }
 
 int selftest_purge(int argc, char** argv) {
@@ -204,12 +237,15 @@ int selftest_purge(int argc, char** argv) {
   int in[2], out[2];
   const int report = dup(1);
   if (report < 0 || pipe(in) || pipe(out) || dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0) die("selftest-purge: %s", strerror(errno));
-  std::vector<std::string> args = {"eryth", "serve", "--model", argv[2], "--ctx", "8192", "--exact-plain", "--preset", "none", "--private"};
+  const bool glimmer = is_glimmer(argv[2]);
+  std::vector<std::string> args = {"eryth", "serve", "--model", argv[2], "--ctx", "8192", "--preset", "none", "--private"};
   for (int i = 3; i < argc; ++i) args.push_back(argv[i]);
+  // only the drafters given: not one found on this Mac (Muse Glimmer's --exact-plain would drop that one too)
+  if (!glimmer || std::find(args.begin(), args.end(), "--dflash") == args.end()) args.push_back("--exact-plain");
   std::thread serve([&] {
     std::vector<char*> av;
     for (auto& a : args) av.push_back(a.data());
-    if ((is_glimmer(argv[2]) ? glimmer_serve_main : serve_main)((int)av.size(), av.data()) != 0) die("selftest-purge: serve failed");
+    if ((glimmer ? glimmer_serve_main : serve_main)((int)av.size(), av.data()) != 0) die("selftest-purge: serve failed");
   });
   int bad = 0;
   auto check = [&](const char* what, bool ok) { dprintf(report, "%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
@@ -235,6 +271,8 @@ int selftest_purge(int argc, char** argv) {
   check("info says the process is private and can purge", info.flag("purge"));
   const int vocab = (int)info.inum("vocab", 0, 20000, INT32_MAX);
   if (!vocab) die("selftest-purge: needs a vocabulary of at least 20000");
+  std::map<void*, uint64_t> weights;
+  if (const size_t n = nonzero(bufs, weights, true); n) dprintf(report, "     %zu of its GPU buffers hold weights\n", weights.size());
   Traces t;
   std::mt19937_64 rng(std::random_device{}());
   auto prompt = [&](int n) {
@@ -247,9 +285,12 @@ int selftest_purge(int argc, char** argv) {
   };
   auto prefill = [&](const Masked& m) { call("{\"cmd\": \"prefill\", \"ids\": " + jints(m.plain()) + "}"); };
   // sampled hot, from a fixed seed: a small change of the logits gives other tokens
-  auto generate = [&] {
-    const std::vector<int> v = call("{\"cmd\": \"generate\", \"max_tokens\": 24, \"stop_ids\": [], \"draft\": \"none\", "
-                                    "\"temperature\": 1.5, \"seed\": 1}").ints("ids");
+  const std::string hot = "\"temperature\": 1.5, \"seed\": 1", plain = "\"draft\": \"none\", " + hot;
+  long drafted = 0;
+  auto generate = [&](const std::string& how) {
+    ServeReq r = call("{\"cmd\": \"generate\", \"max_tokens\": 24, \"stop_ids\": [], " + how + "}");
+    drafted = (long)r.inum("spec_drafted", 0, 0, INT32_MAX);
+    const std::vector<int> v = r.ints("ids");
     t.add(v);
     Masked m;
     m.add(v);
@@ -258,11 +299,11 @@ int selftest_purge(int argc, char** argv) {
   auto named = [&](const char* cmd, const char* name) { call(std::string("{\"cmd\": \"") + cmd + "\", \"name\": \"" + name + "\"}"); };
   const Masked p = prompt(700), q = prompt(90);
   prefill(p);
-  const std::vector<int> a = generate();
+  const std::vector<int> a = generate(plain);
   named("snapshot", "a");
   prefill(q);
   named("snapshot", "b");
-  const std::vector<int> b = generate();
+  const std::vector<int> b = generate(plain);
   check("the model answers", a.size() == 24 && b.size() == 24);
   // Muse Glimmer: a restored snapshot cut short, whose KV buffers keep the rows past its new end
   const bool rewinds = info.inum("rewind", 0, 0, INT32_MAX) > 0;
@@ -270,35 +311,83 @@ int selftest_purge(int argc, char** argv) {
     named("restore", "a");
     call("{\"cmd\": \"truncate\", \"n\": 400}");
     prefill(q);
-    return generate();
+    return generate(plain);
   };
   const std::vector<int> c = rewinds ? cut() : a;
+  // every drafter that is loaded, greedy and sampled
+  std::vector<std::string> drafters;
+  if (info.flag("mtp")) drafters.insert(drafters.end(), {"\"mtp\": 2", "\"mtp\": 2, " + hot});
+  if (info.flag("dflash")) drafters.push_back("\"dflash\": 4");
+  if (info.flag("dflash") && glimmer) drafters.push_back("\"dflash\": 4, " + hot);
+  auto drafts = [&](bool say) {
+    std::vector<int> all;
+    for (const std::string& how : drafters) {
+      named("restore", "a");
+      prefill(q);
+      const std::vector<int> v = generate(how);
+      all.insert(all.end(), v.begin(), v.end());
+      if (say) check(("drafts with " + how.substr(0, how.find(':') + 3)).c_str(), drafted > 0);
+    }
+    return all;
+  };
+  const std::vector<int> d = drafts(true);
+  // a picture: 12 bytes over and over, as the engine gets them (base64) and as it decodes them
+  Masked unit;
+  for (int i = 0; i < 3; ++i) unit.add({(int)rng()});
+  std::string digest;
+  for (int i = 0; i < 8; ++i) { char h[9]; snprintf(h, sizeof h, "%08x", (unsigned)rng()); digest += h; }
+  if (info.flag("vision")) {
+    const std::vector<int> u = unit.plain();
+    t.put(u.data());
+    t.put(base64((const uint8_t*)u.data(), 12).data());
+    t.sort();
+  }
+  auto look = [&] {
+    const int side = glimmer ? 28 : 32, wh = 224, n = (wh / side) * (wh / side);
+    std::vector<int> ids = q.plain();
+    ids.insert(ids.end(), (size_t)n, image_token(argv[2]));
+    const std::vector<int> u = unit.plain();
+    std::string rgb;
+    for (int i = 0; i < wh * wh * 3 / 12; ++i) rgb += base64((const uint8_t*)u.data(), 12);
+    named("restore", "a");
+    call("{\"cmd\": \"prefill\", \"ids\": " + jints(ids) + ", \"images\": [{\"at\": " + std::to_string(ids.size() - (size_t)n) +
+         ", \"width\": 224, \"height\": 224, \"hash\": \"" + digest + "\", \"rgb\": \"" + rgb + "\"}]}");
+    return generate(plain);
+  };
+  const std::vector<int> e = info.flag("vision") ? look() : a;
+  dprintf(report, "     %s\n", info.flag("vision") ? "it takes images" : "it takes no images");
   dprintf(report, "     distinct ids in its answers: %zu and %zu\n", std::set<int>(a.begin(), a.end()).size(), std::set<int>(b.begin(), b.end()).size());
   ServeReq r = call("{\"cmd\": \"purge\"}");
   check("a purge empties the live state and keeps the snapshots",
         r.inum("n_tokens", -1, 0, INT32_MAX) == 0 && r.field("snapshot_bytes") && r.field("snapshot_bytes")->o.size() == 2);
   named("restore", "b");
-  check("a snapshot taken before a purge continues as before", generate() == b);
+  check("a snapshot taken before a purge continues as before", generate(plain) == b);
   named("restore", "a");
   prefill(q);
-  check("so does one that shared the live KV", generate() == b);
+  check("so does one that shared the live KV", generate(plain) == b);
   if (rewinds) check("so does one that is cut short", cut() == c);
+  if (!drafters.empty()) check("so do the drafters", drafts(false) == d);
+  if (info.flag("vision")) {
+    check("the image is seen as before", look() == e);
+    named("snapshot", "c");  // an image in a snapshot, and in the live state
+  }
   const long traces = search_memory(t);
-  const size_t bytes = nonzero(bufs);
+  const size_t bytes = nonzero(bufs, weights);
   dprintf(report, "     before the last purge: %ld traces in memory, %zu bytes in %zu GPU buffers\n", traces, bytes, bufs.size());
   check("the search finds a chat that is there", traces > 0 && bytes > 0);
   named("drop", "a");
   named("drop", "b");
+  if (info.flag("vision")) named("drop", "c");
   call("{\"cmd\": \"purge\"}");
   const long left = search_memory(t);
-  const size_t left_bytes = nonzero(bufs);
+  const size_t left_bytes = nonzero(bufs, weights);
   dprintf(report, "     after it: %ld traces in memory, %zu bytes in GPU buffers\n", left, left_bytes);
   check("nothing of the chats is left in memory", left == 0);
   check("nothing of them is left in GPU buffers", left_bytes == 0);
   prefill(p);
-  check("the engine answers as before the purge", generate() == a);
+  check("the engine answers as before the purge", generate(plain) == a);
   close(in[1]);  // the server is gone
   serve.join();
-  check("nothing is left when the server is gone", search_memory(t) == 0 && nonzero(bufs) == 0);
+  check("nothing is left when the server is gone", search_memory(t) == 0 && nonzero(bufs, weights) == 0);
   return bad ? 1 : 0;
 }

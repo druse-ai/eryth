@@ -100,6 +100,7 @@ void Engine::purge() {
   reset();
   std::vector<int>().swap(live_toks);  // freed, not only empty: overwritten (wipe.h)
   std::vector<float>().swap(nextlog);
+  std::vector<ImgSpan>().swap(live_imgs);
   std::vector<uint8_t>().swap(arena);
 }
 

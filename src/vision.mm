@@ -395,7 +395,7 @@ void Engine::set_positions() {
   std::vector<int> tab;
   rope_nd[1] = rope_positions(live_imgs, tab);
   rope_nd[0] = (int)tab.size() / 3;
-  rope_tab = [dev newBufferWithBytes:tab.data() length:tab.size() * 4 options:MTLResourceStorageModeShared];
+  rope_tab = watched([dev newBufferWithBytes:tab.data() length:tab.size() * 4 options:MTLResourceStorageModeShared]);
   if (!rope_tab) die("alloc %zu failed", tab.size() * 4);
 }
 
