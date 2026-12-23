@@ -148,7 +148,8 @@ def main():
                 raise ValueError("images: not on image tokens")
             at = im["at"] + n
             out.append([len(live) + im["at"], w, h, im["hash"]])
-        if sum(w // side * (h // side) for _, w, h, _ in out) != ids.count(image_tok):
+        # eryth takes image tokens in a chat without images as text; in one with images the server gives every one its image
+        if (out or live_im) and sum(w // side * (h // side) for _, w, h, _ in out) != ids.count(image_tok):
             raise ValueError("images: image tokens without an image")
         return out
 
