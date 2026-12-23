@@ -14,6 +14,10 @@ decode 12.6 ms/token, about the M4 Pro's measured speeds.
 For structured Glimmer tests a script entry is a list of pieces at grammar choices. MOCK_JSON_BIN
 names the binary whose CPU sampler fills in forced runs and masks a higher-scoring premature stop.
 
+With --private, info says "purge": true (MOCK_NO_PURGE=1: it does not), and `purge` empties the live state
+(MOCK_PURGE_FAILS=1: it is refused). MOCK_TRACE=<path>: after every command one line is added to that file, with the
+command and everything the engine holds: {"cmd", "name", "live", "snaps"}.
+
 Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when generation started) to generate replies;
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
 eryth, which feeds every generated token); MOCK_PRESETS=1 reports a preset, its settings and
@@ -96,6 +100,7 @@ def main():
     ap.add_argument("--ctx", default="auto")
     ap.add_argument("--kv", type=int, default=16)
     ap.add_argument("--preset", default="balanced")
+    ap.add_argument("--private", action="store_true")
     a, _ = ap.parse_known_args()
     a.ctx = 1048576 if a.ctx == "auto" else int(a.ctx)
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
@@ -196,9 +201,16 @@ def main():
                     r.update(preset=a.preset, mtp=os.environ["MOCK_PRESETS"] == "1", dflash=False,
                              settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1, "exact": a.kv == 16})
                 r["vision"] = vision
+                if a.private and os.environ.get("MOCK_NO_PURGE") != "1":
+                    r["purge"] = True
                 if debug:
                     r["prefill_paths"] = paths
             elif cmd == "reset":
+                live, live_im = [], []
+                r["n_tokens"] = 0
+            elif cmd == "purge":
+                if os.environ.get("MOCK_PURGE_FAILS") == "1":
+                    raise ValueError("purge: refused")
                 live, live_im = [], []
                 r["n_tokens"] = 0
             elif cmd == "prefill":
@@ -308,10 +320,13 @@ def main():
                 raise ValueError(f"unknown cmd {cmd!r}")
         except Exception as e:  # noqa: BLE001
             r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        if cmd in ("prefill", "generate", "restore", "truncate", "snapshot", "drop", "reset", "info"):
+        if cmd in ("prefill", "generate", "restore", "truncate", "snapshot", "drop", "reset", "info", "purge"):
             evict()
             if send_sizes:
                 r["snapshot_bytes"] = {k: size(v) for k, v in snaps.items()}
+        if os.environ.get("MOCK_TRACE"):
+            with open(os.environ["MOCK_TRACE"], "a") as f:
+                f.write(json.dumps({"cmd": cmd, "name": c.get("name"), "live": live, "snaps": snaps}) + "\n")
         sys.stdout.write(json.dumps(r) + "\n")
         sys.stdout.flush()
 
