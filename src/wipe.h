@@ -41,6 +41,9 @@ struct Wiper {
 struct WipedStdio {
   std::vector<char> in, out;
   WipedStdio();   // before the first read or write
+  ~WipedStdio();
+  WipedStdio(const WipedStdio&) = delete;
+  WipedStdio& operator=(const WipedStdio&) = delete;
   void wipe();    // what was read and written; input that is still unread stays
 };
 

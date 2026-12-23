@@ -4,6 +4,7 @@
 #include "cli.h"
 #include "glimmer.h"
 #include <atomic>
+#include <csignal>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <malloc/malloc.h>
@@ -23,6 +24,8 @@ void make_private() {
   const struct rlimit none = {0, 0};
   if (setrlimit(RLIMIT_CORE, &none) != 0) die("--private: cannot turn core files off: %s", strerror(errno));
   g_private = true;
+  // a server that is killed closes the pipe: go on to the purge at the end of stdin, do not die in a write
+  signal(SIGPIPE, SIG_IGN);
 #ifndef ERYTH_NO_SERVER
   eryth_make_private();
 #endif
@@ -83,9 +86,15 @@ WipedStdio::WipedStdio() {
   if (setvbuf(stdin, in.data(), _IOFBF, in.size()) != 0 || setvbuf(stdout, out.data(), _IOFBF, out.size()) != 0)
     die("--private: cannot set the stdio buffers");
 }
+WipedStdio::~WipedStdio() {
+  if (in.empty()) return;
+  wipe();
+  setvbuf(stdin, nullptr, _IONBF, 0);  // the buffers go
+  setvbuf(stdout, nullptr, _IONBF, 0);
+}
 void WipedStdio::wipe() {
   if (in.empty()) return;
-  fflush(stdout);
+  if (fflush(stdout) != 0) fpurge(stdout);  // nobody reads any more
   memset_s(out.data(), out.size(), 0, out.size());
   // Darwin's FILE: _p is the next unread byte, _r how many there are
   const size_t at = stdin->_r > 0 ? (size_t)((char*)stdin->_p - in.data()) : 0, n = stdin->_r > 0 ? (size_t)stdin->_r : 0;
@@ -233,8 +242,10 @@ int selftest_purge(int argc, char** argv) {
     return m;
   };
   auto prefill = [&](const Masked& m) { call("{\"cmd\": \"prefill\", \"ids\": " + jints(m.plain()) + "}"); };
+  // sampled hot, from a fixed seed: a small change of the logits gives other tokens
   auto generate = [&] {
-    const std::vector<int> v = call("{\"cmd\": \"generate\", \"max_tokens\": 24, \"stop_ids\": [], \"draft\": \"none\"}").ints("ids");
+    const std::vector<int> v = call("{\"cmd\": \"generate\", \"max_tokens\": 24, \"stop_ids\": [], \"draft\": \"none\", "
+                                    "\"temperature\": 1.5, \"seed\": 1}").ints("ids");
     t.add(v);
     Masked m;
     m.add(v);
