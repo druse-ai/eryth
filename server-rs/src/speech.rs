@@ -401,7 +401,7 @@ async fn handle_request(
             if !state.ready.load(Ordering::Relaxed) {
                 return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"detail": "engine loading"}));
             }
-            let held = match state.bodies.read(req.into_body()).await {
+            let held = match state.bodies.read(req.into_body(), None).await {
                 Ok(h) => h,
                 Err(e) => {
                     let code = StatusCode::from_u16(e.code).unwrap_or(StatusCode::BAD_REQUEST);

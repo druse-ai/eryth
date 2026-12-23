@@ -183,6 +183,7 @@ pub struct Ticket {
     held: Mutex<Option<Held>>,
     /// the client is gone: stop at the next prefill piece or token
     cancel: Arc<AtomicBool>,
+    who: Client,
     shared: Arc<Shared>,
 }
 
@@ -191,6 +192,9 @@ impl Ticket {
         let h = self.held.lock().unwrap().take();
         if h.is_some() {
             self.shared.queue.fetch_sub(1, Ordering::SeqCst);
+            if let Some(s) = &self.shared.secure {
+                s.leave_queue(self.who);
+            }
         }
         h
     }
@@ -212,13 +216,14 @@ pub enum Job {
     Complete {
         ticket: Arc<Ticket>,
         out: Out,
-        who: Client,
     },
     /// secure mode: remove everything kept of a client (None: of all), then say so
     Purge {
         who: Option<Client>,
         done: Option<oneshot::Sender<clients::Purged>>,
     },
+    /// secure mode: look at Secure::to_purge, as before every job
+    Due,
     /// /test/* endpoints: "last", "state", or an engine command
     Hook {
         what: String,
@@ -401,7 +406,9 @@ impl Worker {
     fn report(&self, n: u64, r: &Result<Value, ReqErr>) {
         match r {
             Ok(resp) => status(&request_line(n, resp, &self.drafter())),
-            Err(e) if e.message.starts_with("ClientGone") => status(&format!("#{n} client gone during prefill")),
+            Err(e) if e.message.starts_with("ClientGone") => {
+                status(&format!("#{n} client {}", e.message.trim_start_matches("ClientGone: ")))
+            }
             Err(e) if e.code == 500 => log(&format!("#{n} request failed: {}", quiet(&e.message))),
             Err(e) => status(&format!("#{n} error {}: {}", e.code, quiet(&e.message))),
         }
@@ -423,8 +430,10 @@ impl Worker {
     fn run(mut self, jobs: mpsc::Receiver<Job>) {
         let mut retry = None;
         while let Some(job) = self.next_job(&jobs, &mut retry) {
+            self.purge_due();
             match job {
-                Job::Complete { ticket, out, who } => {
+                Job::Complete { ticket, out } => {
+                    let who = ticket.who;
                     self.n_req += 1;
                     let n = self.n_req;
                     let Some(held) = ticket.claim() else {
@@ -467,6 +476,7 @@ impl Worker {
                         let _ = tx.send(r);
                     }
                 }
+                Job::Due => {}
                 Job::Hook { what, fields, reply } => {
                     let _ = reply.send(self.hook(&what, fields));
                 }
@@ -1019,6 +1029,7 @@ struct Http {
     mtp: i64,
     draft_flags: bool,
     max_queue: usize,
+    max_connections: usize,
     timeout: Duration,
     keep_alive: Duration,
     /// at most MAX_BODY bytes each and BODY_BUDGET together
@@ -1030,22 +1041,23 @@ struct Http {
 impl Http {
     /// Queue a request for the worker. Dropping the guard armed cancels it.
     fn enqueue(&self, held: Held, out: Out, who: Client) -> Result<CancelGuard, ReqErr> {
+        let busy = |message| Err(ReqErr { code: 503, message, etype: "unavailable_error" });
         let queued = self.shared.queue.load(Ordering::SeqCst);
         if queued >= self.max_queue {
-            return Err(ReqErr {
-                code: 503,
-                message: format!("server busy: {queued} requests queued"),
-                etype: "unavailable_error",
-            });
+            return busy(format!("server busy: {queued} requests queued"));
+        }
+        if self.shared.secure.as_ref().is_some_and(|s| !s.enter_queue(who, self.max_queue)) {
+            return busy("server busy: too many requests of this client queued".into());
         }
         self.shared.queue.fetch_add(1, Ordering::SeqCst);
         let ticket = Arc::new(Ticket {
             held: Mutex::new(Some(held)),
             cancel: Arc::new(AtomicBool::new(false)),
+            who,
             shared: self.shared.clone(),
         });
         let guard = CancelGuard { ticket: ticket.clone(), armed: true };
-        if self.jobs.send(Job::Complete { ticket, out, who }).is_err() {
+        if self.jobs.send(Job::Complete { ticket, out }).is_err() {
             return Err(ReqErr::internal("the worker is gone"));
         }
         Ok(guard)
@@ -1187,8 +1199,9 @@ impl Http {
                 etype: "not_implemented",
             });
         }
+        let own = self.shared.secure.as_ref().map(|s| s.body_budget(who, BODY_BUDGET));
         if let (Some(s), "/v1/cache/purge") = (&self.shared.secure, path.as_str()) {
-            return match self.bodies.read(req.into_body()).await {
+            return match self.bodies.read(req.into_body(), own).await {
                 Ok(_) => self.purge(s, who).await,
                 Err(e) => refuse(&e),
             };
@@ -1197,7 +1210,10 @@ impl Http {
         if path != "/v1/chat/completions" && path != "/chat/completions" && !is_test {
             return send_error(&ReqErr { code: 404, message: "not found".into(), etype: "not_found_error" });
         }
-        let held = match self.bodies.read(req.into_body()).await {
+        if let Some(s) = &self.shared.secure {
+            s.heard(who);
+        }
+        let held = match self.bodies.read(req.into_body(), own).await {
             Ok(h) => h,
             Err(e) => return refuse(&e),
         };
@@ -1317,6 +1333,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         },
         None => default_engine(self_is_engine),
     };
+    let (max_connections, max_unfinished) = listen::fit(&a); // the engine inherits the limit this may raise
     let report = (cmd.clone(), std::fs::canonicalize(&a.model).unwrap_or_else(|_| PathBuf::from(&a.model)));
     let engine = Engine::new(cmd, &a.model, &a.ctx, a.engine_log.as_ref().map(PathBuf::from), a.engine_flags());
     let stats_log = match &a.stats_log {
@@ -1394,12 +1411,13 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         mtp: a.mtp.unwrap_or(0),
         draft_flags: a.draft_flags(),
         max_queue: a.max_queue,
+        max_connections,
         timeout: Duration::from_secs_f64(a.http_timeout),
         keep_alive: Duration::from_secs_f64(a.keep_alive),
         bodies: BodyReader::new(MAX_BODY, BODY_BUDGET, Duration::from_secs_f64(a.http_timeout)),
         report,
     });
-    rt.block_on(listen::run(listeners, http, a.max_connections));
+    rt.block_on(listen::run(listeners, http, max_unfinished));
     kill_engine_group(&shared);
     0
 }

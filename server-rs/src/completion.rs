@@ -17,7 +17,7 @@ impl Worker {
         }
         let r = self.complete(body, cancel, stream);
         self.dirty = true; // not earlier: it may have restarted the engine, and then run on the new one
-        if let Err(e) = self.trim_parked() {
+        if let Err(e) = self.trim() {
             log(&format!("dropping a snapshot failed: {}", quiet(&e)));
         }
         r
@@ -32,10 +32,13 @@ impl Worker {
         stream: Option<StreamCtx>,
     ) -> Result<Value, ReqErr> {
         let gone = || cancel.load(Ordering::SeqCst);
+        // between the steps before prefill too: each can take seconds for a large request
+        let check_gone = || if gone() { Err(ReqErr::internal("ClientGone: gone before prefill")) } else { Ok(()) };
         if !self.ready {
             return Err(ReqErr { code: 503, message: "Loading model".into(), etype: "unavailable_error" });
         }
         let t_start = Instant::now();
+        check_gone()?;
         let msgs = match body.get("messages") {
             Some(Value::Array(m)) if !m.is_empty() => m,
             _ => return Err(ReqErr::bad("messages must be a non-empty list")),
@@ -69,8 +72,10 @@ impl Worker {
             _ => text,
         };
         let t_render = Instant::now();
+        check_gone()?;
         let ids = self.fmt.encode(&text).map_err(ReqErr::internal)?;
         let t_tok = Instant::now();
+        check_gone()?;
         let images = match &self.vision {
             Some(c) if !urls.is_empty() => self.images.load(&urls, c, &gone).map_err(ReqErr::bad)?,
             _ => vec![],

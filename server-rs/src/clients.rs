@@ -90,15 +90,39 @@ impl Worker {
         Ok(())
     }
 
-    /// --snapshot-gb is a limit for all clients together: over it, those not being served give up snapshots first.
-    pub(super) fn trim_parked(&mut self) -> Result<(), EngineErr> {
+    /// --snapshot-gb is a limit for all clients together. Over it, the client just served gives up its own snapshots
+    /// first, all but the newest; then the others do, the one that has been idle longest first.
+    pub(super) fn trim(&mut self) -> Result<(), EngineErr> {
         let max = self.cache.max_bytes;
         let total = |w: &Worker| w.all_counts().values().map(|c| c.snapshot_bytes).sum::<u64>();
         while max > 0 && total(self) > max {
-            let Some((_, c)) = self.parked.caches.iter_mut().find(|(_, c)| !c.snaps.is_empty()) else { break };
+            let parked = self.parked.caches.iter_mut().map(|(_, c)| c).find(|c| !c.snaps.is_empty());
+            let c = match parked {
+                _ if self.cache.snaps.len() > 1 => &mut self.cache,
+                Some(c) => c,
+                None => break,
+            };
             c.drop_oldest(&mut self.engine)?;
         }
         Ok(())
+    }
+
+    /// Purge the clients that are due (Secure::due), before any request that waits. The connections of an idle one
+    /// close after it, as after its own POST /v1/cache/purge: their buffers may hold its text.
+    pub(super) fn purge_due(&mut self) {
+        let up = self.ready;
+        for who in self.shared.secure.as_ref().map(|s| s.to_purge()).unwrap_or_default() {
+            self.purge(Some(who));
+            if let Some(s) = &self.shared.secure {
+                s.conns.close(crate::secure::Close::AfterReply, |c| *c == who);
+            }
+        }
+        if up && !self.ready {
+            // a request may be next: it need not fail for this
+            if let Err(e) = self.restart_engine() {
+                log(&format!("engine failed to start: {}", quiet(&e)));
+            }
+        }
     }
 
     /// Remove everything kept of `who` (None: of everybody), here and in the engine, and return when it is done.

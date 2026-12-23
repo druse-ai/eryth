@@ -386,6 +386,20 @@ class TestUnix(Secure):
         s.start()
         s.chat(None, "hello")
 
+    def test_more_connections_than_macos_gives_files(self):
+        with more_files():
+            s = self.serve("--max-connections", "320", unix=True, files=(256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+            held = [s.connect(None) for _ in range(300)]
+            for c in held:
+                self.assertEqual(talk(c, "GET", "/health")[0], 200)
+
+    def test_clients_that_leave(self):
+        s = self.serve(unix=True, tls=True, env={"MOCK_TOKEN_S": 0.02})
+        for who in (None, s.paired()):
+            for _ in range(3):
+                s.stream(who, "hello")[0].close()
+            s.chat(who, "still there")
+
     def test_a_second_server_on_the_same_socket(self):
         s = self.serve(unix=True)
         r = subprocess.run(s.cmd, env=s.env, capture_output=True, text=True)
@@ -569,6 +583,60 @@ class TestTls(Secure):
         for c in (*silent, half, slow):
             c.close()
 
+    def test_silent_connections_do_not_push_out_another_address(self):
+        with more_files():
+            s = self.serve("--host", "::", tls=True)
+            a = s.paired()
+            try:
+                lone = socket.create_connection(("::1", s.port), timeout=30)
+            except OSError:
+                self.skipTest("no IPv6")
+            silent = [s.tcp() for _ in range(300)]
+            s.tcp = lambda: lone
+            s.chat(a, "a slow start")
+            for c in silent:
+                c.close()
+
+    def test_one_client_does_not_shut_out_the_others(self):
+        s = self.serve("--max-connections", "4", tls=True)
+        a, b = s.paired(), s.paired()
+        held = [s.connect(a) for _ in range(4)]
+        s.chat(b, "hello")
+        for c in held:
+            c.close()
+
+    def test_file_descriptors_run_out(self):
+        s = self.serve(tls=True, files=(64, 64))
+        a, b = s.paired("greedy"), s.paired()
+        held = []
+        for _ in range(60):
+            c = s.tcp()
+            c.settimeout(1)
+            held.append(c)
+            s.tcp, tcp = lambda: c, s.tcp
+            try:
+                held.append(s.connect(a))
+            except OSError:
+                break
+            finally:
+                s.tcp = tcp
+        s.chat(b, "hello")
+        s.cli("clients", "revoke", "greedy")
+        self.refused(lambda: s.open_tls(a, a.server))
+        s.chat(b, "the other one stays paired")
+        for c in held:
+            c.close()
+
+    def test_refused_pairings_are_logged_together(self):
+        s = self.serve(tls=True)
+        s.pairing()
+        k = s.key()
+        for _ in range(20):
+            self.assertEqual(s.pair_request(k, b64u(bytes(18)))[0], 403)
+        wait_for(lambda: "refused" in s.logged(), 3)
+        time.sleep(0.7)
+        self.assertLessEqual(len(re.findall("refused.*", s.logged())), 1)
+
     def test_both_listeners(self):
         s = self.serve(unix=True, tls=True)
         a = s.paired()
@@ -699,6 +767,15 @@ class TestCaches(Secure):
         time.sleep(1.5)
         self.assertEqual(len(s.commands()), n, "purged once")
 
+    def test_an_idle_purge_closes_the_connections(self):
+        s = self.serve("--purge-idle", "1", unix=True)
+        used = s.connect(None)
+        self.assertEqual(open_chat(used, chat_body("hello"))[0], 200)
+        self.assertEqual(used.recv(1), b"")  # their buffers may hold what was asked
+        refused = s.connect(None)
+        self.assertEqual(open_chat(refused, chat_body("hello", temperature=-1))[0], 400)
+        self.assertEqual(refused.recv(1), b"")
+
     def until_the_engine_dies(self, s, who, **more):
         """Its last request was answered by a new engine."""
         for i in range(20):
@@ -732,6 +809,67 @@ class TestCaches(Secure):
         kept = s.chat(None, "", **ask)["timings"]
         self.assertGreater(again["image_decode_ms"], 1, "the picture of the other client is not kept")
         self.assertLess(kept["image_decode_ms"], again["image_decode_ms"])
+
+    def test_a_revoked_client_is_purged_before_waiting_requests(self):
+        s = self.serve(unix=True, tls=True, env={"MOCK_TOKEN_S": 0.15})
+        s.chat(s.paired("gone"), self.PROMPT)
+        (snap,) = s.engine_state()[1]
+        waiting = [s.post(None, f"{i}") for i in range(4)]
+        s.cli("clients", "revoke", "gone")
+        self.assertEqual([r()[0] for r in waiting], [200] * 4)
+        cmds = s.commands("name")
+        answers = [i for i, (c, _) in enumerate(cmds) if c == "generate"]
+        self.assertLess(cmds.index(("drop", snap)), answers[3])
+
+    def test_a_client_gives_up_its_own_snapshots_first(self):
+        s = self.serve("--snapshot-gb", "0.000022", unix=True, tls=True)  # 22,000 bytes: three of these prompts
+        a = s.paired()
+
+        def counts():
+            return [s.ask(who, "GET", "/health")[1]["cache"]["snapshots"] for who in (a, None)]
+        for i in range(2):
+            s.chat(a, f"{i} {self.PROMPT}")
+        s.chat(None, f"3 {self.PROMPT}")
+        self.assertEqual(counts(), [2, 1])
+        s.chat(None, f"4 {self.PROMPT}")
+        self.assertEqual(counts(), [2, 1], "the newest of its own replaces the one before")
+        s.chat(a, f"5 {self.PROMPT}")
+        self.assertEqual(counts(), [2, 1])
+        s.ask(a, "POST", "/v1/cache/purge", {})
+        for i in range(3):
+            s.chat(a, f"{i} {self.PROMPT}")
+        s.chat(None, f"6 {self.PROMPT}")
+        self.assertEqual(counts(), [2, 1], "one that has none takes the other's oldest")
+
+    def test_a_client_has_half_of_the_queue(self):
+        s = self.serve("--max-queue", "4", unix=True, tls=True, env={"MOCK_TOKEN_S": 0.1})
+        a = s.paired()
+        sock, r = s.stream(a, "long " * 5)  # runs; what follows waits
+        waiting = [s.post(a, "hello") for _ in range(2)]
+        wait_for(lambda: s.ask(None, "GET", "/health")[1]["queue"] == 2)
+        code, e = s.ask(a, "POST", CHAT, chat_body("one too many"))
+        self.assertEqual(code, 503)
+        self.assertIn("this client", e["error"]["message"])
+        other = s.post(None, "hello")
+        self.assertEqual([r()[0] for r in (*waiting, other)], [200] * 3)
+        sock.close()
+
+    def test_a_client_has_half_of_the_memory_for_bodies(self):
+        s = self.serve(unix=True, tls=True)
+        a = s.paired()
+        head = f"POST {CHAT} HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n"
+        held = []
+        for _ in range(5):  # 60 of 61 MB each, of 256 MB for all
+            c = s.connect(a)
+            held.append(c)
+            try:
+                c.sendall((head % (61 << 20)).encode() + b" " * (60 << 20))
+            except OSError:  # refused
+                pass
+        code, r = talk_raw(s.connect(None), (head % (20 << 20)).encode() + b"x" * (20 << 20))
+        self.assertEqual(code, 400, r)  # it was read, and is not JSON
+        for c in held:
+            c.close()
 
     def test_purge_at_shutdown(self):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -814,7 +952,8 @@ class TestNode(Secure):
         other.pairing()
         self.assertIn("not the server that made", self.node("pair", string, s.dir / "x", ok=False))
         self.assertEqual(other.cli("clients").stdout.count("\n"), 2)
-        self.assertNotIn("a pairing was refused", other.logged())
+        time.sleep(0.7)
+        self.assertNotIn("refused", other.logged())
 
 
 if __name__ == "__main__":
