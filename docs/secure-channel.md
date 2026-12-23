@@ -107,10 +107,11 @@ eryth-pair:1:<host>:<port>:<server fingerprint>:<secret>
   `^eryth-pair:1:(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):([0-9]{1,5}):([A-Za-z0-9_-]{43}):([A-Za-z0-9_-]{24})$`, and that
   decoding and re-encoding the last two fields gives the same text.
 
-The secret works once and for 10 minutes. `eryth pair` again replaces it, `eryth pair --cancel` withdraws it,
-`--name NAME` sets the client's name, and `--address HOST:PORT` the address to print when the client reaches the
-server under another one. Treat the string as a password while it is valid: whoever uses it first is paired. If your
-own client is then refused, somebody else may have been first: look at `eryth clients` and revoke what is not yours.
+The secret works once and for 10 minutes. `eryth pair` again replaces it, `eryth pair --cancel` withdraws it, `--name
+NAME` sets the client's name. The address is the running server's, with this Mac's first network address when it
+listens on all of them; `--address HOST:PORT` gives another one. Treat the string as a password while it is valid:
+whoever uses it first is paired. If your own client is then refused, somebody else may have been first: look at `eryth
+clients` and revoke what is not yours.
 
 ### What a client does
 
@@ -123,7 +124,8 @@ A client uses Node.js's `crypto`, `tls` and `https` only. To pair, once per serv
    `rejectUnauthorized: false`, and no client certificate. This is the only connection made without a pinned key, so:
 4. On `secureConnect`, **before writing anything**, take `socket.getPeerX509Certificate()` and compare the fingerprint
    of its `publicKey` with the one in the string. On a mismatch destroy the socket, and tell the user that this is not
-   the server that made the string. Keep the certificate (PEM).
+   the server that made the string. Keep the certificate (`toString()`, PEM) from that same call: Node.js 18 and 22
+   hand it out only once per connection.
 5. Send `POST /v1/pair` on that same socket, with JSON:
    - `public_key`: the client's SPKI in base64.
    - `proof`: base64url of HMAC-SHA256, keyed with the 18 secret bytes, over the ASCII text
@@ -131,8 +133,9 @@ A client uses Node.js's `crypto`, `tls` and `https` only. To pair, once per serv
      received in step 4.
    - `name`: optional label, up to 64 printable ASCII characters; `eryth pair --name` wins over it.
 6. A 200 reply is `{"fingerprint", "name", "certificate"}`: the client's own fingerprint, and a certificate (PEM) for
-   its public key, which TLS libraries want next to a key. A 403 means a wrong, used or expired secret, without saying
-   which. The server closes the connection after either.
+   its public key, which TLS libraries want next to a key. 403 means a wrong, used or expired secret, without saying
+   which; 400 a malformed request. Errors have the form `{"error": {"code", "message", "type"}}`. The server closes the
+   connection after its reply.
 7. Save the address, the server certificate, the client certificate and the client private key. The key belongs in the
    system's secret store, or in a file with mode 0600.
 
@@ -151,15 +154,19 @@ https.request({ agent, host, port, method: 'POST', path: '/v1/chat/completions',
 
 `ca` replaces the system's certificate authorities, so only the saved server certificate is accepted, and
 `checkServerIdentity` checks its key once more. Leave `rejectUnauthorized` at its default (true). Never offer the user
-a way past a changed server key other than pairing again.
+a way past a changed server key other than pairing again. The server closes a kept-alive connection that is idle for
+`--keep-alive` seconds, and a client's connections after a purge: when a reused socket (`req.reusedSocket`) fails with
+`ECONNRESET`, send the request once more. `server/tests/secure_client.mjs` is a complete client of about 150 lines.
 
 What a refusal looks like. In TLS 1.3 the client finishes its handshake before the server has judged its certificate,
-so a refusal arrives as an error on the first read or write:
+so a refusal arrives as an error on the first read or write (`code` as Node.js 26 names it):
 
 | what the client sees | meaning |
 |---|---|
 | `DEPTH_ZERO_SELF_SIGNED_CERT`, or the error from `checkServerIdentity` | not the paired server: stop |
-| alert `access denied` or `certificate required`, or a connection closed before any reply | not paired, or revoked |
+| `ERR_SSL_TLSV1_ALERT_ACCESS_DENIED` | this client's key is not paired, or was revoked |
+| `ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED`, when pairing | no pairing is pending: the string was used, withdrawn or expired |
+| `ECONNRESET`, or an end in the middle of a reply | the connection was cut: revoked, the server stopped, or one of the two alerts was lost |
 | 404 from `POST /v1/cache/purge` | the server is not in secure mode |
 
 ### Wire details
@@ -167,13 +174,16 @@ so a refusal arrives as an error on the first read or write:
 - TLS 1.3 only, ALPN `http/1.1`, HTTP/1.1 inside with the same endpoints as [server.md](server.md). No session
   tickets, resumption or early data: every connection proves both keys, so a revoke cannot be outlived.
 - Keys are P-256 (ECDSA with SHA-256). The certificates are only containers for them: subject names, dates and issuer
-  are not judged by the server. Any X.509 certificate that holds a paired key works.
+  are not judged by the server. Any X.509 v3 certificate that holds a paired key works.
 - Without a pending pairing, a client without a listed key fails the handshake. While one is pending, a client with no
   certificate is let in for one request, `POST /v1/pair`, of at most 4 KB; anything else gets 403.
-- The handshake must finish within 10 seconds. Unfinished handshakes have their own limit of 64, where the oldest gives way,
-  so silent connections do not use up `--max-connections`.
+- The handshake must finish within 10 seconds. Unfinished handshakes have their own limit of 64, where the oldest gives
+  way, so silent connections do not use up `--max-connections`.
 - Revoking works on open connections too: within a second the server closes them, stops their requests and purges the
   client's cache.
+- `reasoning_effort` works with every model: `none`, `minimal`, `low`, `medium`, `high` and `xhigh` are accepted, and
+  one a model does not have becomes its nearest. Any other value gets a 400 that names the model's levels.
+- `GET /props` also has `purge_idle`, the server's `--purge-idle` in seconds (0 = never).
 - A streamed event is followed by an SSE comment line (starting with `:`), which readers of server-sent events skip.
 
 ## Purging the prompt cache
@@ -186,25 +196,32 @@ requests that came before it, removes everything the server keeps of the calling
 ```
 
 `snapshots` and `tokens` count what was removed. The same happens without a call after `--purge-idle` seconds, on a
-revoke, and for all clients on SIGINT or SIGTERM (a second signal exits at once). Closing a request's connection
-stops it, so a client that wants everything gone now closes its requests first.
+revoke, and for all clients on SIGINT, SIGTERM or SIGHUP. Closing a request's connection stops it, so a client that
+wants everything gone now closes its requests first.
+
+A purge waits for the engine's current step, at most one decoding step or one chunk of the prompt (4,096 tokens on M5
+and later, 2,048 before) with its images, and then takes 10 to 15 ms per GB of engine buffers (M5 Max). A server told to
+stop closes every connection, purges and exits; it gives up after 20 seconds, or on a second signal. If it is killed
+(SIGKILL) before that, the engine sees its pipe close, stops at the same points, purges and exits by itself. What the
+server process held is then freed without being overwritten, and its socket, `PATH.lock` and `server.json` stay until the
+next start replaces them.
 
 Overwritten with zeros, then freed:
 
 - in the engine: the client's snapshots and, if it was the last to run, the live state: KV cache, recurrent state,
   logits, token history, drafter state, and the buffers of prefill, decode and image encoding;
-- in the server: its token ids, message text, decoded images and the tokenizer's word cache.
+- in the server: its token ids, message text and decoded images. The tokenizer's word cache is not used.
 
 In secure mode every block of memory that the server's Rust code or the engine's C++ code frees is overwritten first,
-purge or not, and core dumps are off. When another client's request comes in between, the live state is overwritten before that
-request starts.
+purge or not, and core dumps are off. When another client's request comes in between, the live state is overwritten
+before that request starts.
 
 If the engine does not confirm a purge, the server ends the engine process and starts a new one. macOS clears a dead
-process's memory before another process gets it.
+process's memory before another process gets it. `tools/purge_check.sh` searches a running engine for what a purge left.
 
 Not guaranteed to be overwritten: CPU registers and stacks; memory inside macOS frameworks, the Metal driver and C
 libraries; pipe and socket buffers in the kernel; pages that macOS compressed or wrote to its (encrypted) swap file or
-sleep image; and, after a crash or SIGKILL, anything until macOS reuses the memory.
+sleep image; and, after a crash or a SIGKILL, what that process held, until macOS reuses the memory.
 
 ## Test vectors
 

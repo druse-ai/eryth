@@ -9,7 +9,7 @@ The server runs the same binary's `serve` as its engine process and speaks [the 
 eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx auto] [--kv 8] [--spec N | --mtp K]
              [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--engine CMD] [--stats-log FILE]
              [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S] [--keep-alive S]
-             [--log-requests | --no-log-requests]
+             [--log-requests | --no-log-requests] [--unix PATH] [--tls]
 ```
 
 - **Endpoints.**
@@ -57,8 +57,9 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   of strings), `chat_template_kwargs` (an object). `null` means not set: the model's `generation_config.json`
   default, or a random seed. Values the engine's 32-bit numbers cannot hold are clamped, and a `top_p` of 0 means
   greedy. A request the engine still refuses fails alone: the prompt cache stays.
-- **Limits.** There is no authentication: `--host` other than the default 127.0.0.1 lets everyone who reaches the
-  port use the model. One client cannot block the others for long, though:
+- **Limits.** Plain HTTP has no encryption and no authentication: `--host` other than the default 127.0.0.1 lets
+  everyone who reaches the port use the model, and the network read the chats (the server warns). `--unix` and `--tls`
+  close both ([secure channel](secure-channel.md)). One client cannot block the others for long:
   - Bodies over 64 MB get 413. All bodies being read, waiting or worked on share 256 MB; beyond that, and with more
     than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused.
   - `--http-timeout` (60 s) ends a connection that stalls: sending the next part of its body (408; the whole body
@@ -143,13 +144,13 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
   logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 145 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
-  state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
+  the protocol: 230 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
+  actual token state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
   files and options, drafter downloads from a local server, a Glimmer tool-call round trip). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
   `tests/ref.json` and `tests/ref_glimmer.json` hold the transformers renderings and token ids the template tests
   compare against (`tests/make_ref.py` makes them).
 
-The `eryth` binary with the server is 4.9 MB stripped (`ERYTH_STRIP=1 ./build.sh`; about 7 MB unstripped); the
-server is built with opt-level "s". The wheel is 1.9 MB.
+The `eryth` binary with the server is 9.1 MB stripped (`ERYTH_STRIP=1 ./build.sh`; 12.3 MB unstripped); the
+server is built with opt-level "s". The wheel is 3.8 MB.
