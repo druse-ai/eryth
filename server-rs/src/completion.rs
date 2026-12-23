@@ -4,6 +4,25 @@ use super::*;
 impl Worker {
     // ---- one request ----
 
+    /// `complete` with the client's own prompt cache.
+    pub(super) fn complete_for(
+        &mut self,
+        who: Client,
+        body: &Map<String, Value>,
+        cancel: &AtomicBool,
+        stream: Option<StreamCtx>,
+    ) -> Result<Value, ReqErr> {
+        if self.ready {
+            self.serve_client(who)?;
+        }
+        self.dirty = true;
+        let r = self.complete(body, cancel, stream);
+        if let Err(e) = self.trim_parked() {
+            log(&format!("dropping a snapshot failed: {}", quiet(&e)));
+        }
+        r
+    }
+
     /// One chat completion; `stream`: send deltas to a streaming handler as they are generated. `cancel` is set when
     /// the client goes away: the work stops at the next prefill piece or token.
     pub(super) fn complete(
@@ -140,7 +159,7 @@ impl Worker {
                 Err((EngineErr::Error(msg), false)) => return Err(EngineErr::Error(msg).into()), // the cache is fine
                 Err((EngineErr::Error(msg), true)) => {
                     // e.g. a snapshot the engine no longer has: start clean once
-                    log(&format!("engine error, retrying from an empty state: {msg}"));
+                    log(&format!("engine error, retrying from an empty state: {}", quiet(&msg)));
                     self.cache.clear(Some(&mut self.engine));
                     if attempt == 1 || streamed {
                         return Err(EngineErr::Error(msg).into());
@@ -225,7 +244,8 @@ impl Worker {
             "predicted_n": dn, "predicted_ms": dms,
             "predicted_per_token_ms": per(dn, dms), "predicted_per_second": rate(dn, dms),
             // server-side extras
-            "cache_source": load.source, "cache_ms": round1(load.cache_ms),
+            "cache_source": if private() && load.source.starts_with('c') { "snapshot" } else { &load.source },
+            "cache_ms": round1(load.cache_ms),
             "render_ms": round1((t_render - t_start).as_secs_f64() * 1000.0),
             "tokenize_ms": round1((t_tok - t_render).as_secs_f64() * 1000.0),
             "snapshot_bytes": self.cache.snapshot_bytes(), "wall_ms": round1(wall_ms),

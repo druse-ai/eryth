@@ -23,6 +23,7 @@
 //! engine without the field is taken at its `snapshot` reply's "bytes"). A `snapshot` that fails for memory leaves
 //! the prompt uncached; the request goes on.
 
+use crate::secure::wipe::private;
 use crate::vision::Prompt;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -59,6 +60,13 @@ pub struct Engine {
 }
 
 pub type Reply = Map<String, Value>;
+
+/// The pipe is out of step. A private server does not quote the line: it may be a chat.
+fn not_json(line: &str) -> EngineErr {
+    let head: String = line.chars().take(200).collect();
+    let head = if private() { String::new() } else { format!(": {head:?}") };
+    EngineErr::Died(format!("engine sent a non-JSON line{head}"))
+}
 
 impl Engine {
     pub fn new(cmd: Vec<String>, model_dir: &str, ctx: &str, log: Option<PathBuf>, extra: Vec<String>) -> Engine {
@@ -157,11 +165,7 @@ impl Engine {
             }
             let r: Reply = match serde_json::from_str::<Value>(&reply) {
                 Ok(Value::Object(r)) => r,
-                _ => {
-                    let head: String = reply.chars().take(200).collect();
-                    // the pipe is out of step
-                    return Err(EngineErr::Died(format!("engine sent a non-JSON line: {head:?}")));
-                }
+                _ => return Err(not_json(&reply)),
             };
             if !r.contains_key("ok") {
                 if let Some(f) = on_line.as_mut() {
@@ -214,11 +218,7 @@ impl Engine {
             }
             let r: Reply = match serde_json::from_str::<Value>(&buf) {
                 Ok(Value::Object(r)) => r,
-                _ => {
-                    let head: String = buf.chars().take(200).collect();
-                    return Err(EngineErr::Died(format!("engine sent a non-JSON line: {head:?}")));
-                    // pipe out of step
-                }
+                _ => return Err(not_json(&buf)),
             };
             if r.contains_key("ok") {
                 reply = Some(r);
@@ -251,6 +251,23 @@ impl Engine {
         }
         r.insert("cancelled".into(), Value::Bool(cancelled)); // the engine replies as if max_tokens were reached
         Ok(r)
+    }
+
+    /// Replace the buffer replies are read through: the old one, which holds the ids of earlier replies, is freed (and
+    /// overwritten in a private process).
+    pub fn fresh_buffer(&mut self) {
+        if let Some(r) = self.stdout.take() {
+            self.stdout = Some(if r.buffer().is_empty() { BufReader::with_capacity(1 << 20, r.into_inner()) } else { r });
+        }
+    }
+
+    /// Kill the engine now, without asking it.
+    pub fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            unsafe { libc::killpg(c.id() as i32, libc::SIGKILL) };
+            let _ = c.wait();
+        }
+        (self.stdin, self.stdout, self.sizes) = (None, None, None);
     }
 
     /// Close stdin and wait; SIGTERM then SIGKILL the process group if it does not exit.
@@ -350,6 +367,8 @@ pub struct PromptCache {
     /// prompt that leaves a cached one a few tokens before its end still reuses the shared part
     pub rewind: usize,
     seq: u64,
+    /// goes before the snapshots' names, so that several caches can share an engine
+    tag: String,
     pub totals: Totals,
 }
 
@@ -368,13 +387,26 @@ impl PromptCache {
             snaps: vec![],
             rewind: 0,
             seq: 0,
+            tag: String::new(),
             totals: Totals::default(),
         }
     }
 
+    /// An empty cache for another client of the same engine, with the same limits.
+    pub fn sibling(&self, tag: String) -> PromptCache {
+        let mut c = PromptCache::new(self.keep, self.max_bytes, self.cache_generated);
+        (c.rewind, c.tag) = (self.rewind, tag);
+        c
+    }
+
     /// Apply the engine's latest "snapshot_bytes": refresh sizes, forget snapshots it no longer holds.
     pub fn sync(&mut self, e: &mut Engine) {
-        let Some(sb) = e.sizes.take() else { return };
+        if let Some(sb) = e.sizes.take() {
+            self.apply_sizes(&sb);
+        }
+    }
+
+    pub fn apply_sizes(&mut self, sb: &Map<String, Value>) {
         let before = self.snaps.len();
         self.snaps.retain(|(name, _)| sb.contains_key(name));
         self.totals.evicted += (before - self.snaps.len()) as u64;
@@ -385,7 +417,7 @@ impl PromptCache {
         }
     }
 
-    fn drop_snap(e: &mut Engine, name: &str) -> Result<(), EngineErr> {
+    pub fn drop_snap(e: &mut Engine, name: &str) -> Result<(), EngineErr> {
         match e.call("drop", obj(json!({"name": name}))) {
             Err(EngineErr::Error(m)) if m.contains("no such snapshot") => Ok(()), // evicted by the engine: fine
             r => r.map(|_| ()),
@@ -397,12 +429,16 @@ impl PromptCache {
         while self.snaps.len() > self.keep
             || (self.max_bytes > 0 && self.snaps.len() > 1 && self.snapshot_bytes() > self.max_bytes)
         {
-            let (old, _) = self.snaps.remove(0);
-            let r = Self::drop_snap(e, &old);
-            self.sync(e);
-            r?;
+            self.drop_oldest(e)?;
         }
         Ok(())
+    }
+
+    pub fn drop_oldest(&mut self, e: &mut Engine) -> Result<(), EngineErr> {
+        let (old, _) = self.snaps.remove(0);
+        let r = Self::drop_snap(e, &old);
+        self.sync(e);
+        r
     }
 
     /// Forget the cache. drop=true also frees the engine's snapshots (after an engine error; a restarted engine
@@ -417,6 +453,12 @@ impl PromptCache {
         self.live.clear();
         self.live_ok = true;
         self.snaps.clear();
+    }
+
+    /// The engine's live state is empty.
+    pub fn forget_live(&mut self) {
+        self.live = vec![];
+        self.live_ok = true;
     }
 
     /// -> (source, n): source is "live", a snapshot name, or None (reset); n = cached tokens. n is less than the
@@ -481,7 +523,8 @@ impl PromptCache {
                     match err {
                         // the engine would not rewind this state (e.g. draft rows written past it): start over
                         EngineErr::Error(m) if m.starts_with("truncate:") => {
-                            eprintln!("[eryth] prompt cache: {m}; prefilling the whole prompt");
+                            let m = if private() { String::new() } else { format!(": {m}") };
+                            eprintln!("[eryth] prompt cache{m}; prefilling the whole prompt");
                             (source, n) = (None, 0);
                         }
                         err => return Err(err),
@@ -595,7 +638,7 @@ impl PromptCache {
             return Ok((Some(out.0), out.1));
         }
         self.seq += 1;
-        let name = format!("p{}", self.seq);
+        let name = format!("{}p{}", self.tag, self.seq);
         let r = e.call("snapshot", obj(json!({"name": name})));
         let sizes = e.sizes.clone();
         self.sync(e);

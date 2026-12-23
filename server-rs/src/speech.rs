@@ -611,6 +611,10 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
     let extra = shlex::split(&a.engine_args).unwrap_or_default();
     let engine = TtsEngine::new(cmd, a.model.clone(), a.ctx.clone(), extra);
 
+    if a.secure() {
+        eprintln!("eryth server (breeze): speech models have no secure mode: --unix and --tls are for chat models");
+        return 2;
+    }
     let listener = match std::net::TcpListener::bind((a.host.as_str(), a.port)) {
         Ok(l) => l,
         Err(e) => {
@@ -630,6 +634,7 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
         stream_chunk: a.stream_chunk.clamp(1, 8),
     });
 
+    crate::server::listen::warn_if_open(&listener);
     eprintln!("[breeze-server] listening on http://{}:{} (loading Breeze TTS 2...)", a.host, a.port);
     let state_init = state.clone();
     std::thread::Builder::new()

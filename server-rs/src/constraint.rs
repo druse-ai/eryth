@@ -212,7 +212,7 @@ impl Vocab {
 
     fn encode(&self, raw: &[u8]) -> Vec<i32> {
         if let Ok(text) = std::str::from_utf8(raw) {
-            if let Ok(enc) = self.tokenizer.encode(text, false) {
+            if let Ok(enc) = crate::chat::encode_ids(&self.tokenizer, text) {
                 let ids = enc.get_ids();
                 if ids.iter().all(|&i| self.bytes.get(i as usize).is_some_and(|x| !x.is_empty()))
                     && ids.iter().flat_map(|&i| &self.bytes[i as usize]).eq(raw.iter())
@@ -441,6 +441,12 @@ fn open(model: &str, n: usize, line: &str, prompt_end: i32) -> Result<Decoder, S
     Ok(Decoder::new(v, g, phase, open_schema))
 }
 
+// `eryth serve --private` (src/wipe.h): this library's part of the process, too, overwrites what it frees.
+#[no_mangle]
+extern "C" fn eryth_make_private() {
+    crate::secure::wipe::make_private();
+}
+
 // C ABI for json_constraint.h. C++ owns the handle from create to free, uses it serially,
 // and supplies a full vocabulary row and writable space for up to cap forced ids.
 #[no_mangle]
@@ -454,7 +460,9 @@ unsafe extern "C" fn eryth_json_create(
     match result {
         Ok(d) => Box::into_raw(Box::new(d)),
         Err(e) => {
-            eprintln!("[eryth] response_format: {e}");
+            if !crate::secure::wipe::private() {
+                eprintln!("[eryth] response_format: {e}");
+            }
             std::ptr::null_mut()
         }
     }

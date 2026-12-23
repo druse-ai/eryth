@@ -18,11 +18,13 @@
 use crate::args::{parse_args, Args, Parsed, USAGE};
 use crate::chat::{self, ChatFormat, Dialect};
 use crate::engine::{obj, Engine, EngineErr, PromptCache, Reply, Totals};
+use crate::secure::{wipe::private, Client, Secure};
 use crate::{py, vision};
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Write;
 use std::future::Future;
@@ -74,6 +76,11 @@ fn status(s: &str) {
     if STATUS.load(Ordering::Relaxed) {
         log(s);
     }
+}
+
+/// An error for the log. A private server leaves the text out: it can quote a request or a reply.
+fn quiet(e: &impl std::fmt::Display) -> String {
+    if private() { "(text not logged in secure mode)".into() } else { e.to_string() }
 }
 
 /// A finished request's status line (after the time stamp), read from its reply: prompt tokens (cached ones),
@@ -129,6 +136,14 @@ impl From<EngineErr> for ReqErr {
     }
 }
 
+/// One client's prompt cache in numbers.
+#[derive(Default, Clone)]
+pub struct CacheCounts {
+    pub totals: Totals,
+    pub snapshots: usize,
+    pub snapshot_bytes: u64,
+}
+
 /// What the HTTP side may read without asking the worker.
 #[derive(Default)]
 pub struct Status {
@@ -136,9 +151,8 @@ pub struct Status {
     pub info: Value,
     pub ctx: Option<i64>,
     pub restarts: u64,
-    pub totals: Totals,
-    pub snapshots: usize,
-    pub snapshot_bytes: u64,
+    /// a client gets to see its own
+    pub caches: HashMap<Client, CacheCounts>,
     /// the engine and the model's files take images
     pub vision: bool,
 }
@@ -148,6 +162,8 @@ pub struct Shared {
     pub queue: AtomicUsize,
     pub engine_pid: AtomicI32,
     pub model_id: String,
+    /// secure mode; None: plain HTTP
+    pub secure: Option<Secure>,
 }
 
 /// What the worker sends a streaming request's HTTP handler.
@@ -205,6 +221,12 @@ pub enum Job {
     Complete {
         ticket: Arc<Ticket>,
         out: Out,
+        who: Client,
+    },
+    /// secure mode: remove everything kept of a client (None: of all), then say so
+    Purge {
+        who: Option<Client>,
+        done: Option<oneshot::Sender<clients::Purged>>,
     },
     /// /test/* endpoints: "last", "state", or an engine command
     Hook {
@@ -218,7 +240,12 @@ pub struct Worker {
     a: Args,
     fmt: ChatFormat,
     engine: Engine,
+    /// the cache of `client`, the last one served; secure mode keeps the others' in `parked`
     cache: PromptCache,
+    client: Client,
+    parked: clients::Parked,
+    /// the engine's live state or our image cache may hold something of `client`
+    dirty: bool,
     ready: bool,
     info: Reply,
     ctx: i64,
@@ -287,12 +314,13 @@ impl Worker {
         let mut s = self.shared.status.lock().unwrap();
         s.ready = self.ready;
         s.info = Value::Object(self.info.clone());
+        if private() {
+            s.info = crate::secure::without_paths(&s.info);
+        }
         s.ctx = if self.info.is_empty() { None } else { Some(self.ctx) };
         s.restarts = self.restarts;
         s.vision = self.takes_images();
-        s.totals = self.cache.totals.clone();
-        s.snapshots = self.cache.snaps.len();
-        s.snapshot_bytes = self.cache.snapshot_bytes();
+        s.caches = self.all_counts();
         self.shared.engine_pid.store(self.engine.pid().map(|p| p as i32).unwrap_or(0), Ordering::SeqCst);
     }
 
@@ -310,6 +338,11 @@ impl Worker {
         self.shared.engine_pid.store(self.engine.pid().map(|p| p as i32).unwrap_or(0), Ordering::SeqCst);
         self.info = self.engine.call("info", Map::new())?; // answers once the model is loaded
         self.cache.restarted(&self.info)?;
+        self.parked.restarted(&self.info)?;
+        self.dirty = false;
+        if self.a.secure() && self.info.get("purge") != Some(&Value::Bool(true)) {
+            return Err(EngineErr::Error("--unix and --tls need an engine that can purge (\"purge\": true in its info)".into()));
+        }
         if self.a.mtp.unwrap_or(0) > 0 && self.info.get("mtp") == Some(&Value::Bool(false)) {
             return Err(EngineErr::Error(
                 "--mtp: the engine found no MTP head; make it with `eryth drafters --model DIR` or pass --mtp-weights FILE"
@@ -378,8 +411,8 @@ impl Worker {
         match r {
             Ok(resp) => status(&request_line(n, resp, &self.drafter())),
             Err(e) if e.message.starts_with("ClientGone") => status(&format!("#{n} client gone during prefill")),
-            Err(e) if e.code == 500 => log(&format!("#{n} request failed: {}", e.message)),
-            Err(e) => status(&format!("#{n} error {}: {}", e.code, e.message)),
+            Err(e) if e.code == 500 => log(&format!("#{n} request failed: {}", quiet(&e.message))),
+            Err(e) => status(&format!("#{n} error {}: {}", e.code, quiet(&e.message))),
         }
     }
 
@@ -400,25 +433,31 @@ impl Worker {
         let mut retry = None;
         while let Some(job) = self.next_job(&jobs, &mut retry) {
             match job {
-                Job::Complete { ticket, out } => {
+                Job::Complete { ticket, out, who } => {
                     self.n_req += 1;
                     let n = self.n_req;
                     let Some(held) = ticket.claim() else {
                         status(&format!("#{n} client gone while queued"));
                         continue;
                     };
+                    if let Some(s) = &self.shared.secure {
+                        if !s.allows(&who) {
+                            continue; // revoked while it waited; its connection is closing
+                        }
+                        s.working(who, true);
+                    }
                     // checked before it was queued: this parse does not fail
                     let body = obj(serde_json::from_slice(&held.data).unwrap_or(Value::Null));
                     match out {
                         Out::Plain(reply) => {
-                            let r = self.complete(&body, &ticket.cancel, None);
+                            let r = self.complete_for(who, &body, &ticket.cancel, None);
                             self.publish();
                             self.report(n, &r);
                             let _ = reply.send(r);
                         }
                         Out::Stream(ctx) => {
                             let tx = ctx.tx.clone();
-                            let r = self.complete(&body, &ticket.cancel, Some(ctx));
+                            let r = self.complete_for(who, &body, &ticket.cancel, Some(ctx));
                             self.publish();
                             self.report(n, &r);
                             let _ = tx.send(match r {
@@ -426,6 +465,15 @@ impl Worker {
                                 Err(e) => Item::Error(e),
                             });
                         }
+                    }
+                    if let Some(s) = &self.shared.secure {
+                        s.working(who, false);
+                    }
+                }
+                Job::Purge { who, done } => {
+                    let r = self.purge(who);
+                    if let Some(tx) = done {
+                        let _ = tx.send(r);
                     }
                 }
                 Job::Hook { what, fields, reply } => {
@@ -458,8 +506,12 @@ impl Worker {
     }
 }
 
+#[path = "clients.rs"]
+mod clients;
 #[path = "completion.rs"]
 mod completion;
+#[path = "listen.rs"]
+pub(crate) mod listen;
 
 /// A request's fields that can be checked without the engine.
 struct Checked {
@@ -776,7 +828,7 @@ fn send_json(code: u16, v: &Value) -> Response<Body> {
 
 /// A chat completion refused before it was queued (a status line says so).
 fn refuse(e: &ReqErr) -> Response<Body> {
-    status(&format!("refused {}: {}", e.code, e.message));
+    status(&format!("refused {}: {}", e.code, quiet(&e.message)));
     send_error(e)
 }
 
@@ -866,13 +918,36 @@ struct SseBody {
     guard: CancelGuard,
     /// the worker's count of deltas not yet taken (StreamCtx::pending)
     backlog: Arc<AtomicUsize>,
+    /// over TLS: fill events up to multiples of PAD, so that their size on the wire does not tell the token's length
+    pad: bool,
+}
+
+const PAD: usize = 512;
+
+/// Fill an event up to a multiple of PAD bytes with an SSE comment, which readers skip.
+fn pad_event(b: &mut Vec<u8>) {
+    let mut n = b.len().next_multiple_of(PAD) - b.len();
+    if n == 0 {
+        return;
+    }
+    if n < 3 {
+        n += PAD; // the shortest comment is ":\n\n"
+    }
+    b.push(b':');
+    b.resize(b.len() + n - 3, b' ');
+    b.extend_from_slice(b"\n\n");
 }
 
 impl SseBody {
     fn event(&mut self, v: &Value) {
-        let mut b = b"data: ".to_vec();
-        b.extend(serde_json::to_vec(v).unwrap());
-        b.extend_from_slice(b"\n\n");
+        self.data(serde_json::to_vec(v).unwrap());
+    }
+
+    fn data(&mut self, v: Vec<u8>) {
+        let mut b = [b"data: ", &v[..], b"\n\n"].concat();
+        if self.pad {
+            pad_event(&mut b);
+        }
         self.pending.push_back(Bytes::from(b));
     }
 
@@ -912,7 +987,7 @@ impl SseBody {
     }
 
     fn finish(&mut self) {
-        self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+        self.data(b"[DONE]".to_vec());
         self.done = true;
     }
 }
@@ -1004,7 +1079,7 @@ impl Http {
     }
 
     /// Queue a request for the worker. Dropping the guard armed cancels it.
-    fn enqueue(&self, held: Held, out: Out) -> Result<CancelGuard, ReqErr> {
+    fn enqueue(&self, held: Held, out: Out, who: Client) -> Result<CancelGuard, ReqErr> {
         let queued = self.shared.queue.load(Ordering::SeqCst);
         if queued >= self.max_queue {
             return Err(ReqErr {
@@ -1020,7 +1095,7 @@ impl Http {
             shared: self.shared.clone(),
         });
         let guard = CancelGuard { ticket: ticket.clone(), armed: true };
-        if self.jobs.send(Job::Complete { ticket, out }).is_err() {
+        if self.jobs.send(Job::Complete { ticket, out, who }).is_err() {
             return Err(ReqErr::internal("the worker is gone"));
         }
         Ok(guard)
@@ -1032,12 +1107,22 @@ impl Http {
         rx.await.unwrap_or(Value::Null)
     }
 
+    /// POST /v1/cache/purge: in turn behind the requests sent before it, and answered when it is done. The client's
+    /// connections close after it, which frees what their buffers hold.
+    async fn purge(&self, secure: &Secure, who: Client) -> Response<Body> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.jobs.send(Job::Purge { who: Some(who), done: Some(tx) });
+        let Ok(p) = rx.await else { return send_error(&ReqErr::internal("the worker is gone")) };
+        secure.conns.close(crate::secure::Close::AfterReply, |c| *c == who);
+        send_json(200, &json!({"purged": true, "snapshots": p.snapshots, "tokens": p.tokens}))
+    }
+
     /// Server-sent events while the worker generates (see Stream). Errors before the first token are plain JSON
     /// errors with their status; later ones an `error` event before [DONE].
-    async fn send_stream(&self, held: Held, include_usage: bool) -> Response<Body> {
+    async fn send_stream(&self, held: Held, include_usage: bool, who: Client) -> Response<Body> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let pending = Arc::new(AtomicUsize::new(0));
-        let mut guard = match self.enqueue(held, Out::Stream(StreamCtx { tx, pending: pending.clone() })) {
+        let mut guard = match self.enqueue(held, Out::Stream(StreamCtx { tx, pending: pending.clone() }), who) {
             Ok(g) => g,
             Err(e) => return refuse(&e),
         };
@@ -1056,8 +1141,9 @@ impl Http {
         };
         let base = obj(json!({"id": id, "object": "chat.completion.chunk", "created": created,
                               "model": self.shared.model_id, "system_fingerprint": "eryth"}));
+        let pad = matches!(who, Client::Key(_));
         let mut sse =
-            SseBody { rx, base, include_usage, pending: Default::default(), done: false, guard, backlog: pending };
+            SseBody { rx, base, include_usage, pending: Default::default(), done: false, guard, backlog: pending, pad };
         let role = sse.chunk(json!({"role": "assistant", "content": ""}), Value::Null);
         sse.event(&role);
         Response::builder()
@@ -1068,17 +1154,21 @@ impl Http {
             .unwrap()
     }
 
-    async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+    async fn handle(&self, req: Request<Incoming>, who: Client) -> Response<Body> {
         let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
         let method = req.method().clone();
+        if self.shared.secure.as_ref().is_some_and(|s| !s.allows(&who)) {
+            return send_error(&ReqErr { code: 403, message: "revoked".into(), etype: "permission_error" });
+        }
         if method == Method::GET {
             return match path.as_str() {
                 "/health" => {
                     let s = self.shared.status.lock().unwrap();
                     if s.ready {
-                        let mut cache = obj(serde_json::to_value(&s.totals).unwrap());
-                        cache.insert("snapshots".into(), json!(s.snapshots));
-                        cache.insert("snapshot_bytes".into(), json!(s.snapshot_bytes));
+                        let own = s.caches.get(&who).cloned().unwrap_or_default();
+                        let mut cache = obj(serde_json::to_value(&own.totals).unwrap());
+                        cache.insert("snapshots".into(), json!(own.snapshots));
+                        cache.insert("snapshot_bytes".into(), json!(own.snapshot_bytes));
                         send_json(
                             200,
                             &json!({"status": "ok", "engine": s.info, "restarts": s.restarts,
@@ -1118,7 +1208,7 @@ impl Http {
                                 "draft_default": draft, "modalities": {"vision": s.vision, "audio": false}}),
                     )
                 }
-                "/report" => {
+                "/report" if self.shared.secure.is_none() => {
                     // docs/report.md: the report without the sweep, plus the preset and settings this server runs
                     let st = {
                         let s = self.shared.status.lock().unwrap();
@@ -1144,6 +1234,12 @@ impl Http {
                 message: format!("Unsupported method ({method})"),
                 etype: "not_implemented",
             });
+        }
+        if let (Some(s), "/v1/cache/purge") = (&self.shared.secure, path.as_str()) {
+            return match self.read_body(req.into_body()).await {
+                Ok(_) => self.purge(s, who).await,
+                Err(e) => refuse(&e),
+            };
         }
         let is_test = self.test_hooks && path == "/test/engine";
         if path != "/v1/chat/completions" && path != "/chat/completions" && !is_test {
@@ -1185,10 +1281,10 @@ impl Http {
             body.get("stream_options").and_then(|o| o.get("include_usage")).map(py::truthy).unwrap_or(false);
         drop(body);
         if stream {
-            return self.send_stream(held, include_usage).await;
+            return self.send_stream(held, include_usage, who).await;
         }
         let (tx, rx) = oneshot::channel();
-        let mut guard = match self.enqueue(held, Out::Plain(tx)) {
+        let mut guard = match self.enqueue(held, Out::Plain(tx), who) {
             Ok(g) => g,
             Err(e) => return refuse(&e),
         };
@@ -1243,6 +1339,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     if a.harness {
         return crate::harness::run(&a.model);
     }
+    if a.secure() {
+        crate::secure::wipe::make_private(); // before anything private is in memory
+    }
     let tty = unsafe { libc::isatty(2) } == 1;
     STATUS.store(status_wanted(a.log_requests, std::env::var("ERYTH_LOG").ok().as_deref(), tty), Ordering::Relaxed);
     let fmt = match ChatFormat::load(Path::new(&a.model)) {
@@ -1278,10 +1377,10 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         },
         None => None,
     };
-    let listener = match std::net::TcpListener::bind((a.host.as_str(), a.port)) {
+    let (listeners, secure) = match listen::Listeners::bind(&a) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("eryth server: cannot listen on {}:{}: {e}", a.host, a.port);
+            eprintln!("eryth server: {e}");
             return 1;
         }
     };
@@ -1290,8 +1389,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         queue: AtomicUsize::new(0),
         engine_pid: AtomicI32::new(0),
         model_id,
+        secure,
     });
-    log(&format!("listening on http://{}:{} (loading engine: {})", a.host, a.port, engine.cmd.join(" ")));
+    log(&format!("listening on {} (loading engine: {})", listeners.places(&a), engine.cmd.join(" ")));
     let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let snapshot_bytes = (a.snapshot_gb * 1e9) as u64;
     let gen_config = fmt.gen_config.clone();
@@ -1301,6 +1401,9 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     let vision = vision::Config::load(Path::new(&a.model), a.image_min_pixels, a.image_max_pixels);
     let worker = Worker {
         cache: PromptCache::new(a.snapshots, snapshot_bytes, a.cache_generated),
+        client: Client::Plain,
+        parked: Default::default(),
+        dirty: false,
         a: a.clone(),
         fmt,
         engine,
@@ -1330,64 +1433,21 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         .expect("spawn the worker thread");
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-    let shared2 = shared.clone();
-    rt.block_on(async move {
-        let shared = shared2;
-        listener.set_nonblocking(true).expect("nonblocking listener");
-        let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
-        let http = Arc::new(Http {
-            shared: shared.clone(),
-            jobs: jobs_tx,
-            test_hooks: a.test_hooks,
-            gen_config,
-            spec: a.spec.unwrap_or(0),
-            mtp: a.mtp.unwrap_or(0),
-            draft_flags: a.draft_flags(),
-            max_queue: a.max_queue,
-            timeout: Duration::from_secs_f64(a.http_timeout),
-            keep_alive: Duration::from_secs_f64(a.keep_alive),
-            budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
-            report,
-        });
-        let slots = Arc::new(Semaphore::new(a.max_connections));
-        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-        loop {
-            tokio::select! {
-                r = listener.accept() => {
-                    let Ok((stream, _)) = r else {
-                        // e.g. out of file descriptors: the connection stays pending, so don't spin
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    };
-                    let Ok(slot) = slots.clone().try_acquire_owned() else {
-                        let _ = stream.try_write(
-                            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                        );
-                        continue;
-                    };
-                    let http = http.clone();
-                    tokio::spawn(async move {
-                        let _slot = slot;
-                        let (limit, idle) = (http.timeout, http.keep_alive);
-                        let stream = StallGuard { io: stream, limit, timer: None };
-                        let svc = hyper::service::service_fn(move |req| {
-                            let http = http.clone();
-                            async move { Ok::<_, Infallible>(http.handle(req).await) }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .timer(hyper_util::rt::TokioTimer::new())
-                            // hyper's header timer also runs while a kept-alive connection waits for its next request
-                            .header_read_timeout(idle)
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                            .await;
-                    });
-                }
-                _ = sigint.recv() => break,
-                _ = sigterm.recv() => break,
-            }
-        }
+    let http = Arc::new(Http {
+        shared: shared.clone(),
+        jobs: jobs_tx,
+        test_hooks: a.test_hooks,
+        gen_config,
+        spec: a.spec.unwrap_or(0),
+        mtp: a.mtp.unwrap_or(0),
+        draft_flags: a.draft_flags(),
+        max_queue: a.max_queue,
+        timeout: Duration::from_secs_f64(a.http_timeout),
+        keep_alive: Duration::from_secs_f64(a.keep_alive),
+        budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
+        report,
     });
+    rt.block_on(listen::run(listeners, http, a.max_connections));
     kill_engine_group(&shared);
     0
 }

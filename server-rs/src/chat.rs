@@ -245,12 +245,21 @@ impl ChatFormat {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
-        self.tok.encode(text, false).map(|e| e.get_ids().to_vec()).map_err(|e| format!("tokenizer: encode: {e}"))
+        encode_ids(&self.tok, text).map(|e| e.get_ids().to_vec()).map_err(|e| format!("tokenizer: encode: {e}"))
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
         self.tok.decode(ids, false).map_err(|e| format!("tokenizer: decode: {e}"))
     }
+}
+
+/// Tokenize without adding special tokens. The tokenizer keeps the words it has seen in a cache of the calling thread,
+/// and its clear_cache leaves them in memory; so a private process tokenizes each text on a thread of its own.
+pub fn encode_ids(tok: &Tokenizer, text: &str) -> tokenizers::Result<tokenizers::Encoding> {
+    if !crate::secure::wipe::private() {
+        return tok.encode(text, false);
+    }
+    std::thread::scope(|s| s.spawn(|| tok.encode(text, false)).join().expect("the tokenizer thread"))
 }
 
 /// chat_template_kwargs plus the OpenAI-style top-level reasoning_effort. Qwen4: OpenAI's "medium" has no template
