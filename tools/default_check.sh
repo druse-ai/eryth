@@ -36,12 +36,12 @@ if [[ -n $OLD ]]; then
 fi
 run nodraft "$none" "$NEW"
 ok "default without drafter weights == plain tokens" "cmp -s $T/plain.txt $T/nodraft.txt"
-ok "default without drafter weights prints the drafters hint once" "[ \$(grep -c 'eryth drafters --model DIR' $T/nodraft.err) = 1 ]"
+ok "default without drafter weights prints the drafters hint once" "[ \$(grep -c '^eryth: no drafter weights found' $T/nodraft.err) = 1 ]"
 run diag "$both" "$NEW" --quiet --dump-logits "$T/diag.top5"
 ok "a logit-dump run looks no drafter up (tokens, top-5 logits == --exact-plain)" \
    "[ \"\$(field diag tokens_per_round)\" = None ] && cmp -s $T/plain.txt $T/diag.txt && cmp -s $T/plain.top5 $T/diag.top5"
 run nodraftq "$none" "$NEW" --quiet
-ok "--quiet silences the hint" "! grep -q 'eryth drafters' $T/nodraftq.err"
+ok "--quiet silences the hint" "! grep -q '^eryth: no drafter weights found' $T/nodraftq.err"
 run mtp "$mtp" "$NEW" --quiet
 ok "default with the MTP head found == plain tokens ($(field mtp draft_choice), mtp $(field mtp mtp))" \
    "cmp -s $T/plain.txt $T/mtp.txt && [ \"\$(field mtp mtp)\" != 0 ]"

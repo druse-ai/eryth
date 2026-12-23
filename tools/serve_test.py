@@ -246,6 +246,8 @@ def preset_checks(e, A, G, SG, g1, stop, j, info, res, check, preset):
     check("preset_draft_field_checked", not bad["ok"])
     # "default": a generate that names no drafter (the engine's default, the preset's drafter); "none": plain
     want = st.get("draft", "none")
+    if preset == "none" and want == "none":  # no preset to name a drafter: the engine's own rule, as info gives it
+        want = "mtp" if info.get("mtp_default") else "dflash" if info.get("dflash_default") else "none"
     arms = [("preset", {"draft": "preset"}, want), ("default", {"_default": True}, want), ("none", {"draft": "none"}, "none")]
     arms += [("dflash", {"dflash": 3}, "dflash")] if info.get("dflash") else []
     # the engine's widest drafting (Qwen4 7, Muse Glimmer 15) is a valid request value
@@ -256,7 +258,8 @@ def preset_checks(e, A, G, SG, g1, stop, j, info, res, check, preset):
         half = G // 2
         r1 = e(cmd="generate", max_tokens=half, temperature=0, **kw)
         r2 = e(cmd="generate", max_tokens=G - half, temperature=0, **kw)
-        check(f"{name}_same_greedy", r1["ids"] + r2["ids"] == g1["ids"] and r1.get("draft", want) == want,
+        check(f"{name}_drafter", r1.get("draft", want) == want, f"{r1.get('draft')}, want {want}")
+        check(f"{name}_same_greedy", r1["ids"] + r2["ids"] == g1["ids"],
               f"{r1.get('draft')} drafted {r1['spec_drafted'] + r2['spec_drafted']} accepted {r1['spec_accepted'] + r2['spec_accepted']}")
         e(cmd="restore", name="A")
         r1 = e(cmd="generate", max_tokens=G // 3, temperature=0)
@@ -422,7 +425,16 @@ def main():
     check("truncate_to_snapshot", t["n_tokens"] == len(A))
     g4 = e(cmd="generate", max_tokens=G, temperature=0)
     check("truncate_same_greedy", g4["ids"] == g1["ids"])
-    bad = e(cmd="truncate", n=len(A) + 3, _expect_fail=True)
+    # a position no snapshot holds: an engine that can rewind (info "rewind") goes back to it, any other refuses
+    if info.get("rewind", 0) >= G:
+        rw = e(cmd="truncate", n=len(A) + 3)
+        check("truncate_rewinds", rw.get("rewound") and rw["n_tokens"] == len(A) + 3)
+        e(cmd="prefill", ids=g1["ids"][3:4])
+        g5 = e(cmd="generate", max_tokens=G - 4, temperature=0)
+        check("rewind_same_greedy", g5["ids"] == g1["ids"][4:])
+        bad = e(cmd="truncate", n=len(A) + G + 1, _expect_fail=True)
+    else:
+        bad = e(cmd="truncate", n=len(A) + 3, _expect_fail=True)
     check("truncate_rejects_other", not bad["ok"])
     # 5. prompt-lookup speculation (spec=3) emits the plain greedy tokens and leaves the same state
     if not a.no_spec:

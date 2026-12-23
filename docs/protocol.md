@@ -32,7 +32,7 @@ engine side around GPU work (command buffer completion), not including the pipe.
 | `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most: Qwen4 0-7, greedy or constrained; Muse Glimmer 0-15, greedy and sampled; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
 | `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row when an MTP head is loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
-| `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` back from the last position written (drafts too); else `ok: false` |
+| `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` back from the last position written (drafts too; then `prefill` before `generate`); else `ok: false` |
 | `drop` | `name` | frees a snapshot (`ok: false`, "no such snapshot", if there is none) |
 | `cancel` | | `{"ok": true}`; stops a streaming `generate` (see below), otherwise a no-op |
 | `purge` | | with `--private` only: `reset` that also overwrites the live state's memory (`n_tokens` 0); snapshots stay, `drop` overwrites theirs |
@@ -121,8 +121,7 @@ One request at a time (the server queues).
 `build/eryth serve` implements the protocol above (v1), plus a debug `logits` command (`k`, and an optional `dump`: a file name under which the raw fp32
 next-token row is written inside `--dump-dir`; without that flag, or with a path instead of a name, it is an error).
 
-- **Ready signal.** Loading and paging in the weights takes ~10-20 s; the first reply comes after that. Send
-  `info` first and wait for it.
+- **Ready signal.** Loading the weights takes ~10-20 s. Send `info` first and wait for its reply.
 - **Live state.**
   - Every generated token is fed, so after `generate` the state holds the stop token too, and the next-token logits
     are kept for the next `generate`.
