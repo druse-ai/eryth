@@ -4,8 +4,9 @@
   python3 tools/breeze_check.py exact --model DIR --eryth build/eryth --ref-audio WAV --ref-text TXT
   python3 tools/breeze_check.py bench --model DIR --eryth build/eryth --ref-audio WAV --ref-text TXT --repeats 3
   python3 tools/breeze_check.py server --model DIR --eryth build/eryth --voices-dir DIR --voice Diana
+  python3 tools/breeze_check.py clients --model DIR --eryth build/eryth --voices-dir DIR --voice Diana
 
-Run with a Python environment that has mlx-audio and numpy installed for `exact` and `bench` (`server` uses stdlib).
+Run with a Python environment that has mlx-audio and numpy installed for `exact` and `bench` (`server` and `clients` use stdlib).
 """
 import argparse
 import hashlib
@@ -449,6 +450,66 @@ def free_port():
         return s.getsockname()[1]
 
 
+def cmd_clients(a):
+    """Clients that leave mid-stream or ask for too much: the next client gets its own audio, from the same engine."""
+    port = free_port()
+    cmd = [a.eryth, "server", "--model", a.model, "--port", str(port)]
+    for vd in a.voices_dir or []:
+        cmd += ["--voices-dir", vd]
+    proc = subprocess.Popen(cmd)
+
+    def engine():
+        return subprocess.run(["pgrep", "-P", str(proc.pid)], capture_output=True, text=True).stdout.split()
+
+    def post(**body):
+        data = json.dumps({"voice": a.voice, "seed": 42, **body}).encode()
+        s = socket.create_connection(("127.0.0.1", port), timeout=120)
+        s.sendall(b"POST /v1/audio/speech HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(data)
+                  + data)
+        return s
+
+    def reply(**body):
+        out = b""
+        with post(**body) as s:
+            while chunk := s.recv(1 << 16):
+                out += chunk
+        head, _, rest = out.partition(b"\r\n\r\n")
+        return int(head.split()[1]), rest
+
+    try:
+        for _ in range(240):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2).close()
+                break
+            except OSError:
+                time.sleep(0.5)
+        texts = ["The kettle is on.", "Seven boats left the harbour before dawn."]
+        want = [reply(input=t) for t in texts]
+        assert all(code == 200 for code, _ in want) and want[0] != want[1], "the reference requests failed"
+        pids = engine()
+        wrong = 0
+        for i in range(a.repeats):  # leave at a different point of the stream each time
+            with post(input=a.text, stream=True) as s:
+                n, stop = 0, 1000 + 7919 * i % 200000
+                while n < stop and (chunk := s.recv(4096)):
+                    n += len(chunk)
+            wrong += reply(input=texts[i % 2]) != want[i % 2]
+        after_leaving = engine() == pids
+        too_long = {}
+        for name, body in {"digits": {"input": "7" * 600}, "instruct": {"input": "Hi.", "instruct": "calm " * 600},
+                           "temperature": {"input": "Hi.", "temperature": 99}}.items():
+            too_long[name] = [reply(stream=st, **body)[0] for st in (False, True)]
+        row = {"left": a.repeats, "wrong_audio_after": wrong, "refused": too_long, "same_audio_at_end":
+               reply(input=texts[0]) == want[0], "engine_kept": after_leaving and engine() == pids}
+        row["pass"] = (wrong == 0 and row["same_audio_at_end"] and row["engine_kept"]
+                       and all(c == 400 for v in too_long.values() for c in v))
+        print(json.dumps(row))
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    sys.exit(0 if row["pass"] else 1)
+
+
 def cmd_server(a):
     port = free_port()
     cmd = [a.eryth, "server", "--model", a.model, "--host", "127.0.0.1", "--port", str(port)]
@@ -540,7 +601,7 @@ def cmd_server(a):
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("exact", "bench", "server"):
+    for name in ("exact", "bench", "server", "clients"):
         p = sub.add_parser(name)
         p.add_argument("--model", required=True)
         p.add_argument("--eryth", required=True)
@@ -554,12 +615,14 @@ def main():
             p.add_argument("--repeats", type=int, default=3)
             p.add_argument("--out-jsonl", default=None)
             p.add_argument("--append-jsonl", action="store_true")
-        if name == "server":
+        if name == "clients":
+            p.add_argument("--repeats", type=int, default=40)
+        if name in ("server", "clients"):
             p.add_argument("--voices-dir", action="append")
             p.add_argument("--gains", default=None)
             p.add_argument("--voice", default=None)
     a = ap.parse_args()
-    {"exact": cmd_exact, "bench": cmd_bench, "server": cmd_server}[a.cmd](a)
+    {"exact": cmd_exact, "bench": cmd_bench, "server": cmd_server, "clients": cmd_clients}[a.cmd](a)
 
 
 if __name__ == "__main__":

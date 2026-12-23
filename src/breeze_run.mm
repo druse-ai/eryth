@@ -307,7 +307,7 @@ static void enc_bb_prefill(Breeze& b, id<MTLComputeCommandEncoder> en, int L,
 static void run_prompt_prefill(Breeze& b, const BreezeReq& req, const VoicePrefix* prefix, bool use_cfg) {
   const int cond_len = (int)req.cond_ids.size();
   const int uncond_len = use_cfg ? (int)req.uncond_ids.size() : 0;
-  if (use_cfg && cond_len + uncond_len <= b.max_te_len) {
+  if (use_cfg && cond_len + uncond_len <= std::min(b.max_te_len, b.max_ctx)) {  // both in one pass's scratch
     // Batched single-CB prompt: reads text encoder (1.33 GB) and backbone (1.46 GB) ONCE for both branches!
     std::vector<int> both;
     both.reserve((size_t)(cond_len + uncond_len));
@@ -659,6 +659,39 @@ static void encode_frame_cb(Breeze& b, id<MTLComputeCommandEncoder> en,
   enc_norm(b, en, b.buf_H, 0, b.bb_norm, b.buf_bb_hidden, 0, nil, 0, B, S.bb_h, (float)S.bb_eps, false, false);
 }
 
+// ------------------------------------------------------------------ Request Length Limits
+std::string breeze_fit(int cond, int uncond, int ref_text, int prefix, int max_tokens, int max_te, int max_ctx) {
+  auto text = [&](const char* what, int n) {
+    return std::string(what) + " is " + std::to_string(n) + " tokens long, at most " + std::to_string(max_te) + " fit";
+  };
+  if (std::max(cond, uncond) > max_te) return text("a segment of the text (with its instruct)", std::max(cond, uncond));
+  if (ref_text > max_te) return text("the reference transcript", ref_text);
+  const long long need = (long long)prefix + std::max(cond, uncond) + max_tokens;
+  if (need >= max_ctx)
+    return "the reference voice (" + std::to_string(prefix) + " positions), the text (" +
+           std::to_string(std::max(cond, uncond)) + ") and max_tokens (" + std::to_string(max_tokens) +
+           ") do not fit the context of " + std::to_string(max_ctx);
+  return "";
+}
+
+std::string Breeze::prefix_key(const BreezeReq& r) const {
+  if (!r.voice_key.empty() || r.ref_audio_path.empty()) return r.voice_key;
+  return r.ref_audio_path + "|" + std::to_string(r.ref_text_ids.size());
+}
+
+std::string Breeze::too_long(const BreezeReq& r, size_t ref_samples) const {
+  const bool use_cfg = !r.uncond_ids.empty() && fabsf(r.cfg_scale - 1.0f) > 1e-6f;
+  int ref_text = 0;
+  long long prefix = 0;
+  if (!r.ref_text_ids.empty() && ref_samples > 0) {
+    ref_text = (int)std::min<size_t>(r.ref_text_ids.size(), INT_MAX);
+    const auto it = prefix_map.find(prefix_key(r));
+    prefix = it != prefix_map.end() ? (*it->second)->prefix_len : (long long)ref_text + ref_frames(ref_samples) + 1;
+  }
+  return breeze_fit((int)r.cond_ids.size(), use_cfg ? (int)r.uncond_ids.size() : 0, ref_text,
+                    (int)std::min<long long>(prefix, INT_MAX), r.max_tokens, max_te_len, max_ctx);
+}
+
 // ------------------------------------------------------------------ Full Segment Generation
 BreezeStats Breeze::generate(const BreezeReq& req,
                              const std::function<bool(const float*, int, int)>& on_chunk,
@@ -673,17 +706,12 @@ BreezeStats Breeze::generate(const BreezeReq& req,
     std::string err;
     if (!read_wav_mono_24k(req.ref_audio_path, ref_pcm, err)) die("breeze: %s", err.c_str());
   }
-  std::string vkey = req.voice_key;
-  if (vkey.empty() && !req.ref_audio_path.empty()) {
-    vkey = req.ref_audio_path + "|" + std::to_string(req.ref_text_ids.size());
-  }
-  const VoicePrefix* prefix = get_or_build_prefix(vkey, req.ref_text_ids, ref_pcm, &st_out.cache_hit);
+  if (req.cond_ids.empty()) die("breeze: empty cond_ids");
+  if (const std::string why = too_long(req, ref_pcm.size()); !why.empty()) die("breeze: %s", why.c_str());
+  const VoicePrefix* prefix = get_or_build_prefix(prefix_key(req), req.ref_text_ids, ref_pcm, &st_out.cache_hit);
 
   const int cond_len = (int)req.cond_ids.size();
   const int uncond_len = use_cfg ? (int)req.uncond_ids.size() : 0;
-  if (cond_len == 0) die("breeze: empty cond_ids");
-  if ((prefix ? prefix->prefix_len : 0) + std::max(cond_len, uncond_len) + req.max_tokens >= max_ctx)
-    die("breeze: prompt + max_tokens exceeds max_ctx (%d)", max_ctx);
 
   run_prompt_prefill(*this, req, prefix, use_cfg);
   st_out.prompt_ms = (now_s() - t_start) * 1e3;

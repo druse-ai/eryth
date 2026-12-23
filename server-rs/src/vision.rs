@@ -12,7 +12,6 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use std::ffi::{c_char, c_int, CStr};
 use std::io::{Cursor, Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -465,8 +464,7 @@ pub fn load(file: Vec<u8>, c: &Config, gone: &dyn Fn() -> bool) -> Result<Image,
         .spawn()
         .map_err(|e| format!("image helper: {e}"))?;
     let (mut i, o, e) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    // a helper that dies before it has read its input must cost this request, not this process
-    unsafe { libc::fcntl(i.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+    crate::engine::no_sigpipe(&i);
     let cap = 8 + c.max_pixels * 3;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

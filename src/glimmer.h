@@ -181,7 +181,7 @@ struct Glimmer {
   // past n_tokens); a rewind needs every local-layer key of the window before its new end still in the ring
   int kv_hi = 0;
   void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); live_imgs.clear(); df_n = 0; kv_hi = 0; }
-  // how far back rewind() may go from kv_hi: the ring holds window + one chunk, so writes up to a chunk past the new
+  // how far back rewind() may go from a kv_hi past the ring's end: the ring holds window + one chunk, so writes up to a chunk past the new
   // end only overwrite keys older than its window
   int rewind_max() const { return ring - S.WIN; }
   // "" and the live state ends at n (0 < n <= n_tokens), or why it cannot (too far back, or n inside an image). The
@@ -206,7 +206,8 @@ struct Glimmer {
                                  class JsonConstraint* grammar = nullptr);
   // snapshots: copies of the KV the live state's tokens need (globals: positions 0..n-1; locals: the ring)
   // kv: the target's KV, then (drafter loaded) the drafter's whole ring, which holds positions up to df_n
-  struct Snap { std::string name; int n = 0, df_n = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
+  // kv_hi: the live state's when it was copied; the ring's slots can hold rows of positions past n
+  struct Snap { std::string name; int n = 0, df_n = 0, kv_hi = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
   std::vector<Snap> snaps;
   std::vector<std::string> evicted;
   uint64_t use_clock = 0;

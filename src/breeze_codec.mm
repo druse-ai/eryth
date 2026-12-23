@@ -320,6 +320,13 @@ void Breeze::codec_streaming_step(const int32_t* codes_t16, int n_frames, std::v
 }
 
 // ------------------------------------------------------------------ Mimi Reference Audio Encoder
+// frames encode_mimi_ref makes of n samples: every strided convolution rounds up
+long long Breeze::ref_frames(size_t n) const {
+  long long hop = S.ce_downsample_stride;
+  for (int r : S.ce_ratios) hop *= r;
+  return ((long long)n + hop - 1) / hop;
+}
+
 std::vector<int32_t> Breeze::encode_mimi_ref(const std::vector<float>& pcm_24k) {
   if (pcm_24k.empty()) return {};
   const int L0 = (int)pcm_24k.size();

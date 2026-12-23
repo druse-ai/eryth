@@ -116,8 +116,15 @@ Endpoints:
   top_p, top_k, repetition_penalty, seed, stream, normalize}`.
   - `stream: true` returns `audio/wav` (`X-Stream: 1`, `X-Sample-Rate: 24000`, `Cache-Control: no-store`) with an
     open-length (`0xFFFFFFFF`) 16-bit mono 24 kHz WAV header followed by streaming PCM16 chunks leveled by
-    `StreamLevel` (6 dB/s ramp, smooth `tanh` limiter above `-1 dBFS`). Client disconnect cancels generation at the
-    next frame boundary.
+    `StreamLevel` (6 dB/s ramp, smooth `tanh` limiter above `-1 dBFS`). When the client disconnects, the server
+    cancels generation and reads the rest of that reply out of the engine before the next request starts.
+  - Refused with HTTP 400 and the reason in `detail`, before any audio: a `temperature`, `top_p`, `top_k` or
+    `repetition_penalty` out of range, a reference clip that is not a WAV file the engine reads, a segment of the
+    text (at most 600 characters, with `instruct`) or a `ref_text` over 512 tokens, or a reference voice, text and
+    `max_tokens` (750) that together do not fit `--ctx` (1536). The server asks the engine with its `check` command,
+    a `synthesize` request that is validated and not run.
+  - A body over 4 MB gets 413. One that stops arriving for `--http-timeout` seconds, or takes ten times as long in
+    all, gets 408. Bodies being read or prepared take at most 64 MB together; beyond that, 503.
   - `stream: false` returns a bounded 16-bit mono 24 kHz WAV with `whole_line` loudness leveling.
   - Stalled lines: a sampled line sometimes stops mid-sentence, then murmurs quietly and emits zeros until
     `max_tokens`. The engine's speech gate (`src/breeze_gate.h`) treats a 40 ms window more than 22 dB under the
@@ -140,6 +147,10 @@ python3 tools/breeze_check.py exact --model <dir> --eryth build/eryth \
 
 # End-to-end HTTP server check
 python3 tools/breeze_check.py server --model <dir> --eryth build/eryth \
+  --voices-dir <voices-dir> --voice <name>
+
+# Clients that leave mid-stream or ask for too much: the next one gets its own audio, from the same engine
+python3 tools/breeze_check.py clients --model <dir> --eryth build/eryth \
   --voices-dir <voices-dir> --voice <name>
 
 # N=3 rotated interleaved benchmark vs mlx-audio
