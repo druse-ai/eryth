@@ -207,7 +207,7 @@ impl TtsEngine {
                 return Err(refusal(req, &msg));
             }
             if let Some(why @ ("silence" | "length")) = msg.get("stop").and_then(Value::as_str) {
-                eprintln!("[breeze-server] line ended early on {why} (the model stalled)");
+                note!("[breeze-server] line ended early on {why} (the model stalled)");
             }
             if !stream {
                 if let Some(b64) = msg.get("f32_b64").and_then(Value::as_str) {
@@ -401,7 +401,7 @@ async fn handle_request(
             if !state.ready.load(Ordering::Relaxed) {
                 return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"detail": "engine loading"}));
             }
-            let held = match state.bodies.read(req.into_body()).await {
+            let held = match state.bodies.read(req.into_body(), None).await {
                 Ok(h) => h,
                 Err(e) => {
                     let code = StatusCode::from_u16(e.code).unwrap_or(StatusCode::BAD_REQUEST);
@@ -598,7 +598,7 @@ async fn handle_speech(state: Arc<SpeechState>, body: Value) -> Response<BoxBody
                 });
                 if let Err(e) = r {
                     if !cancel_bg.load(Ordering::Relaxed) {
-                        eprintln!("[breeze-server] stream error: {e}");
+                        note!("[breeze-server] stream error: {e}");
                         let _ = tx.send(Err(e));
                     }
                     break;
@@ -629,7 +629,7 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
     let tokenizer = match Tokenizer::from_file(&tok_path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("eryth server (breeze): cannot load {}: {e}", tok_path.display());
+            note!("eryth server (breeze): cannot load {}: {e}", tok_path.display());
             return 1;
         }
     };
@@ -650,7 +650,7 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
         Some(s) => match shlex::split(s) {
             Some(w) if !w.is_empty() => w,
             _ => {
-                eprintln!("eryth server (breeze): invalid --engine {s:?}");
+                note!("eryth server (breeze): invalid --engine {s:?}");
                 return 2;
             }
         },
@@ -665,10 +665,14 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
     let extra = shlex::split(&a.engine_args).unwrap_or_default();
     let engine = TtsEngine::new(cmd, a.model.clone(), a.ctx.clone(), extra);
 
+    if a.secure() {
+        note!("eryth server (breeze): speech models have no secure mode: --unix and --tls are for chat models");
+        return 2;
+    }
     let listener = match std::net::TcpListener::bind((a.host.as_str(), a.port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("eryth server (breeze): cannot listen on {}:{}: {e}", a.host, a.port);
+            note!("eryth server (breeze): cannot listen on {}:{}: {e}", a.host, a.port);
             return 1;
         }
     };
@@ -685,7 +689,8 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
         bodies: BodyReader::new(MAX_BODY, BODY_BUDGET, Duration::from_secs_f64(a.http_timeout)),
     });
 
-    eprintln!("[breeze-server] listening on http://{}:{} (loading Breeze TTS 2...)", a.host, a.port);
+    crate::server::listen::warn_if_open(&listener);
+    note!("[breeze-server] listening on http://{}:{} (loading Breeze TTS 2...)", a.host, a.port);
     let state_init = state.clone();
     std::thread::Builder::new()
         .name("breeze-init".into())
@@ -694,10 +699,10 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
             match r {
                 Ok(()) => {
                     state_init.ready.store(true, Ordering::Relaxed);
-                    eprintln!("[breeze-server] ready (sample_rate={})", state_init.engine.lock().unwrap().sample_rate);
+                    note!("[breeze-server] ready (sample_rate={})", state_init.engine.lock().unwrap().sample_rate);
                 }
                 Err(e) => {
-                    eprintln!("[breeze-server] engine failed to start: {e}");
+                    note!("[breeze-server] engine failed to start: {e}");
                     std::process::exit(1);
                 }
             }

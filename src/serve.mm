@@ -68,7 +68,13 @@ std::string info_json(const ServeInfo& i) {
          n(i.gpu_alloc) + ", \"snapshot_budget_bytes\": " + n(i.snap_budget) + ", \"snapshots\": " + sn + "]" +
          ", \"dflash\": " + (i.dflash ? "true" : "false") + ", \"dflash_default\": " + n(i.dflash_default) +
          ", \"mtp_default_sampled\": " + n(i.mtp_default_sampled) + ", \"preset\": " + jstr(i.preset) +
-         ", \"settings\": " + i.settings + ", \"vision\": " + (i.vision ? "true" : "false") + ", \"rewind\": " + n(i.rewind) + "}";
+         ", \"settings\": " + i.settings + ", \"vision\": " + (i.vision ? "true" : "false") + ", \"rewind\": " + n(i.rewind) + (i.purge ? ", \"purge\": true}" : "}");
+}
+
+void serve_private(int dump_dir) {
+  const std::string why = dump_dir >= 0 ? "--private: --dump-dir writes what the engine computes" : private_refused();
+  if (!why.empty()) die("%s", why.c_str());
+  make_private();
 }
 
 int serve_main(int argc, char** argv) {
@@ -77,7 +83,7 @@ int serve_main(int argc, char** argv) {
   rq.serve = true;
   int dump_dir = -1;
   int nsg = 0, logreq = -1;
-  bool nonax = false, plain = false, quiet = false;
+  bool nonax = false, plain = false, quiet = false, priv = false;
   const double t_load = now_s();
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -97,11 +103,13 @@ int serve_main(int argc, char** argv) {
     else if (a == "--log-requests") logreq = 1;
     else if (a == "--no-log-requests") logreq = 0;
     else if (a == "--dump-dir") dump_dir = open_dump_dir(nx());
+    else if (a == "--private") priv = true;
     else die("unknown arg %s", a.c_str());
   }
+  if (priv) serve_private(dump_dir);
   if (model.empty()) die("usage: eryth serve --model DIR [--preset fastest|balanced|max-context|exact|none] [--ctx N|auto] [--nsg N] [--kv 8|16]\n"
                            "  [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests]\n"
-                           "  [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
+                           "  [--no-nax] [--tune FILE|off] [--dump-dir DIR | --private]");
   g_status = status_wanted(logreq >= 0 ? logreq : quiet ? 0 : -1, getenv("ERYTH_LOG"), isatty(2));
   rq.nonax = nonax; rq.plain = plain;
   preset_env(rq);
@@ -157,6 +165,7 @@ int serve_main(int argc, char** argv) {
   double pf_ms = 0;
   int n_gen = 0;
   bool stopped = false;  // a streaming generate was stopped by a line on stdin (the server's cancel)
+  WipedStdio io;
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
@@ -181,7 +190,7 @@ int serve_main(int argc, char** argv) {
         in.mtp_default = mtp_g; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize; in.snap_budget = e.snap_budget();
         for (auto& sn : e.snaps) in.snaps.push_back(sn.name);
         in.dflash = e.has_df; in.dflash_default = df_g; in.mtp_default_sampled = mtp_s;
-        in.vision = e.vision_error().empty();
+        in.vision = e.vision_error().empty(); in.purge = is_private();
         in.preset = ps.name; in.settings = preset_json(ps, e.maxctx);
         reply = info_json(in);
 #ifndef ERYTH_NO_SERVER
@@ -192,6 +201,15 @@ int serve_main(int argc, char** argv) {
         e.reset();
         pf_n = 0, pf_ms = 0;
         reply = "{\"ok\": true, \"n_tokens\": 0}";
+      } else if (cmd == "purge") {
+        if (!is_private()) reply = "{\"ok\": false, \"error\": \"purge needs eryth serve --private\"}";
+        else {
+          e.purge();
+          std::string().swap(line);  // it has held longer lines
+          io.wipe();
+          pf_n = 0, pf_ms = 0;
+          reply = "{\"ok\": true, \"n_tokens\": 0}";
+        }
       } else if (cmd == "prefill") {
         std::vector<int> ids = ints("ids");
         std::vector<ImageIn> imgs;
@@ -377,7 +395,7 @@ int serve_main(int argc, char** argv) {
     }
     // every command that can create, grow or evict snapshots reports their current sizes (a name missing here was
     // evicted to stay inside the GPU memory budget)
-    static const char* SNAPCMDS[] = {"info", "reset", "prefill", "generate", "snapshot", "restore", "truncate", "drop"};
+    static const char* SNAPCMDS[] = {"info", "reset", "prefill", "generate", "snapshot", "restore", "truncate", "drop", "purge"};
     bool snapcmd = false;
     for (const char* c : SNAPCMDS) if (cmd_done == c) snapcmd = true;
     if (snapcmd && !reply.empty() && reply.back() == '}') {
@@ -393,6 +411,10 @@ int serve_main(int argc, char** argv) {
     }
     fprintf(stdout, "%s\n", reply.c_str());
     fflush(stdout);
+  }
+  if (is_private()) {  // the server is gone
+    while (!e.snaps.empty()) e.erase_snap(0);
+    e.purge();
   }
   return 0;
 }

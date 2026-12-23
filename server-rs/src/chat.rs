@@ -12,6 +12,7 @@
 //! <parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`. Parameter values are strings unless the tool's
 //! schema says otherwise, as in llama.cpp's and vLLM's Qwen3-Coder XML parsers.
 
+use crate::min_tokens::MinTokens;
 use crate::{glimmer, py, vision};
 use minijinja::value::{Kwargs, Rest, ValueKind};
 use minijinja::{Environment, Error as MjError, ErrorKind, State, Value as MjValue};
@@ -51,6 +52,8 @@ pub struct ChatFormat {
     env: Environment<'static>,
     raised: Arc<Mutex<Option<String>>>,
     tok: Tokenizer,
+    /// made when the first long text comes
+    min_tokens: OnceLock<MinTokens>,
     special: Map<String, Value>,
     pub gen_config: Map<String, Value>,
     pub stop_ids: Vec<u32>,
@@ -164,6 +167,11 @@ pub fn build_env(source: &str, raised: Arc<Mutex<Option<String>>>) -> Result<Env
     Ok(env)
 }
 
+extern "C" {
+    /// Oniguruma's, for all matches of this process
+    fn onig_set_retry_limit_in_match(limit: std::ffi::c_ulong) -> std::ffi::c_int;
+}
+
 impl ChatFormat {
     pub fn load(model_dir: &Path) -> Result<ChatFormat, String> {
         let read = |f: &str| {
@@ -178,6 +186,9 @@ impl ChatFormat {
         };
         let dialect = Dialect::detect(config.as_ref(), &source);
         let tok = Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
+        // The tokenizer's regex library gives up a match after 10 million steps back, and the crate then panics, which ends
+        // the server: 10 MB of spaces do that. The models' patterns need one step per byte of such a run: no limit (0).
+        unsafe { onig_set_retry_limit_in_match(0) };
         let cfg: Map<String, Value> =
             serde_json::from_str(&read("tokenizer_config.json")?).map_err(|e| format!("tokenizer_config.json: {e}"))?;
         // apply_chat_template passes the tokenizer's special tokens to the template as variables
@@ -202,7 +213,7 @@ impl ChatFormat {
         stop.sort();
         stop.dedup();
         let im_end = tok.token_to_id("<|im_end|>");
-        Ok(ChatFormat { dialect, env, raised, tok, special, gen_config, stop_ids: stop, im_end })
+        Ok(ChatFormat { dialect, env, raised, tok, min_tokens: OnceLock::new(), special, gen_config, stop_ids: stop, im_end })
     }
 
     /// The chat template with messages, tools, add_generation_prompt, the special tokens and the request's
@@ -244,13 +255,27 @@ impl ChatFormat {
         })
     }
 
+    /// A number of tokens that `text` has at least.
+    pub fn min_tokens(&self, text: &str) -> usize {
+        self.min_tokens.get_or_init(|| MinTokens::new(&self.tok)).of(text)
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
-        self.tok.encode(text, false).map(|e| e.get_ids().to_vec()).map_err(|e| format!("tokenizer: encode: {e}"))
+        encode_ids(&self.tok, text).map(|e| e.get_ids().to_vec()).map_err(|e| format!("tokenizer: encode: {e}"))
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
         self.tok.decode(ids, false).map_err(|e| format!("tokenizer: decode: {e}"))
     }
+}
+
+/// Tokenize without adding special tokens. The tokenizer keeps the words it has seen in a cache of the calling thread,
+/// and its clear_cache leaves them in memory; so a private process tokenizes each text on a thread of its own.
+pub fn encode_ids(tok: &Tokenizer, text: &str) -> tokenizers::Result<tokenizers::Encoding> {
+    if !crate::secure::wipe::private() {
+        return tok.encode(text, false);
+    }
+    std::thread::scope(|s| s.spawn(|| tok.encode(text, false)).join().expect("the tokenizer thread"))
 }
 
 /// chat_template_kwargs plus the OpenAI-style top-level reasoning_effort. Qwen4: OpenAI's "medium" has no template

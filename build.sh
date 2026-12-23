@@ -4,7 +4,7 @@
 # binary. Output: build/eryth (`eryth serve` = engine, `eryth server` = HTTP server).
 #   ./build.sh                     # needs cargo (rustup.rs, or brew install rust)
 #   ERYTH_NO_SERVER=1 ./build.sh   # engine only, no cargo needed
-#   ERYTH_STRIP=1 ./build.sh       # strip symbols (release packaging: 4.9 MB instead of 7 MB)
+#   ERYTH_STRIP=1 ./build.sh       # strip symbols (release packaging: 9.1 MB instead of 12.3 MB)
 # MACOSX_DEPLOYMENT_TARGET: default and minimum 15.0 (the kernels need Metal language 3.2, macOS 15); it applies to
 # the Rust part too (cargo and cc read it).
 set -euo pipefail

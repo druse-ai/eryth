@@ -1,5 +1,7 @@
 """Clients that misbehave and engines that fail: no request may hold the server, its memory, its queue or its prompt
 cache for longer than it has to."""
+import contextlib
+import http.client
 import json
 import os
 import re
@@ -64,6 +66,45 @@ class Base(unittest.TestCase):
         while not cond():
             self.assertLess(time.time() - t0, seconds, "timed out")
             time.sleep(0.02)
+
+
+@needs_model
+class TestLongTexts(Base):
+    def chat(self, text):
+        """(status, reply)"""
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.port, timeout=60)
+        c.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": text}], "max_tokens": 1}))
+        r = c.getresponse()
+        with contextlib.closing(c):
+            return r.status, json.loads(r.read())
+
+    def memory(self):
+        """What the server holds, in MB."""
+        return int(subprocess.run(["ps", "-o", "rss=", "-p", str(self.srv.proc.pid)], capture_output=True, text=True).stdout) >> 10
+
+    def test_far_too_long(self):
+        self.serve([OK], ctx=32768)
+        self.chat("hello")
+        before = self.memory()
+        code, r = self.chat("some words of a text " * ((12 << 20) // 21))
+        self.assertEqual((code, r["error"]["type"]), (400, "exceed_context_size_error"))
+        self.assertIn("exceeds the available context size", r["error"]["message"])
+        self.assertLess(self.memory() - before, 400)
+
+    def test_the_longest_tokens_there_are(self):
+        # 32,000 tokens of 128 spaces: 4 MB that fit
+        self.serve([OK], ctx=32768)
+        code, r = self.chat(" " * (128 * 32000) + "x")
+        self.assertEqual(code, 200, r)
+        self.assertTrue(32000 <= r["usage"]["prompt_tokens"] < 32100, r["usage"])
+        self.assertEqual(self.chat(" " * (128 * 33000) + "x")[0], 400)
+
+    def test_a_long_run_of_one_kind(self):
+        # over 10 million steps back in one match of the tokenizer's pattern: more than Oniguruma allows by itself
+        self.serve([OK] * 2, ctx=262144)
+        for text in (" " * 12_000_000, " " * 12_000_000 + "x"):
+            code, r = self.chat(text)
+            self.assertEqual(code, 200, r)
 
 
 @needs_model

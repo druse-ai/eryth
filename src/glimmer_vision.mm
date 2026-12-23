@@ -141,7 +141,7 @@ std::string Glimmer::vision_load() {
     return l;
   };
   if (!v.zeros) {
-    v.zeros = mk((size_t)std::max({v.hid, v.adapter, S.HID}) * 2, true);
+    v.zeros = raw((size_t)std::max({v.hid, v.adapter, S.HID}) * 2, true);
     memset(v.zeros.contents, 0, v.zeros.length);
   }
   const std::string t = "model.vision_tower.";
@@ -190,6 +190,7 @@ std::string Glimmer::vision_load() {
 
 // One image through the tower; its features (bf16, one row of HID per token) go to out at row out_row.
 void Glimmer::vision_run(const ImageIn& im, id<MTLBuffer> out, int out_row) {
+  const Wiper::Scope scope(wiper, queue);
   const GVision& v = *vis;
   const int gh = im.h / v.patch, gw = im.w / v.patch, N = gh * gw, H = v.hid, D = H / v.heads, PD = 3 * 2 * v.patch * v.patch;
   // rows of the buffers: vis_mm computes whole tiles of 16 rows, vis_attn reads 8 queries and 32 keys at a time from
@@ -384,8 +385,8 @@ std::string Glimmer::add_images(const std::vector<int>& ids, const std::vector<I
     if (!evict_snap()) return "images: not enough GPU memory for an image of this size";
   const double t0 = now_s();
   if (const std::string err = vision_load(); !err.empty()) return "images: " + err;
-  img_feat = mk(rows * S.HID * 2, true);
-  img_rows = mk((size_t)CMAX * 4, true);
+  img_feat = raw(rows * S.HID * 2, true);
+  img_rows = raw((size_t)CMAX * 4, true);
   img_at.assign(ids.size(), -1);
   img_pos0 = n_tokens;
   int row = 0;
@@ -398,7 +399,11 @@ std::string Glimmer::add_images(const std::vector<int>& ids, const std::vector<I
   return "";
 }
 
-void Glimmer::drop_features() { img_feat = img_rows = nil; img_at.clear(); }
+void Glimmer::drop_features() {
+  Wiper::shred(queue, {img_feat, img_rows});
+  img_feat = img_rows = nil;
+  img_at.clear();
+}
 
 // After g_embed of the chunk [pos0, pos0 + nt): the rows of image tokens take their features.
 void Glimmer::merge_images(int nt, int pos0) {

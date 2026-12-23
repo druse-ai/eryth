@@ -11,6 +11,7 @@ usage: eryth server --model DIR [--preset fastest|balanced|max-context|exact|non
                     [--image-min-pixels N] [--voices-dir DIR] [--gains FILE]
                     [--first-chunk N] [--stream-chunk N]
                     [--log-requests | --no-log-requests]
+                    [--unix PATH] [--tls] [--secure-dir DIR] [--purge-idle S]
 
 OpenAI-compatible chat server for the eryth Metal engine (docs/server.md).
 POST /v1/chat/completions, GET /v1/models, GET /props (the preset and its settings), GET /health (503 until the
@@ -60,7 +61,13 @@ options:
   --voices-dir DIR    voice library directory for Breeze TTS 2 (repeatable; reads voices.json)
   --gains FILE        per-voice loudness table JSON for Breeze TTS 2 (default: first --voices-dir/gains.json)
   --first-chunk N     frames in first streaming audio chunk (1-8, default 1 = 80 ms)
-  --stream-chunk N    frames in steady streaming audio chunks (1-8, default 4 = 320 ms)";
+  --stream-chunk N    frames in steady streaming audio chunks (1-8, default 4 = 320 ms)
+
+secure mode (docs/secure-channel.md): with --unix, --tls or both, plain HTTP is off
+  --unix PATH         listen on this Unix socket, which only your user account can open; no TCP port without --tls
+  --tls               TLS 1.3 on --host/--port for clients paired with `eryth pair`; `eryth clients` lists them
+  --secure-dir DIR    keys and paired clients (default ~/.eryth/secure)
+  --purge-idle S      purge a client's prompt cache after S seconds without a request (default 900, 0 = never)";
 
 #[derive(Clone, Debug)]
 pub struct Args {
@@ -106,9 +113,19 @@ pub struct Args {
     pub gains: Option<String>,
     pub first_chunk: usize,
     pub stream_chunk: usize,
+    /// secure mode: --unix PATH, --tls, --secure-dir, --purge-idle (seconds, 0: never)
+    pub unix: Option<String>,
+    pub tls: bool,
+    pub secure_dir: Option<String>,
+    pub purge_idle: f64,
 }
 
 impl Args {
+    /// No plain HTTP: chats come over a Unix socket or TLS (docs/secure-channel.md)
+    pub fn secure(&self) -> bool {
+        self.unix.is_some() || self.tls
+    }
+
     /// --spec or --mtp was given (0 included): the preset's drafter is not used
     pub fn draft_flags(&self) -> bool {
         self.spec.is_some() || self.mtp.is_some()
@@ -135,12 +152,60 @@ impl Args {
         if self.exact_plain {
             v.push("--exact-plain".into());
         }
+        if self.secure() {
+            v.push("--private".into());
+        }
         v.extend(shlex::split(&self.engine_args).unwrap_or_default());
         v
     }
 }
 
 pub const PRESETS: [&str; 5] = ["fastest", "balanced", "max-context", "exact", "none"];
+
+/// Engine options that change speed only, and how many values each takes: the ones --engine-args may hold in secure
+/// mode. Any other could write or show what a chat says.
+const PRIVATE_ENGINE_ARGS: [(&str, usize); 9] = [
+    ("--exact-plain", 0),
+    ("--fast-exact", 0),
+    ("--fast-verify", 1),
+    ("--no-fast-exact", 0),
+    ("--no-nax", 0),
+    ("--nsg", 1),
+    ("--pld", 1),
+    ("--quiet", 0),
+    ("--tune", 1),
+];
+
+/// What goes together in secure mode (docs/secure-channel.md, Server options).
+fn check_secure(a: &Args, tcp_flag: Option<&str>, secure_flag: Option<&str>) -> Result<(), String> {
+    if !a.secure() {
+        return match secure_flag {
+            Some(f) => Err(format!("argument {f}: only with --unix or --tls")),
+            None => Ok(()),
+        };
+    }
+    if let (false, Some(f)) = (a.tls, tcp_flag) {
+        return Err(format!("argument {f}: --unix opens no TCP port, and a secure server serves no plain HTTP; add --tls"));
+    }
+    for (f, given) in [
+        ("--engine-log", a.engine_log.is_some()),
+        ("--stats-log", a.stats_log.is_some()),
+        ("--test-hooks", a.test_hooks),
+    ] {
+        if given {
+            return Err(format!("argument {f}: not with --unix or --tls: it writes down or shows what chats say, or when"));
+        }
+    }
+    let words = shlex::split(&a.engine_args).ok_or("argument --engine-args: cannot be split into words")?;
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        let Some((_, values)) = PRIVATE_ENGINE_ARGS.iter().find(|(f, _)| f == w) else {
+            return Err(format!("argument --engine-args: {w} is not one of the speed settings allowed with --unix or --tls"));
+        };
+        it.by_ref().take(*values).for_each(drop);
+    }
+    Ok(())
+}
 
 pub enum Parsed {
     Run(Box<Args>),
@@ -181,8 +246,14 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         gains: None,
         first_chunk: 1,
         stream_chunk: 4,
+        unix: None,
+        tls: false,
+        secure_dir: None,
+        purge_idle: 900.0,
     };
     let mut have_model = false;
+    // options that only mean something for a TCP port, or only in secure mode, by name when given
+    let (mut tcp_flag, mut secure_flag) = (None, None);
     let mut i = 0;
     while i < argv.len() {
         let (flag, inline) = match argv[i].split_once('=') {
@@ -215,9 +286,13 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                     _ => return Err(bad("--kv", &v)),
                 });
             }
-            "--host" => a.host = val()?,
+            "--host" => {
+                a.host = val()?;
+                tcp_flag = Some("--host");
+            }
             "--port" => {
                 let v = val()?;
+                tcp_flag = Some("--port");
                 a.port = v.parse().map_err(|_| bad("--port", &v))?;
             }
             "--model-id" => a.model_id = Some(val()?),
@@ -299,10 +374,23 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 let v = val()?;
                 a.stream_chunk = v.parse().ok().filter(|n| (1..=8).contains(n)).ok_or_else(|| bad("--stream-chunk", &v))?;
             }
+            "--unix" => a.unix = Some(val()?),
+            "--tls" => a.tls = true,
+            "--secure-dir" => {
+                a.secure_dir = Some(val()?);
+                secure_flag = Some("--secure-dir");
+            }
+            "--purge-idle" => {
+                let v = val()?;
+                a.purge_idle =
+                    v.parse().ok().filter(|s| (0.0..=31536000.0).contains(s)).ok_or_else(|| bad("--purge-idle", &v))?;
+                secure_flag = Some("--purge-idle");
+            }
             f => return Err(format!("unrecognized arguments: {f}")),
         }
         i += 1;
     }
+    check_secure(&a, tcp_flag, secure_flag)?;
     if !have_model && !a.harness {
         return Err("the following arguments are required: --model".into());
     }

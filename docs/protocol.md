@@ -5,7 +5,7 @@ behaves and replies as in v0. `info` says `"protocol": 1` and `"stream": true`.
 
 `eryth serve --model <dir> [--preset NAME] [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp-weights FILE|off]
 [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax] [--tune FILE|off]
-[--dump-dir DIR]` loads the model once and reads commands from stdin, one JSON object per line, answering each with
+[--dump-dir DIR | --private]` loads the model once and reads commands from stdin, one JSON object per line, answering each with
 one JSON line on stdout (logs go to stderr). The preset (default balanced, see Presets below) loads the drafters
 `eryth drafters` made, if it finds them (docs/design.md, fast exact decoding), unless `--exact-plain`; without any it
 prints one hint line to stderr (`--quiet` silences it).
@@ -35,9 +35,13 @@ engine side around GPU work (command buffer completion), not including the pipe.
 | `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` back from the last position written (drafts too; then `prefill` before `generate`); else `ok: false` |
 | `drop` | `name` | frees a snapshot (`ok: false`, "no such snapshot", if there is none) |
 | `cancel` | | `{"ok": true}`; stops a streaming `generate` (see below), otherwise a no-op |
+| `purge` | | with `--private` only: `reset` that also overwrites the live state's memory (`n_tokens` 0); snapshots stay, `drop` overwrites theirs |
+
+**`--private`** ([secure channel](secure-channel.md)): freed memory is overwritten, `info` says `"purge": true`, and
+`--dump-dir`, `QW_DUMP2` and `QW_DFTRACE` are refused.
 
 **Snapshot sizes and the memory budget.** The replies of `info`, `reset`, `prefill`, `generate`, `snapshot`,
-`restore`, `truncate` and `drop` carry `snapshot_bytes` (`{"name": bytes, ...}`, every snapshot the engine holds
+`restore`, `truncate`, `drop` and `purge` carry `snapshot_bytes` (`{"name": bytes, ...}`, every snapshot the engine holds
 after the command, at its current size) and, when the command evicted any, `evicted` (names). A snapshot grows when
 the live state overwrites positions it still shares (copy-on-write). Before allocating such a copy, or a new
 snapshot, the engine checks the device's allocated bytes plus the new allocation against a budget (the GPU working
@@ -114,14 +118,10 @@ One request at a time (the server queues).
 
 ## Serve mode
 
-`build/eryth serve --model <snapshot dir> [--ctx N|auto] [--nsg N] [--kv 8|16] [--mtp-weights FILE] [--exact-plain]
-[--dump-dir DIR]` implements the
-protocol above (v1): `info`, `reset`, `prefill`, `generate` (streaming or not), `snapshot`, `restore`, `truncate`,
-`drop`, `cancel`, plus a debug `logits` command (`k`, and an optional `dump`: a file name under which the raw fp32
+`build/eryth serve` implements the protocol above (v1), plus a debug `logits` command (`k`, and an optional `dump`: a file name under which the raw fp32
 next-token row is written inside `--dump-dir`; without that flag, or with a path instead of a name, it is an error).
 
-- **Ready signal.** Loading and paging in the weights takes ~10-20 s; the first reply comes after that. Send
-  `info` first and wait for it.
+- **Ready signal.** Loading the weights takes ~10-20 s. Send `info` first and wait for its reply.
 - **Live state.**
   - Every generated token is fed, so after `generate` the state holds the stop token too, and the next-token logits
     are kept for the next `generate`.

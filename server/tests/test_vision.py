@@ -175,6 +175,8 @@ class TestRequests(unittest.TestCase):
         except HTTPError as e:
             self.assertEqual(e.code, 400)
         self.turn([user(text("Hi"), part("shapes.png"))])
+        self.turn([user(text("What does <|image_pad|> mean?"))])  # no image in the request: a token like any other
+        self.assertEqual(self.images(), [])
 
     def test_pixel_cap(self):
         self.serve(server_args=("--image-max-pixels", "65536"))

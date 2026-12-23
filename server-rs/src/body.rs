@@ -1,4 +1,5 @@
-//! Request bodies, read within limits: a size, a budget shared by all requests, and a client that keeps sending.
+//! Request bodies, read within limits: a size, a budget shared by all requests (and one per client, in secure mode), and
+//! a client that keeps sending.
 
 use crate::server::ReqErr;
 use bytes::Bytes;
@@ -16,7 +17,12 @@ const DEADLINE: u32 = 10;
 /// A request body as received, with its share of the budget, which it gives back when dropped.
 pub struct Held {
     pub data: Bytes,
-    _budget: Option<OwnedSemaphorePermit>,
+    _budget: Vec<OwnedSemaphorePermit>,
+}
+
+/// Room for this many bytes of bodies.
+pub fn budget(bytes: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(bytes / STEP))
 }
 
 pub struct BodyReader {
@@ -30,10 +36,11 @@ pub struct BodyReader {
 
 impl BodyReader {
     pub fn new(max: usize, budget: usize, timeout: Duration) -> Self {
-        Self { max, budget: Arc::new(Semaphore::new(budget / STEP)), timeout }
+        Self { max, budget: self::budget(budget), timeout }
     }
 
-    pub async fn read(&self, mut body: Incoming) -> Result<Held, ReqErr> {
+    /// `own`: the client's budget, taken besides the shared one.
+    pub async fn read(&self, mut body: Incoming, own: Option<Arc<Semaphore>>) -> Result<Held, ReqErr> {
         let err = |code, message, etype| ReqErr { code, message, etype };
         let too_large =
             || err(413, format!("request body too large (at most {} bytes)", self.max), "invalid_request_error");
@@ -42,7 +49,8 @@ impl BodyReader {
         }
         let deadline = tokio::time::Instant::now() + self.timeout * DEADLINE;
         let mut data: Vec<u8> = vec![];
-        let mut budget: Option<OwnedSemaphorePermit> = None;
+        let budgets = [Some(self.budget.clone()), own];
+        let (mut held, mut have) = (vec![], 0);
         loop {
             let until = deadline.min(tokio::time::Instant::now() + self.timeout);
             let frame = match tokio::time::timeout_at(until, body.frame()).await {
@@ -55,20 +63,19 @@ impl BodyReader {
             if data.len() + chunk.len() > self.max {
                 return Err(too_large());
             }
-            let have = budget.as_ref().map_or(0, |b| b.num_permits());
             let need = (data.len() + chunk.len()).div_ceil(STEP);
             if need > have {
-                let Ok(more) = self.budget.clone().try_acquire_many_owned((need - have) as u32) else {
-                    return Err(err(503, "server busy: too many large requests waiting".into(), "unavailable_error"));
-                };
-                match budget.as_mut() {
-                    Some(b) => b.merge(more),
-                    None => budget = Some(more),
+                for b in budgets.iter().flatten() {
+                    let Ok(more) = b.clone().try_acquire_many_owned((need - have) as u32) else {
+                        return Err(err(503, "server busy: too many large requests waiting".into(), "unavailable_error"));
+                    };
+                    held.push(more);
                 }
+                have = need;
             }
             data.extend_from_slice(&chunk);
         }
         data.shrink_to_fit();
-        Ok(Held { data: Bytes::from(data), _budget: budget })
+        Ok(Held { data: Bytes::from(data), _budget: held })
     }
 }

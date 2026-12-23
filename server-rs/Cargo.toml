@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.22"
 bytes = "1.12.2"
 http-body-util = "0.1.5"
@@ -15,12 +16,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 libc = "0.2"
 minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "preserve_order", "serde", "loop_controls"] }
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs"] }
 regex = "1.13.2"
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 serde = "1.0.230"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 shlex = "2.0.1"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
-tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "sync", "signal", "time", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "io-util", "sync", "signal", "time", "macros"] }
 
 [lib]
 name = "eryth_server"
