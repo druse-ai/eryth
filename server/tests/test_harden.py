@@ -99,6 +99,13 @@ class TestLongTexts(Base):
         self.assertTrue(32000 <= r["usage"]["prompt_tokens"] < 32100, r["usage"])
         self.assertEqual(self.chat(" " * (128 * 33000) + "x")[0], 400)
 
+    def test_a_long_run_of_one_kind(self):
+        # over 10 million steps back in one match of the tokenizer's pattern: more than Oniguruma allows by itself
+        self.serve([OK] * 2, ctx=262144)
+        for text in (" " * 12_000_000, " " * 12_000_000 + "x"):
+            code, r = self.chat(text)
+            self.assertEqual(code, 200, r)
+
 
 @needs_model
 class TestSlowClients(Base):

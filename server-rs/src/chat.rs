@@ -167,6 +167,11 @@ pub fn build_env(source: &str, raised: Arc<Mutex<Option<String>>>) -> Result<Env
     Ok(env)
 }
 
+extern "C" {
+    /// Oniguruma's, for all matches of this process
+    fn onig_set_retry_limit_in_match(limit: std::ffi::c_ulong) -> std::ffi::c_int;
+}
+
 impl ChatFormat {
     pub fn load(model_dir: &Path) -> Result<ChatFormat, String> {
         let read = |f: &str| {
@@ -181,6 +186,9 @@ impl ChatFormat {
         };
         let dialect = Dialect::detect(config.as_ref(), &source);
         let tok = Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
+        // The tokenizer's regex library gives up a match after 10 million steps back, and the crate then panics, which ends
+        // the server: 10 MB of spaces do that. The models' patterns need one step per byte of such a run: no limit (0).
+        unsafe { onig_set_retry_limit_in_match(0) };
         let cfg: Map<String, Value> =
             serde_json::from_str(&read("tokenizer_config.json")?).map_err(|e| format!("tokenizer_config.json: {e}"))?;
         // apply_chat_template passes the tokenizer's special tokens to the template as variables
