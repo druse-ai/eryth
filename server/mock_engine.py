@@ -22,6 +22,7 @@ MOCK_DIE_AFTER=<n> exits after n commands (crash test); MOCK_NO_STREAM=1 imitate
 "protocol"/"stream" in info, generate never sends token events); MOCK_PREFILL_S=<s> sleeps per prefilled token;
 MOCK_NO_START=<path>: exits at once while that file exists (an engine that cannot come back);
 MOCK_GARBAGE=<path>: while that file exists, removes it and sends a line that is not JSON instead of a reply;
+MOCK_HANGUP=<path>: while that file exists, removes it, refuses the command and closes stdin without exiting;
 MOCK_REFUSE_SEED=<n> refuses generate with that seed (ok:false, the state unchanged);
 MOCK_VISION=1 takes images ("vision" in info) and checks every prefill's images against its ids; with MOCK_DEBUG the
 images of the live state, [position, width, height, hash], are generate's "images".
@@ -178,6 +179,12 @@ def main():
             os.unlink(os.environ["MOCK_GARBAGE"])
             print("not json", flush=True)
             continue
+        if os.path.exists(os.environ.get("MOCK_HANGUP") or "/nonexistent"):
+            os.unlink(os.environ["MOCK_HANGUP"])
+            os.close(0)
+            print(json.dumps({"ok": False, "error": "hung up"}), flush=True)
+            time.sleep(60)
+            sys.exit(4)
         cmd = None
         try:
             c = json.loads(line)

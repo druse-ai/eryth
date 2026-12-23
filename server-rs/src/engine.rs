@@ -26,6 +26,7 @@
 use crate::vision::Prompt;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -60,6 +61,12 @@ pub struct Engine {
 
 pub type Reply = Map<String, Value>;
 
+/// Writing to a child that closed this pipe or exited gives an error; without this, SIGPIPE ends the server (the
+/// binary's main is C++, so Rust has not turned the signal off).
+pub fn no_sigpipe(pipe: &ChildStdin) {
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+}
+
 impl Engine {
     pub fn new(cmd: Vec<String>, model_dir: &str, ctx: &str, log: Option<PathBuf>, extra: Vec<String>) -> Engine {
         let mut full = cmd;
@@ -83,6 +90,7 @@ impl Engine {
         }
         let mut child = c.spawn().map_err(|e| EngineErr::Died(format!("cannot start {}: {e}", self.cmd[0])))?;
         self.stdin = child.stdin.take();
+        self.stdin.iter().for_each(no_sigpipe);
         self.stdout = child.stdout.take().map(|s| BufReader::with_capacity(1 << 20, s));
         self.child = Some(child);
         Ok(())
