@@ -386,6 +386,21 @@ class TestUnix(Secure):
         s.start()
         s.chat(None, "hello")
 
+    def test_a_volume_that_ignores_owners_is_refused(self):
+        s = self.serve(unix=True, tls=True)
+        s.stop()
+        cmd = s.cmd
+        for owners in ("off", "on"):
+            with volume(s.dir, owners) as v:
+                for old in (s.sock.parent, s.keys):
+                    s.cmd = [c.replace(str(old), str(v / "new")) for c in cmd]
+                    s.start(wait=owners == "on")
+                    if owners == "off":
+                        self.assertNotEqual(s.proc.wait(30), 0)
+                        self.assertIn("ignores who owns", s.logged())
+                        self.assertFalse((v / "new").exists())
+                    s.stop()
+
     def test_nobody_reads_the_log(self):
         """As in `eryth server ... 2>&1 | tee log` after Ctrl-C, which ends tee too."""
         s = self.serve(unix=True)
@@ -681,6 +696,24 @@ class TestTls(Secure):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no server is running", r.stderr)
         self.assertEqual(s.pairing("--address", "mac.example:9")[:2], ("mac.example", "9"))
+
+
+@contextlib.contextmanager
+def volume(folder, owners):
+    """A small volume mounted in a new folder in `folder`, with its files' owners respected ("on") or ignored ("off")."""
+    image, at = folder / f"{owners}.dmg", folder / f"volume-{owners}"
+    at.mkdir()
+
+    def hdiutil(*a):
+        r = subprocess.run(["hdiutil", *map(str, a)], capture_output=True, text=True)
+        if r.returncode:
+            raise unittest.SkipTest(f"hdiutil: {r.stderr.strip()}")
+    hdiutil("create", "-quiet", "-size", "10m", "-fs", "HFS+", "-volname", "eryth-test", image)
+    hdiutil("attach", "-quiet", "-nobrowse", "-owners", owners, "-mountpoint", at, image)
+    try:
+        yield at
+    finally:
+        subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(at)])
 
 
 @contextlib.contextmanager

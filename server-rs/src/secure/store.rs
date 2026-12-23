@@ -6,7 +6,7 @@ use base64::Engine as _;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -64,19 +64,53 @@ pub fn private_to(me: u32, owner: u32, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Make a folder with mode 0700 (its missing parents too), or accept one that is private already.
-pub fn private_dir(dir: &Path) -> Result<(), String> {
-    if let Err(e) = std::fs::symlink_metadata(dir) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(format!("{}: {e}", dir.display()));
-        }
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .and_then(|_| acl::clear(dir)) // what it inherited
-            .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+/// Err for a place on a volume mounted without owners, as macOS does with disk images and external disks: every account
+/// then counts as the owner of every file on it, and the mode keeps nobody out.
+fn check_volume(at: &Path) -> Result<(), String> {
+    let e = |e: std::io::Error| format!("{}: {e}", at.display());
+    let p = std::ffi::CString::new(at.as_os_str().as_encoded_bytes()).map_err(|_| e(ErrorKind::InvalidInput.into()))?;
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(p.as_ptr(), &mut fs) } != 0 {
+        return Err(e(std::io::Error::last_os_error()));
     }
+    if fs.f_flags & libc::MNT_IGNORE_OWNERSHIP as u32 != 0 {
+        return Err(format!(
+            "{}: its volume ignores who owns a file, so every account on this Mac could read what is private; use a \
+             folder on another volume",
+            at.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Make a folder with mode 0700 and without the access control list that it inherits, its missing parents too.
+fn make_dir(dir: &Path) -> std::io::Result<()> {
+    let make = || std::fs::DirBuilder::new().mode(0o700).create(dir);
+    let made = match (make(), dir.parent()) {
+        (Err(e), Some(up)) if e.kind() == ErrorKind::NotFound && !up.as_os_str().is_empty() => {
+            make_dir(up)?;
+            make()
+        }
+        (r, _) => r,
+    };
+    match made {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()), // by somebody else, a moment ago: checked by the caller
+        r => r.and_then(|_| acl::clear(dir)),
+    }
+}
+
+/// Make a private folder, or accept one that is private already.
+pub fn private_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let there = dir.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
+            check_volume(there)?;
+            make_dir(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    check_volume(dir)?;
     let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     check_private(&m, dir, true)?;
     acl::check(acl::Of::Path(dir)).map_err(|e| format!("{}: {e}", dir.display()))
@@ -187,7 +221,7 @@ impl Store {
         let e = |e: std::io::Error| format!("{}: {e}", path.display());
         let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let f = match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&path) {
-            Err(x) if x.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(x) if x.kind() == ErrorKind::NotFound => return Ok(None),
             f => f.map_err(e)?,
         };
         check_file(&f, &path)?;
@@ -231,7 +265,7 @@ impl Store {
     fn remove(&self, name: &str) -> Result<bool, String> {
         match std::fs::remove_file(self.dir.join(name)) {
             Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(format!("{}: {e}", self.dir.join(name).display())),
         }
     }
@@ -450,8 +484,10 @@ pub mod tests {
         t.0.save_clients(vec![Paired { fingerprint: encode(&[5; 32]), name: "a".into(), added: 1 }]).unwrap();
         let a = Allowed::new(t.0.clone());
         assert!(a.has(&[5; 32]));
+        let me = String::from_utf8(std::process::Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
         for p in [&clients, &t.0.dir] {
             chmod(&["+a", "everyone deny delete"], p); // as macOS puts on the folders of a home
+            chmod(&["+a", &format!("user:{} allow read,write", me.trim())], p);
             assert!(a.has(&[5; 32]) && Store::open(t.0.dir.to_str()).is_ok(), "{p:?}");
             chmod(&["+a", "everyone allow read,write"], p);
             if p == &clients {
@@ -466,10 +502,21 @@ pub mod tests {
         // a new folder does not take over the list of the one it is made in
         let open = t.0.dir.join("open");
         std::fs::create_dir(&open).unwrap();
-        chmod(&["+a", "everyone allow list,search,add_file,file_inherit,directory_inherit"], &open);
-        let made = Store::open(open.join("keys").to_str()).unwrap();
-        made.save_clients(vec![]).unwrap();
-        assert_eq!(made.clients().unwrap().len(), 0);
+        // whether it lets others in or keeps this user from replacing the files, which means deleting them
+        for list in ["allow list,search,add_file", "deny delete"] {
+            chmod(&["-N"], &open);
+            chmod(&["+a", &format!("everyone {list},file_inherit,directory_inherit")], &open);
+            let keys = open.join(&list[..4]).join("eryth/keys");
+            let made = Store::open(keys.to_str()).unwrap();
+            for _ in 0..2 {
+                made.save_clients(vec![]).unwrap();
+            }
+            assert_eq!(made.clients().unwrap().len(), 0);
+            for p in [&keys, keys.parent().unwrap(), keys.parent().unwrap().parent().unwrap()] {
+                let out = std::process::Command::new("ls").args(["-lde"]).arg(p).output().unwrap().stdout;
+                assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1, "{p:?} has no list");
+            }
+        }
     }
 
     #[test]

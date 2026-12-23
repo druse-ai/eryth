@@ -49,7 +49,7 @@ client that caused them; the log gets their status code only, and otherwise hold
 
 `--secure-dir` is a folder with mode 0700, owned by the user, holding files with mode 0600. The server and the
 commands create it, and refuse to run when the folder or a file has another owner, wider permissions, an access control
-list that lets anybody in, or is a link.
+list that lets anybody else in, is a link, or is on a volume that ignores owners (disk images usually do).
 
 | file | content |
 |---|---|
@@ -67,15 +67,14 @@ read or parsed lets nobody in.
 eryth server --model DIR --unix ~/.eryth/run/eryth.sock
 ```
 
-The server makes the socket's folder with mode 0700, or accepts an existing one that is yours and closed to others;
+The server makes the socket's folder with mode 0700, or accepts an existing one by the rules for `--secure-dir`;
 it never changes an existing folder. The socket has mode 0600, and the server closes a connection whose peer
 (`getpeereid`) is not its own user, root included. `PATH.lock` beside it is held while the server runs and records
 which socket it made. A socket left by a crash or a power cut is replaced if it is the recorded one and nobody answers
 on it; anything else at PATH stops the server.
 
 A client checks before it connects: `lstat` of the folder and the socket, both owned by its own uid with no group or
-other permission bits, the first a directory and the second a socket. Then it speaks plain HTTP/1.1 on it. There is no
-pairing.
+other permission bits, the first a directory and the second a socket. Then it speaks plain HTTP/1.1, without pairing.
 
 ```js
 const own = (p, kind) => {
@@ -204,9 +203,8 @@ client that wants all of it gone closes its requests first.
 A purge waits for the engine's current step, at most one decoding step or one chunk of the prompt (4,096 tokens on M5
 and later, 2,048 before) with its images, and then takes 10 to 15 ms per GB of engine buffers (M5 Max). A server told to
 stop closes every connection, purges and exits; it gives up after 20 seconds, or on a second signal. If it is killed
-(SIGKILL) before that, the engine sees its pipe close, stops at the same points, purges and exits by itself. What the
-server process held is then freed without being overwritten, and its socket, `PATH.lock` and `server.json` stay until the
-next start replaces them.
+(SIGKILL) before that, the engine sees its pipe close, stops at the same points, purges and exits. What the server
+held is then not overwritten, and its socket, `PATH.lock` and `server.json` stay until the next start.
 
 Overwritten with zeros, then freed:
 
