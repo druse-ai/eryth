@@ -16,6 +16,7 @@
 //! (render_ms, tokenize_ms, cache_ms, wall_ms, cache source).
 
 use crate::args::{parse_args, Args, Parsed, USAGE};
+use crate::body::{BodyReader, Held};
 use crate::chat::{self, ChatFormat, Dialect};
 use crate::engine::{obj, Engine, EngineErr, PromptCache, Reply, Totals};
 use crate::secure::{wipe::private, Client, Secure};
@@ -35,16 +36,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Semaphore};
 
 /// request body bytes (a 1M-token prompt is ~4-8 MB of JSON)
 const MAX_BODY: usize = 64 << 20;
 /// bytes of all request bodies being read, queued or worked on together: beyond this, HTTP 503
 const BODY_BUDGET: usize = 256 << 20;
-/// the budget is taken in steps of this many bytes
-const BODY_STEP: usize = 64 << 10;
-/// a body must be complete within this many times --http-timeout, however steadily it trickles
-const BODY_DEADLINE: u32 = 10;
 /// pauses between attempts to start an engine that does not come up: doubled from the first to the last
 const RESTART_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 /// SSE deltas waiting for a client that does not read: beyond this, generation stops
@@ -122,7 +119,7 @@ pub struct ReqErr {
 }
 
 impl ReqErr {
-    fn bad(message: impl Into<String>) -> ReqErr {
+    pub fn bad(message: impl Into<String>) -> ReqErr {
         ReqErr { code: 400, message: message.into(), etype: "invalid_request_error" }
     }
     fn internal(message: impl Into<String>) -> ReqErr {
@@ -179,16 +176,10 @@ pub enum Item {
     Error(ReqErr),
 }
 
-/// A request body as received, with its share of BODY_BUDGET. It is queued like this and parsed when its turn comes:
-/// parsed JSON can take many times the memory.
-pub struct Held {
-    data: Bytes,
-    _budget: Option<OwnedSemaphorePermit>,
-}
-
 /// A queued request. Whoever takes the body out gives its place in the queue back: the worker when its turn comes, or
 /// the HTTP side when the client goes away before that.
 pub struct Ticket {
+    /// queued as received and parsed when its turn comes: parsed JSON can take many times the memory
     held: Mutex<Option<Held>>,
     /// the client is gone: stop at the next prefill piece or token
     cancel: Arc<AtomicBool>,
@@ -1030,54 +1021,13 @@ struct Http {
     max_queue: usize,
     timeout: Duration,
     keep_alive: Duration,
-    /// BODY_BUDGET in steps of BODY_STEP
-    budget: Arc<Semaphore>,
+    /// at most MAX_BODY bytes each and BODY_BUDGET together
+    bodies: BodyReader,
     /// GET /report: the engine command (without `serve`) and the model dir
     report: (Vec<String>, PathBuf),
 }
 
 impl Http {
-    /// Read a request body: at most MAX_BODY bytes, within the shared budget, from a client that keeps sending.
-    async fn read_body(&self, mut body: Incoming) -> Result<Held, ReqErr> {
-        let err = |code, message, etype| ReqErr { code, message, etype };
-        let too_large = || {
-            err(413, format!("request body too large (at most {MAX_BODY} bytes)"), "invalid_request_error")
-        };
-        if hyper::body::Body::size_hint(&body).lower() > MAX_BODY as u64 {
-            return Err(too_large());
-        }
-        let deadline = tokio::time::Instant::now() + self.timeout * BODY_DEADLINE;
-        let mut data: Vec<u8> = vec![];
-        let mut budget: Option<OwnedSemaphorePermit> = None;
-        loop {
-            let until = deadline.min(tokio::time::Instant::now() + self.timeout);
-            let frame = match tokio::time::timeout_at(until, body.frame()).await {
-                Err(_) => return Err(err(408, "timed out reading the request body".into(), "invalid_request_error")),
-                Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(ReqErr::bad(format!("reading the body: {e}"))),
-                Ok(Some(Ok(f))) => f,
-            };
-            let Ok(chunk) = frame.into_data() else { continue };
-            if data.len() + chunk.len() > MAX_BODY {
-                return Err(too_large());
-            }
-            let have = budget.as_ref().map_or(0, |b| b.num_permits());
-            let need = (data.len() + chunk.len()).div_ceil(BODY_STEP);
-            if need > have {
-                let Ok(more) = self.budget.clone().try_acquire_many_owned((need - have) as u32) else {
-                    return Err(err(503, "server busy: too many large requests waiting".into(), "unavailable_error"));
-                };
-                match budget.as_mut() {
-                    Some(b) => b.merge(more),
-                    None => budget = Some(more),
-                }
-            }
-            data.extend_from_slice(&chunk);
-        }
-        data.shrink_to_fit();
-        Ok(Held { data: Bytes::from(data), _budget: budget })
-    }
-
     /// Queue a request for the worker. Dropping the guard armed cancels it.
     fn enqueue(&self, held: Held, out: Out, who: Client) -> Result<CancelGuard, ReqErr> {
         let queued = self.shared.queue.load(Ordering::SeqCst);
@@ -1238,7 +1188,7 @@ impl Http {
             });
         }
         if let (Some(s), "/v1/cache/purge") = (&self.shared.secure, path.as_str()) {
-            return match self.read_body(req.into_body()).await {
+            return match self.bodies.read(req.into_body()).await {
                 Ok(_) => self.purge(s, who).await,
                 Err(e) => refuse(&e),
             };
@@ -1247,7 +1197,7 @@ impl Http {
         if path != "/v1/chat/completions" && path != "/chat/completions" && !is_test {
             return send_error(&ReqErr { code: 404, message: "not found".into(), etype: "not_found_error" });
         }
-        let held = match self.read_body(req.into_body()).await {
+        let held = match self.bodies.read(req.into_body()).await {
             Ok(h) => h,
             Err(e) => return refuse(&e),
         };
@@ -1446,7 +1396,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         max_queue: a.max_queue,
         timeout: Duration::from_secs_f64(a.http_timeout),
         keep_alive: Duration::from_secs_f64(a.keep_alive),
-        budget: Arc::new(Semaphore::new(BODY_BUDGET / BODY_STEP)),
+        bodies: BodyReader::new(MAX_BODY, BODY_BUDGET, Duration::from_secs_f64(a.http_timeout)),
         report,
     });
     rt.block_on(listen::run(listeners, http, a.max_connections));

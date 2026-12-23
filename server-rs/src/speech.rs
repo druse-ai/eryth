@@ -8,6 +8,7 @@
 //!   POST /v1/audio/speech      JSON -> bounded WAV or streaming open-length WAV (X-Stream: 1, X-Sample-Rate: 24000)
 
 use crate::args::Args;
+use crate::body::BodyReader;
 use crate::loudness::{bounded_wav_header, pcm16_bytes, stream_wav_header, whole_line, GainTable, StreamLevel};
 use crate::voices::{split_segments, VoiceLibrary};
 use base64::Engine as _;
@@ -30,6 +31,8 @@ use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
 const MAX_BODY: usize = 4 << 20;
+/// bytes of all request bodies being read or worked on together: beyond this, HTTP 503
+const BODY_BUDGET: usize = 64 << 20;
 const BREEZE_WAIT_S: u64 = 20;
 
 pub fn is_breeze_model(model_dir: &str) -> bool {
@@ -47,11 +50,14 @@ struct TtsEngine {
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     sample_rate: u32,
+    /// replies the engine has yet to send for the commands it got (audio events are not replies). Not 0 when a
+    /// request starts: an earlier one ended early and its output is still in the pipe.
+    owed: usize,
 }
 
 impl TtsEngine {
     fn new(cmd: Vec<String>, model: String, ctx: String, extra_args: Vec<String>) -> Self {
-        Self { cmd, model, ctx, extra_args, child: None, stdin: None, stdout: None, sample_rate: 24000 }
+        Self { cmd, model, ctx, extra_args, child: None, stdin: None, stdout: None, sample_rate: 24000, owed: 0 }
     }
 
     fn start(&mut self) -> Result<(), String> {
@@ -66,6 +72,7 @@ impl TtsEngine {
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         let mut child = c.spawn().map_err(|e| format!("spawn engine: {e}"))?;
         let stdin = child.stdin.take().ok_or("missing engine stdin")?;
+        crate::engine::no_sigpipe(&stdin);
         let stdout = BufReader::new(child.stdout.take().ok_or("missing engine stdout")?);
         self.child = Some(child);
         self.stdin = Some(stdin);
@@ -80,15 +87,18 @@ impl TtsEngine {
     fn stop(&mut self) {
         self.stdin.take();
         self.stdout.take();
+        self.owed = 0;
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
     }
 
-    fn ensure_alive(&mut self) -> Result<(), String> {
+    /// An engine that runs and owes nothing: started again when it exited, or when reading its replies failed midway
+    /// (what is left in the pipe is another request's audio).
+    fn ensure_ready(&mut self) -> Result<(), String> {
         if let Some(c) = &mut self.child {
-            if c.try_wait().ok().flatten().is_none() {
+            if self.owed == 0 && c.try_wait().ok().flatten().is_none() {
                 return Ok(());
             }
         }
@@ -98,6 +108,7 @@ impl TtsEngine {
     fn send_line(&mut self, v: &Value) -> Result<(), String> {
         let sin = self.stdin.as_mut().ok_or("engine stdin closed")?;
         let s = serde_json::to_string(v).map_err(|e| e.to_string())?;
+        self.owed += 1;  // also when the write fails: part of the line may have gone out
         sin.write_all(s.as_bytes()).and_then(|_| sin.write_all(b"\n")).and_then(|_| sin.flush())
             .map_err(|e| format!("engine write: {e}"))
     }
@@ -109,7 +120,11 @@ impl TtsEngine {
         if n == 0 {
             return Err("engine exited unexpectedly".into());
         }
-        serde_json::from_str(&line).map_err(|e| format!("bad engine JSON: {e}"))
+        let msg: Value = serde_json::from_str(&line).map_err(|e| format!("bad engine JSON: {e}"))?;
+        if msg.get("event").is_none() {
+            self.owed = self.owed.saturating_sub(1);
+        }
+        Ok(msg)
     }
 
     fn send_sync(&mut self, v: &Value) -> Result<Value, String> {
@@ -121,6 +136,37 @@ impl TtsEngine {
         Ok(r)
     }
 
+    /// The requests for `segments`, each built and then checked by the engine before the next one is built, and all of
+    /// them before any audio goes out. Err: 400 and the reason of the first one that the engine refuses, or 500 when
+    /// it failed. Stops when the client is `gone`.
+    fn plan(
+        &mut self,
+        segments: &[String],
+        build: impl Fn(&str) -> Result<Value, String>,
+        gone: impl Fn() -> bool,
+    ) -> Result<Vec<Value>, (StatusCode, String)> {
+        let failed = |e| (StatusCode::INTERNAL_SERVER_ERROR, e);
+        self.ensure_ready().map_err(failed)?;
+        let mut reqs = Vec::new();
+        for seg in segments {
+            if gone() {
+                return Err(failed("client disconnected".into()));
+            }
+            let mut req = build(seg).map_err(failed)?;
+            req["cmd"] = json!("check");
+            self.send_line(&req).map_err(failed)?;
+            let r = self.read_json().map_err(failed)?;
+            if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err((StatusCode::BAD_REQUEST, refusal(&req, &r)));
+            }
+            req["cmd"] = json!("synthesize");
+            reqs.push(req);
+        }
+        Ok(reqs)
+    }
+
+    /// Speak one segment. When the listener goes away (`cancel`, or on_pcm fails) the engine is told to stop, and the
+    /// rest of its output is read and dropped, so that the next request finds the pipe empty.
     fn synthesize_segment<F>(
         &mut self,
         req: &Value,
@@ -131,31 +177,34 @@ impl TtsEngine {
     where
         F: FnMut(&[f32]) -> Result<(), String>,
     {
-        self.ensure_alive()?;
+        self.ensure_ready()?;
         self.send_line(req)?;
         let mut cancel_sent = false;
+        let mut left: Option<String> = None; // why on_pcm takes no more audio
         loop {
-            if stream && !cancel_sent && cancel.load(Ordering::Relaxed) {
-                let _ = self.send_line(&json!({"cmd": "cancel"}));
+            if stream && !cancel_sent && (left.is_some() || cancel.load(Ordering::Relaxed)) {
+                self.send_line(&json!({"cmd": "cancel"}))?;
                 cancel_sent = true;
             }
             let msg = self.read_json()?;
             if msg.get("event").and_then(Value::as_str) == Some("audio") {
                 if let Some(b64) = msg.get("f32_b64").and_then(Value::as_str) {
                     let pcm = decode_f32_b64(b64)?;
-                    if !pcm.is_empty() && !cancel.load(Ordering::Relaxed) {
-                        on_pcm(&pcm)?;
+                    if !pcm.is_empty() && left.is_none() && !cancel.load(Ordering::Relaxed) {
+                        left = on_pcm(&pcm).err();
                     }
                 }
                 continue;
             }
             // Final reply line
             if cancel_sent {
-                // Consume the reply to the cancel command so the pipe stays 1:1 synchronized.
-                let _ = self.read_json();
+                self.read_json()?; // the reply to the cancel command
+            }
+            if let Some(e) = left {
+                return Err(e);
             }
             if msg.get("ok").and_then(Value::as_bool) != Some(true) {
-                return Err(msg.get("error").and_then(Value::as_str).unwrap_or("synthesize failed").into());
+                return Err(refusal(req, &msg));
             }
             if let Some(why @ ("silence" | "length")) = msg.get("stop").and_then(Value::as_str) {
                 eprintln!("[breeze-server] line ended early on {why} (the model stalled)");
@@ -176,6 +225,15 @@ impl TtsEngine {
 impl Drop for TtsEngine {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Why the engine refused `req`, without the folder of the reference clip: clients see this.
+fn refusal(req: &Value, reply: &Value) -> String {
+    let why = reply.get("error").and_then(Value::as_str).unwrap_or("the engine refused the request");
+    match req.get("ref_audio_path").and_then(Value::as_str) {
+        Some(p) => why.replace(p, &Path::new(p).file_name().unwrap_or_default().to_string_lossy()),
+        None => why.to_string(),
     }
 }
 
@@ -227,6 +285,8 @@ struct SpeechState {
     machine: String,
     first_chunk: usize,
     stream_chunk: usize,
+    /// at most MAX_BODY bytes each and BODY_BUDGET together
+    bodies: BodyReader,
 }
 
 fn hostname_short() -> String {
@@ -260,7 +320,7 @@ fn speaker_tag(voice: Option<&str>) -> String {
     if v.starts_with('[') && v.ends_with(']') { v.to_string() } else { format!("[{v}]") }
 }
 
-fn try_lock_engine<'a>(state: &'a SpeechState) -> Result<std::sync::MutexGuard<'a, TtsEngine>, StatusCode> {
+fn try_lock_engine(state: &SpeechState) -> Result<std::sync::MutexGuard<'_, TtsEngine>, (StatusCode, String)> {
     let deadline = Instant::now() + Duration::from_secs(BREEZE_WAIT_S);
     loop {
         if let Ok(g) = state.engine.try_lock() {
@@ -268,7 +328,7 @@ fn try_lock_engine<'a>(state: &'a SpeechState) -> Result<std::sync::MutexGuard<'
             return Ok(g);
         }
         if Instant::now() >= deadline {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+            return Err((StatusCode::SERVICE_UNAVAILABLE, format!("busy for {BREEZE_WAIT_S} s")));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -341,14 +401,14 @@ async fn handle_request(
             if !state.ready.load(Ordering::Relaxed) {
                 return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"detail": "engine loading"}));
             }
-            let Ok(collected) = req.into_body().collect().await else {
-                return json_resp(StatusCode::BAD_REQUEST, json!({"detail": "failed to read body"}));
+            let held = match state.bodies.read(req.into_body()).await {
+                Ok(h) => h,
+                Err(e) => {
+                    let code = StatusCode::from_u16(e.code).unwrap_or(StatusCode::BAD_REQUEST);
+                    return json_resp(code, json!({"detail": e.message}));
+                }
             };
-            let raw = collected.to_bytes();
-            if raw.len() > MAX_BODY {
-                return json_resp(StatusCode::PAYLOAD_TOO_LARGE, json!({"detail": "body too large"}));
-            }
-            let Ok(body) = serde_json::from_slice::<Value>(&raw) else {
+            let Ok(body) = serde_json::from_slice::<Value>(&held.data) else {
                 return json_resp(StatusCode::BAD_REQUEST, json!({"detail": "invalid JSON"}));
             };
             handle_speech(state, body).await
@@ -421,37 +481,22 @@ async fn handle_speech(state: Arc<SpeechState>, body: Value) -> Response<BoxBody
 
     // Speaker tag: when cloning a library voice, Breeze uses [S0] (as mlx-audio does when voice is None/library)
     let spk = if ref_path.is_some() { "[S0]".to_string() } else { speaker_tag(voice.as_deref()) };
-    let ref_text_ids = match &ref_text {
-        Some(rt) => match encode_ids(&state.tokenizer, &format!("{spk}{rt}")) {
-            Ok(ids) => ids,
-            Err(e) => return json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": e})),
-        },
-        None => Vec::new(),
-    };
-
+    // Tokenizing runs in the worker, not here: this thread serves every connection
     let segments = split_segments(&text, 600);
-    let mut seg_reqs = Vec::with_capacity(segments.len());
-    for seg in &segments {
-        let cond_str = match &instruct {
-            Some(ins) => format!("{spk}<ins_bos>{ins}<ins_eos>{seg}"),
-            None => format!("{spk}{seg}"),
-        };
-        let Ok(cond_ids) = encode_ids(&state.tokenizer, &cond_str) else {
-            return json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": "tokenize failed"}));
-        };
-        let uncond_ids = if use_cfg {
-            match encode_ids(&state.tokenizer, &format!("{spk}{seg}")) {
-                Ok(ids) => ids,
-                Err(e) => return json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": e})),
-            }
-        } else {
-            Vec::new()
-        };
-        seg_reqs.push(json!({
-            "cmd": "synthesize",
-            "cond_ids": cond_ids,
-            "uncond_ids": uncond_ids,
-            "ref_text_ids": ref_text_ids,
+    let state_ids = state.clone();
+    let ref_text_ids = std::sync::OnceLock::new();
+    let build = move |seg: &str| -> Result<Value, String> {
+        let ids = |s: String| encode_ids(&state_ids.tokenizer, &s);
+        if ref_text_ids.get().is_none() {
+            let _ = ref_text_ids.set(ref_text.as_ref().map_or(Ok(vec![]), |rt| ids(format!("{spk}{rt}")))?);
+        }
+        Ok(json!({
+            "cond_ids": match &instruct {
+                Some(ins) => ids(format!("{spk}<ins_bos>{ins}<ins_eos>{seg}"))?,
+                None => ids(format!("{spk}{seg}"))?,
+            },
+            "uncond_ids": if use_cfg { ids(format!("{spk}{seg}"))? } else { vec![] },
+            "ref_text_ids": ref_text_ids.get(),
             "ref_audio_path": ref_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "voice_key": gain_key,
             "cfg_scale": cfg_scale,
@@ -461,17 +506,18 @@ async fn handle_speech(state: Arc<SpeechState>, body: Value) -> Response<BoxBody
             "repetition_penalty": rep_penalty,
             "seed": seed,
             "stream": stream,
-            "first_chunk_frames": state.first_chunk,
-            "chunk_frames": state.stream_chunk,
+            "first_chunk_frames": state_ids.first_chunk,
+            "chunk_frames": state_ids.stream_chunk,
             "max_audio_s": crate::voices::max_audio_s(seg),
-        }));
-    }
+        }))
+    };
 
     if !stream {
         let state_bg = state.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u32), (StatusCode, String)> {
-            let mut eng = try_lock_engine(&state_bg).map_err(|c| (c, format!("busy for {BREEZE_WAIT_S} s")))?;
+            let mut eng = try_lock_engine(&state_bg)?;
             let _busy = BusyGuard(&state_bg);
+            let seg_reqs = eng.plan(&segments, build, || false)?;
             let rate = eng.sample_rate;
             let cancel = AtomicBool::new(false);
             let mut all_pcm: Vec<f32> = Vec::new();
@@ -503,25 +549,33 @@ async fn handle_speech(state: Arc<SpeechState>, body: Value) -> Response<BoxBody
         };
     }
 
-    // Streaming: spawn worker that acquires the engine lock FIRST, then signals rate (or 503 busy)
-    // before HTTP response headers are sent, so there is no gap between lock check and synthesis.
+    // Streaming: spawn worker that acquires the engine lock FIRST, asks the engine whether it takes the request, then
+    // signals rate (or 503 busy, 400 refused) before HTTP response headers are sent, so there is no gap between lock
+    // check and synthesis.
     let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, String>>();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bg = cancel.clone();
     let state_bg = state.clone();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<u32, StatusCode>>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<u32, (StatusCode, String)>>();
 
     std::thread::Builder::new()
         .name("breeze-stream".into())
         .spawn(move || {
             let mut eng = match try_lock_engine(&state_bg) {
                 Ok(g) => g,
-                Err(code) => {
-                    let _ = ready_tx.send(Err(code));
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
             let _busy = BusyGuard(&state_bg);
+            let seg_reqs = match eng.plan(&segments, build, || ready_tx.is_closed()) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
             let rate = eng.sample_rate;
             if ready_tx.send(Ok(rate)).is_err() {
                 return;
@@ -555,7 +609,7 @@ async fn handle_speech(state: Arc<SpeechState>, body: Value) -> Response<BoxBody
 
     let rate = match ready_rx.await {
         Ok(Ok(r)) => r,
-        Ok(Err(c)) => return json_resp(c, json!({"detail": format!("busy for {BREEZE_WAIT_S} s")})),
+        Ok(Err((code, msg))) => return json_resp(code, json!({"detail": msg})),
         Err(_) => return json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": "worker exited"})),
     };
 
@@ -632,6 +686,7 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
         machine: hostname_short(),
         first_chunk: a.first_chunk.clamp(1, 8),
         stream_chunk: a.stream_chunk.clamp(1, 8),
+        bodies: BodyReader::new(MAX_BODY, BODY_BUDGET, Duration::from_secs_f64(a.http_timeout)),
     });
 
     crate::server::listen::warn_if_open(&listener);
@@ -682,3 +737,7 @@ pub fn run_server(a: &Args, self_is_engine: bool) -> i32 {
     });
     0
 }
+
+#[cfg(test)]
+#[path = "speech_tests.rs"]
+mod tests;

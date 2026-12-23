@@ -278,6 +278,18 @@ class TestEngineErrors(Base):
             r = self.srv.complete(body(HI))
             self.assertEqual((r["choices"][0]["message"]["content"], self.srv.restarts), ("Ok.", 1))
 
+    def test_engine_that_closes_its_pipe_does_not_end_the_server(self):
+        with tempfile.TemporaryDirectory() as d:
+            hangup = os.path.join(d, "hangup")
+            self.serve([OK] * 8, MOCK_HANGUP=hangup)
+            open(hangup, "w").close()
+            for _ in range(2):  # one of them may get an error
+                try:
+                    r = self.srv.complete(body(HI))
+                except HTTPError as e:
+                    self.assertGreaterEqual(e.code, 500)
+            self.assertEqual((r["choices"][0]["message"]["content"], self.srv.restarts), ("Ok.", 1))
+
 
 class TestStatusLines(Base):
     """One status line per request on stderr: on with --log-requests or ERYTH_LOG=1, else only on a terminal."""

@@ -112,32 +112,40 @@ struct Masked {
   std::vector<int> plain() const { std::vector<int> r; for (int x : v) r.push_back(x ^ M); return r; }
 };
 
-// Two neighbouring ids of a chat, as the engine holds them (int32) or as its messages write them ("12345,2"...).
+// Three ids of a chat in a row, as the engine holds them (int32) or as its messages write them ("12345,23456,"). Two
+// would not do: tables in the system's libraries hold any two small numbers side by side now and then.
 struct Traces {
+  static constexpr size_t LEN = 12;
   static constexpr uint64_t M = 0x5aa5c33c69960ff0ull;
-  std::vector<uint64_t> known;  // sorted, masked
+  std::vector<std::pair<uint64_t, uint32_t>> known;  // sorted, masked
   std::vector<bool> maybe = std::vector<bool>(1 << 20);
   static size_t slot(uint64_t x) { return (x * 0x9E3779B97F4A7C15ull) >> 44; }
+  static std::pair<uint64_t, uint32_t> masked(const void* p) {
+    uint64_t x;
+    uint32_t y;
+    memcpy(&x, p, 8);
+    memcpy(&y, (const char*)p + 8, 4);
+    return {x ^ M, y ^ (uint32_t)M};
+  }
   void add(const std::vector<int>& ids) {
-    for (size_t i = 0; i + 1 < ids.size(); ++i) {
-      if (ids[i] < 10000 || ids[i + 1] < 10000 || ids[i] == ids[i + 1]) continue;
-      uint64_t x;
-      memcpy(&x, &ids[i], 8);
-      put(x);
-      const std::string t = std::to_string(ids[i]) + "," + std::to_string(ids[i + 1]);
-      memcpy(&x, t.data(), 8);
-      put(x);
+    for (size_t i = 0; i + 2 < ids.size(); ++i) {
+      if (ids[i] < 10000 || ids[i + 1] < 10000 || ids[i + 2] < 10000 || ids[i] == ids[i + 1]) continue;
+      put(&ids[i]);
+      put((std::to_string(ids[i]) + "," + std::to_string(ids[i + 1]) + ",").data());
     }
     std::sort(known.begin(), known.end());
   }
-  void put(uint64_t x) { known.push_back(x ^ M); maybe[slot(x ^ M)] = true; }
-  bool has(uint64_t x) const { return maybe[slot(x ^ M)] && std::binary_search(known.begin(), known.end(), x ^ M); }
+  void put(const void* p) { known.push_back(masked(p)); maybe[slot(known.back().first)] = true; }
+  bool has(const void* p) const {
+    const auto k = masked(p);
+    return maybe[slot(k.first)] && std::binary_search(known.begin(), known.end(), k);
+  }
 };
 
 // How many traces the memory this process can write holds.
 static long search_memory(const Traces& t) {
   const size_t CHUNK = 1 << 20;
-  uint8_t* const buf = (uint8_t*)mmap(nullptr, CHUNK + 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  uint8_t* const buf = (uint8_t*)mmap(nullptr, CHUNK + Traces::LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (buf == MAP_FAILED) die("selftest-purge: mmap failed");
   long found = 0;
   size_t seen = 0;
@@ -152,20 +160,16 @@ static long search_memory(const Traces& t) {
     const bool ours = (uint8_t*)a <= buf && buf < (uint8_t*)a + n;
     if ((r.protection & VM_PROT_WRITE) && (r.pages_resident || r.pages_swapped_out) && !ours) {
       for (mach_vm_size_t o = 0; o < n; o += CHUNK) {
-        const size_t want = (size_t)std::min<mach_vm_size_t>(CHUNK + 8, n - o);
+        const size_t want = (size_t)std::min<mach_vm_size_t>(CHUNK + Traces::LEN, n - o);
         mach_vm_size_t got = 0;
         if (mach_vm_read_overwrite(mach_task_self(), a + o, want, (mach_vm_address_t)buf, &got) != KERN_SUCCESS) continue;
         seen += got;
-        for (size_t i = 0; i + 8 <= got && i < CHUNK; ++i) {
-          uint64_t x;
-          memcpy(&x, buf + i, 8);
-          found += x && t.has(x);
-        }
+        for (size_t i = 0; i + Traces::LEN <= got && i < CHUNK; ++i) found += t.has(buf + i);
       }
     }
     a += n;
   }
-  munmap(buf, CHUNK + 8);
+  munmap(buf, CHUNK + Traces::LEN);
   if (seen < CHUNK) die("selftest-purge: could not read this process's memory");
   return found;
 }
@@ -260,6 +264,15 @@ int selftest_purge(int argc, char** argv) {
   named("snapshot", "b");
   const std::vector<int> b = generate();
   check("the model answers", a.size() == 24 && b.size() == 24);
+  // Muse Glimmer: a restored snapshot cut short, whose KV buffers keep the rows past its new end
+  const bool rewinds = info.inum("rewind", 0, 0, INT32_MAX) > 0;
+  auto cut = [&] {
+    named("restore", "a");
+    call("{\"cmd\": \"truncate\", \"n\": 400}");
+    prefill(q);
+    return generate();
+  };
+  const std::vector<int> c = rewinds ? cut() : a;
   dprintf(report, "     distinct ids in its answers: %zu and %zu\n", std::set<int>(a.begin(), a.end()).size(), std::set<int>(b.begin(), b.end()).size());
   ServeReq r = call("{\"cmd\": \"purge\"}");
   check("a purge empties the live state and keeps the snapshots",
@@ -269,6 +282,7 @@ int selftest_purge(int argc, char** argv) {
   named("restore", "a");
   prefill(q);
   check("so does one that shared the live KV", generate() == b);
+  if (rewinds) check("so does one that is cut short", cut() == c);
   const long traces = search_memory(t);
   const size_t bytes = nonzero(bufs);
   dprintf(report, "     before the last purge: %ld traces in memory, %zu bytes in %zu GPU buffers\n", traces, bytes, bufs.size());

@@ -140,7 +140,8 @@ int run_serve(Breeze& br) {
       write_line("{\"ok\":true}");
       continue;
     }
-    if (cmd != "synthesize") {
+    const bool check = cmd == "check";  // validate a synthesize request without running it
+    if (cmd != "synthesize" && !check) {
       reply_err("unknown cmd: " + cmd);
       continue;
     }
@@ -238,6 +239,9 @@ int run_serve(Breeze& br) {
         continue;
       }
     }
+    err = br.too_long(r, r.ref_pcm.size());
+    if (!err.empty()) { reply_err(err); continue; }
+    if (check) { write_line("{\"ok\":true}"); continue; }
 
     std::vector<float> all_pcm;
     BreezeStats st = br.generate(
@@ -579,10 +583,24 @@ int selftest_breeze() {
     return 1;
   }
 
-  // 5. Speech gate: a stalled line (speech, a 3 s pause, speech, a quiet murmur, then zeros) keeps both speech
+  // 5. Length limits: a request that fits by one, and one past each limit
+  struct { int cond, uncond, ref_text, prefix, max_tokens; const char* why; } fits[] = {
+      {512, 512, 512, 273, 750, ""},          {513, 0, 0, 0, 750, "513 tokens"},
+      {10, 513, 0, 0, 750, "513 tokens"},     {10, 0, 513, 600, 750, "transcript is 513 tokens"},
+      {512, 0, 100, 274, 750, "274 positions"}, {1, 0, 1, INT_MAX, 750, "do not fit"}};
+  for (const auto& f : fits) {
+    const std::string why = breeze_fit(f.cond, f.uncond, f.ref_text, f.prefix, f.max_tokens, 512, 1536);
+    if (*f.why ? why.find(f.why) == std::string::npos : !why.empty()) {
+      fprintf(stderr, "selftest-breeze: fit(%d, %d, %d, %d, %d) says '%s', want '%s'\n", f.cond, f.uncond, f.ref_text,
+              f.prefix, f.max_tokens, why.c_str(), f.why);
+      return 1;
+    }
+  }
+
+  // 6. Speech gate: a stalled line (speech, a 3 s pause, speech, a quiet murmur, then zeros) keeps both speech
   // runs, shortens the pause to max_pause_s and stops on the zeros; a line with only short pauses passes unchanged.
   if (int rc = selftest_breeze_gate()) return rc;
 
-  printf("selftest-breeze: PASS (MXFP8, base64, WAV round-trip, config validation, speech gate)\n");
+  printf("selftest-breeze: PASS (MXFP8, base64, WAV round-trip, config validation, length limits, speech gate)\n");
   return 0;
 }

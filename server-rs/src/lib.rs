@@ -3,6 +3,7 @@
 //! the engine as a child process (`<this binary> serve ...`) and speaks docs/protocol.md to it.
 
 mod args;
+mod body;
 mod chat;
 mod constraint;
 mod engine;

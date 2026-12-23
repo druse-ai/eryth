@@ -144,7 +144,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
   logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 230 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
+  the protocol: 237 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
   actual token state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
   files and options, drafter downloads from a local server, a Glimmer tool-call round trip). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
