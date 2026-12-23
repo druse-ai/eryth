@@ -23,10 +23,12 @@ Not protected:
 
 - **The Mac that runs eryth holds the plaintext in memory while it computes.** Whoever controls that Mac (root) or
   the account eryth runs under can read the chats. The same is true of the client's Mac and account.
-- Programs of the same user are not separated from each other: with `--unix` they all count as one client.
+- Programs of the same user from each other: with `--unix` they are one client.
 - Traffic analysis. An observer of the network sees when chats happen, the size of each request, the length of each
   reply and the pace of tokens. Streamed events are padded to multiples of 512 bytes, so token lengths do not show.
-- A client can tell that the server is busy with somebody else, because its own request waits.
+- A client can tell when others use the server: requests run one at a time in the order they came, and many or long
+  ones delay the rest. With `--tls` a client gets at most half of the connections, the queue and the memory for request
+  bodies (503 beyond), so it cannot shut the others out.
 
 ## Server options
 
@@ -46,7 +48,8 @@ client that caused them; the log gets their status code only, and otherwise hold
 ## Files
 
 `--secure-dir` is a folder with mode 0700, owned by the user, holding files with mode 0600. The server and the
-commands create it, and refuse to run when the folder or a file has another owner, wider permissions or is a link.
+commands create it, and refuse to run when the folder or a file has another owner, wider permissions, an access control
+list that lets anybody in, or is a link.
 
 | file | content |
 |---|---|
@@ -67,8 +70,8 @@ eryth server --model DIR --unix ~/.eryth/run/eryth.sock
 The server makes the socket's folder with mode 0700, or accepts an existing one that is yours and closed to others;
 it never changes an existing folder. The socket has mode 0600, and the server closes a connection whose peer
 (`getpeereid`) is not its own user, root included. `PATH.lock` beside it is held while the server runs and records
-which socket it made. A socket left by a crash is replaced only if it is the recorded one and nobody answers on it;
-anything else at PATH stops the server.
+which socket it made. A socket left by a crash or a power cut is replaced if it is the recorded one and nobody answers
+on it; anything else at PATH stops the server.
 
 A client checks before it connects: `lstat` of the folder and the socket, both owned by its own uid with no group or
 other permission bits, the first a directory and the second a socket. Then it speaks plain HTTP/1.1 on it. There is no
@@ -92,8 +95,8 @@ eryth clients                                                 # the server's fin
 eryth clients revoke FINGERPRINT|NAME
 ```
 
-**Fingerprint** means one thing everywhere: the SHA-256 of a public key in DER SubjectPublicKeyInfo form, as base64url
-without padding (43 characters). It names the server's key and each client's.
+**Fingerprint** always means the SHA-256 of a public key, the server's or a client's, in DER SubjectPublicKeyInfo form,
+as base64url without padding (43 characters).
 
 ### Pairing string
 
@@ -110,8 +113,7 @@ eryth-pair:1:<host>:<port>:<server fingerprint>:<secret>
 The secret works once and for 10 minutes. `eryth pair` again replaces it, `eryth pair --cancel` withdraws it, `--name
 NAME` sets the client's name. The address is the running server's, with this Mac's first network address when it
 listens on all of them; `--address HOST:PORT` gives another one. Treat the string as a password while it is valid:
-whoever uses it first is paired. If your own client is then refused, somebody else may have been first: look at `eryth
-clients` and revoke what is not yours.
+whoever uses it first is paired. If your client is refused, look at `eryth clients` and revoke what is not yours.
 
 ### What a client does
 
@@ -152,11 +154,11 @@ const agent = new https.Agent({
 https.request({ agent, host, port, method: 'POST', path: '/v1/chat/completions', headers: { 'Content-Type': 'application/json' } });
 ```
 
-`ca` replaces the system's certificate authorities, so only the saved server certificate is accepted, and
-`checkServerIdentity` checks its key once more. Leave `rejectUnauthorized` at its default (true). Never offer the user
-a way past a changed server key other than pairing again. The server closes a kept-alive connection that is idle for
-`--keep-alive` seconds, and a client's connections after a purge: when a reused socket (`req.reusedSocket`) fails with
-`ECONNRESET`, send the request once more. `server/tests/secure_client.mjs` is a complete client of about 150 lines.
+With `ca` only the saved server certificate is accepted, and `checkServerIdentity` checks its key once more. Leave
+`rejectUnauthorized` at its default (true). Never offer the user a way past a changed server key other than pairing
+again. The server closes a kept-alive connection that is idle for `--keep-alive` seconds, and a client's connections
+after a purge: when a reused socket (`req.reusedSocket`) fails with `ECONNRESET`, send the request once more.
+`server/tests/secure_client.mjs` is a complete client.
 
 What a refusal looks like. In TLS 1.3 the client finishes its handshake before the server has judged its certificate,
 so a refusal arrives as an error on the first read or write (`code` as Node.js 26 names it):
@@ -173,14 +175,14 @@ so a refusal arrives as an error on the first read or write (`code` as Node.js 2
 
 - TLS 1.3 only, ALPN `http/1.1`, HTTP/1.1 inside with the same endpoints as [server.md](server.md). No session
   tickets, resumption or early data: every connection proves both keys, so a revoke cannot be outlived.
-- Keys are P-256 (ECDSA with SHA-256). The certificates are only containers for them: subject names, dates and issuer
-  are not judged by the server. Any X.509 v3 certificate that holds a paired key works.
+- Keys are P-256 (ECDSA with SHA-256). The certificates are only containers for them: the server ignores names,
+  dates or issuer, and any X.509 v3 certificate that holds a paired key works.
 - Without a pending pairing, a client without a listed key fails the handshake. While one is pending, a client with no
   certificate is let in for one request, `POST /v1/pair`, of at most 4 KB; anything else gets 403.
-- The handshake must finish within 10 seconds. Unfinished handshakes have their own limit of 64, where the oldest gives
-  way, so silent connections do not use up `--max-connections`.
-- Revoking works on open connections too: within a second the server closes them, stops their requests and purges the
-  client's cache.
+- The handshake must finish within 10 seconds. Of more than 256 unfinished ones, the oldest from the address (IPv6: the
+  /64 network) with the most gives way.
+- Revoking works on open connections too: within a second the server closes them, which stops their requests. The
+  client's cache is purged when the request that the server is working on ends, ahead of all that wait.
 - `reasoning_effort` works with every model: `none`, `minimal`, `low`, `medium`, `high` and `xhigh` are accepted, and
   one a model does not have becomes its nearest. Any other value gets a 400 that names the model's levels.
 - `GET /props` also has `purge_idle`, the server's `--purge-idle` in seconds (0 = never).
@@ -195,9 +197,9 @@ requests that came before it, removes everything the server keeps of the calling
 {"purged": true, "snapshots": 3, "tokens": 48211}
 ```
 
-`snapshots` and `tokens` count what was removed. The same happens without a call after `--purge-idle` seconds, on a
-revoke, and for all clients on SIGINT, SIGTERM or SIGHUP. Closing a request's connection stops it, so a client that
-wants everything gone now closes its requests first.
+The numbers count what was removed. The same happens without a call after `--purge-idle` seconds and on a revoke, ahead
+of waiting requests, and for all clients on SIGINT, SIGTERM or SIGHUP. Closing a request's connection stops it, so a
+client that wants all of it gone closes its requests first.
 
 A purge waits for the engine's current step, at most one decoding step or one chunk of the prompt (4,096 tokens on M5
 and later, 2,048 before) with its images, and then takes 10 to 15 ms per GB of engine buffers (M5 Max). A server told to
