@@ -176,7 +176,7 @@ so a refusal arrives as an error on the first read or write (`code` as Node.js 2
 - TLS 1.3 only, ALPN `http/1.1`, HTTP/1.1 inside with the same endpoints as [server.md](server.md). No session
   tickets, resumption or early data: every connection proves both keys, so a revoke cannot be outlived.
 - Keys are P-256 (ECDSA with SHA-256). The certificates are only containers for them: the server ignores names,
-  dates or issuer, and any X.509 v3 certificate that holds a paired key works.
+  dates and issuer, and any X.509 v3 certificate that holds a paired key works.
 - Without a pending pairing, a client without a listed key fails the handshake. While one is pending, a client with no
   certificate is let in for one request, `POST /v1/pair`, of at most 4 KB; anything else gets 403.
 - The handshake must finish within 10 seconds. Of more than 256 unfinished ones, the oldest from the address (IPv6: the
