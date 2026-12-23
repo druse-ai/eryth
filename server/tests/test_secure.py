@@ -304,6 +304,14 @@ class TestUnix(Secure):
         self.assertEqual(s.ask(None, "GET", "/report")[0], 404)
         self.assertEqual(s.ask(None, "GET", "/test/state")[0], 404)
 
+    def test_reasoning_effort(self):
+        s = self.serve(unix=True)
+        for effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+            s.chat(None, "hello", reasoning_effort=effort)
+        code, r = s.ask(None, "POST", CHAT, chat_body("hello", reasoning_effort="max"))
+        self.assertEqual(code, 400)
+        self.assertRegex(r["error"]["message"], "xhigh, high, low and off")
+
     def test_permissions_and_cleanup(self):
         s = self.serve(unix=True)
         mode = lambda p: stat.S_IMODE(os.lstat(p).st_mode)
@@ -356,7 +364,8 @@ class TestTls(Secure):
         self.assertIn(f"server {s.fp}", listed)
         self.assertRegex(listed, rf"{a.fp}  \d{{4}}-\d\d-\d\d \d\d:\d\d  my mac")
         self.assertEqual(s.ask(a, "GET", "/health")[0], 200)
-        self.assertEqual(s.ask(a, "GET", "/props")[0], 200)
+        code, props = s.ask(a, "GET", "/props")
+        self.assertEqual((code, props["purge_idle"]), (200, 900))
 
     def test_streamed_events_have_one_size(self):
         s = self.serve(tls=True, env={"MOCK_SCRIPT": self.script("a</think>x incomprehensibilities y<|im_end|>")})
@@ -379,8 +388,10 @@ class TestTls(Secure):
         s = self.serve(tls=True)
         a = s.paired()
         stranger = s.key().self_sign()
-        self.refused(lambda: s.open_tls())
-        self.refused(lambda: s.open_tls(stranger))
+        for cert, alert in ((None, "CERTIFICATE_REQUIRED"), (stranger, "ACCESS_DENIED")):
+            self.refused(lambda: s.open_tls(cert))
+            with self.assertRaisesRegex(ssl.SSLError, alert):  # the handshake itself fails, before any request
+                s.open_tls(cert).recv(1)
         # the certificate of a paired client without its key
         thief = s.key()
         thief.cert.write_text(a.cert.read_text())
@@ -399,7 +410,8 @@ class TestTls(Secure):
 
         def old(c):
             c.maximum_version = ssl.TLSVersion.TLSv1_2
-        self.assertRaises((ssl.SSLError, ConnectionError), lambda: s.open_tls(a, a.server, change=old))
+        with self.assertRaisesRegex(ssl.SSLError, "ALERT_PROTOCOL_VERSION"):  # not for want of a good certificate
+            s.open_tls(a, a.server, change=old)
 
     def test_plain_http_to_the_tls_port(self):
         s = self.serve(tls=True)
@@ -590,6 +602,13 @@ class TestCaches(Secure):
         code, p = s.ask(None, "POST", "/v1/cache/purge", {})
         self.assertEqual((code, p["snapshots"], s.engine_state()), (200, 1, ([], {})))
         self.assertIn(b"[DONE]", r.read())
+
+    def test_a_purge_waits_for_one_chunk_at_most(self):
+        s = self.serve(unix=True)
+        s.chat(None, "word " * 5000)
+        at = [len(json.loads(line)["live"]) for line in s.trace.read_text().splitlines() if '"cmd": "prefill"' in line]
+        self.assertGreater(at[-1], 5000)
+        self.assertLessEqual(max(b - a for a, b in zip([0] + at, at)), 2048, at)
 
     def test_an_engine_that_does_not_purge_is_ended(self):
         s = self.serve(unix=True, env={"MOCK_PURGE_FAILS": 1})

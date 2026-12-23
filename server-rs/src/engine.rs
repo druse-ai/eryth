@@ -301,6 +301,12 @@ impl Drop for Engine {
 /// engine's own chunk sizes, so the passes are the ones a single command would make.
 const PREFILL_PIECE: usize = 8192;
 
+/// The same in secure mode: one chunk of the engine's (4096 with tensor ops, else 2048), because a purge, a revoke and
+/// the end of the server wait for the piece that is running.
+fn private_piece(info: &Reply) -> usize {
+    if info.get("nax") == Some(&Value::Bool(true)) { 4096 } else { 2048 }
+}
+
 /// A reply's "n_tokens", when it has one, must be `want`.
 fn check_n(r: &Reply, want: usize, what: &str) -> Result<(), EngineErr> {
     match r.get("n_tokens").map(|v| v.as_u64()) {
@@ -366,6 +372,8 @@ pub struct PromptCache {
     /// how far back the engine's `truncate` goes from any state (its info "rewind"; 0: only to a snapshot's end), so a
     /// prompt that leaves a cached one a few tokens before its end still reuses the shared part
     pub rewind: usize,
+    /// tokens per `prefill` command
+    piece: usize,
     seq: u64,
     /// goes before the snapshots' names, so that several caches can share an engine
     tag: String,
@@ -386,6 +394,7 @@ impl PromptCache {
             live_ok: true,
             snaps: vec![],
             rewind: 0,
+            piece: PREFILL_PIECE,
             seq: 0,
             tag: String::new(),
             totals: Totals::default(),
@@ -395,7 +404,7 @@ impl PromptCache {
     /// An empty cache for another client of the same engine, with the same limits.
     pub fn sibling(&self, tag: String) -> PromptCache {
         let mut c = PromptCache::new(self.keep, self.max_bytes, self.cache_generated);
-        (c.rewind, c.tag) = (self.rewind, tag);
+        (c.rewind, c.piece, c.tag) = (self.rewind, self.piece, tag);
         c
     }
 
@@ -551,7 +560,7 @@ impl PromptCache {
             if gone() {
                 return Ok(None);
             }
-            let end = input.piece_end(at, PREFILL_PIECE);
+            let end = input.piece_end(at, self.piece);
             let piece = &prompt[at..end];
             let r = e.call("prefill", input.prefill_fields(at, end));
             self.sync(e);
@@ -596,6 +605,7 @@ impl PromptCache {
     /// truncates only to a snapshot's end).
     pub fn restarted(&mut self, info: &Reply) -> Result<(), EngineErr> {
         self.clear(None);
+        self.piece = if crate::secure::wipe::private() { private_piece(info) } else { PREFILL_PIECE };
         self.rewind = match info.get("rewind") {
             None => 0,
             Some(v) => {

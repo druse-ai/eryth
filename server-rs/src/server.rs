@@ -1199,14 +1199,16 @@ impl Http {
                     let info = |k: &str| s.info.get(k).cloned().unwrap_or(Value::Null);
                     let draft =
                         if self.draft_flags { json!({"spec": self.spec, "mtp": self.mtp}) } else { json!("preset") };
-                    send_json(
-                        200,
-                        &json!({"model_alias": self.shared.model_id, "total_slots": 1,
+                    let mut props = json!({"model_alias": self.shared.model_id, "total_slots": 1,
                                 "default_generation_settings": {"n_ctx": s.ctx},
                                 "preset": info("preset"), "settings": info("settings"), "bits": info("bits"),
                                 "kv_bits": info("kv_bits"), "mtp": info("mtp"), "dflash": info("dflash"),
-                                "draft_default": draft, "modalities": {"vision": s.vision, "audio": false}}),
-                    )
+                                "draft_default": draft, "modalities": {"vision": s.vision, "audio": false}});
+                    if let Some(sec) = &self.shared.secure {
+                        // --purge-idle, for a client that shows it (0: never)
+                        props["purge_idle"] = json!(sec.purge_idle.map_or(0.0, |d| d.as_secs_f64()));
+                    }
+                    send_json(200, &props)
                 }
                 "/report" if self.shared.secure.is_none() => {
                     // docs/report.md: the report without the sweep, plus the preset and settings this server runs
