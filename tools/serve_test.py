@@ -246,6 +246,8 @@ def preset_checks(e, A, G, SG, g1, stop, j, info, res, check, preset):
     check("preset_draft_field_checked", not bad["ok"])
     # "default": a generate that names no drafter (the engine's default, the preset's drafter); "none": plain
     want = st.get("draft", "none")
+    if preset == "none" and want == "none":  # no preset to name a drafter: the engine's own rule, as info gives it
+        want = "mtp" if info.get("mtp_default") else "dflash" if info.get("dflash_default") else "none"
     arms = [("preset", {"draft": "preset"}, want), ("default", {"_default": True}, want), ("none", {"draft": "none"}, "none")]
     arms += [("dflash", {"dflash": 3}, "dflash")] if info.get("dflash") else []
     # the engine's widest drafting (Qwen4 7, Muse Glimmer 15) is a valid request value
@@ -256,7 +258,8 @@ def preset_checks(e, A, G, SG, g1, stop, j, info, res, check, preset):
         half = G // 2
         r1 = e(cmd="generate", max_tokens=half, temperature=0, **kw)
         r2 = e(cmd="generate", max_tokens=G - half, temperature=0, **kw)
-        check(f"{name}_same_greedy", r1["ids"] + r2["ids"] == g1["ids"] and r1.get("draft", want) == want,
+        check(f"{name}_drafter", r1.get("draft", want) == want, f"{r1.get('draft')}, want {want}")
+        check(f"{name}_same_greedy", r1["ids"] + r2["ids"] == g1["ids"],
               f"{r1.get('draft')} drafted {r1['spec_drafted'] + r2['spec_drafted']} accepted {r1['spec_accepted'] + r2['spec_accepted']}")
         e(cmd="restore", name="A")
         r1 = e(cmd="generate", max_tokens=G // 3, temperature=0)
