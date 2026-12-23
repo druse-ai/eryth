@@ -56,7 +56,7 @@ pub fn log(s: &str) {
         let n = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), c"%H:%M:%S".as_ptr(), &tm);
         String::from_utf8_lossy(&buf[..n]).into_owned()
     };
-    eprintln!("[{ts}] {s}");
+    note!("[{ts}] {s}");
 }
 
 /// Status lines (docs/server.md): one per request, client that leaves and engine start, for a person watching.
@@ -1300,7 +1300,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         }
         Ok(Parsed::Run(a)) => *a,
         Err(e) => {
-            eprintln!("{}\neryth server: error: {e}", USAGE.lines().take(3).collect::<Vec<_>>().join("\n"));
+            note!("{}\neryth server: error: {e}", USAGE.lines().take(3).collect::<Vec<_>>().join("\n"));
             return 2;
         }
     };
@@ -1315,7 +1315,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     let fmt = match ChatFormat::load(Path::new(&a.model)) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("eryth server: {e}");
+            note!("eryth server: {e}");
             return 1;
         }
     };
@@ -1327,7 +1327,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         Some(s) => match shlex::split(s) {
             Some(w) if !w.is_empty() => w,
             _ => {
-                eprintln!("eryth server: --engine: cannot split {s:?} into words");
+                note!("eryth server: --engine: cannot split {s:?} into words");
                 return 2;
             }
         },
@@ -1340,7 +1340,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
         Some(p) => match std::fs::OpenOptions::new().create(true).append(true).open(p) {
             Ok(f) => Some(f),
             Err(e) => {
-                eprintln!("eryth server: --stats-log {p}: {e}");
+                note!("eryth server: --stats-log {p}: {e}");
                 return 1;
             }
         },
@@ -1349,7 +1349,7 @@ pub fn main(argv: &[String], self_is_engine: bool) -> i32 {
     let (listeners, secure) = match listen::Listeners::bind(&a) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("eryth server: {e}");
+            note!("eryth server: {e}");
             return 1;
         }
     };

@@ -386,6 +386,37 @@ class TestUnix(Secure):
         s.start()
         s.chat(None, "hello")
 
+    def test_nobody_reads_the_log(self):
+        """As in `eryth server ... 2>&1 | tee log` after Ctrl-C, which ends tee too."""
+        s = self.serve(unix=True)
+        for ask in (False, True):
+            s.stop()
+            s.proc = subprocess.Popen(s.cmd, env=s.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            while b"engine ready" not in s.proc.stdout.readline():
+                self.assertIsNone(s.proc.poll())
+            s.chat(None, "hello")
+            s.proc.stdout.close()
+            if ask:
+                s.chat(None, "again")
+            s.proc.send_signal(signal.SIGINT)
+            self.assertEqual(s.proc.wait(30), 0)
+            self.assertEqual(s.engine_state(), ([], {}))
+            self.assertIn("purge", s.commands()[-2:])
+            self.assertFalse(s.sock.exists())
+
+    def test_the_engine_starts_with_its_signals_as_usual(self):
+        s = self.serve(unix=True)
+        s.stop()
+        engine = s.dir / "engine"
+        engine.write_text(f"""#!/bin/sh
+/usr/bin/perl -e 'print $SIG{{PIPE}} // "default"' > {s.dir}/sigpipe
+exec {MOCK} "$@"
+""")
+        engine.chmod(0o700)
+        s.cmd[s.cmd.index(MOCK)] = str(engine)
+        s.start()
+        self.assertEqual((s.dir / "sigpipe").read_text(), "default")
+
     def test_more_connections_than_macos_gives_files(self):
         with more_files():
             s = self.serve("--max-connections", "320", unix=True, files=(256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))

@@ -69,8 +69,8 @@ fn not_json(line: &str) -> EngineErr {
     EngineErr::Died(format!("engine sent a non-JSON line{head}"))
 }
 
-/// Writing to a child that closed this pipe or exited gives an error; without this, SIGPIPE ends the server (the
-/// binary's main is C++, so Rust has not turned the signal off).
+/// Writing to a child that closed this pipe or exited gives an error; without this, SIGPIPE ends a program that has not
+/// turned the signal off (`eryth report`; the binary's main is C++, so Rust has not).
 pub fn no_sigpipe(pipe: &ChildStdin) {
     unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
 }
@@ -541,7 +541,7 @@ impl PromptCache {
                         // the engine would not rewind this state (e.g. draft rows written past it): start over
                         EngineErr::Error(m) if m.starts_with("truncate:") => {
                             let m = if private() { String::new() } else { format!(": {m}") };
-                            eprintln!("[eryth] prompt cache{m}; prefilling the whole prompt");
+                            note!("[eryth] prompt cache{m}; prefilling the whole prompt");
                             (source, n) = (None, 0);
                         }
                         err => return Err(err),

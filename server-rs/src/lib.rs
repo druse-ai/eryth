@@ -2,6 +2,13 @@
 //! the engine's main() hands `eryth server ...`, `--version` and `--help` to `eryth_server_main`. The server runs
 //! the engine as a child process (`<this binary> serve ...`) and speaks docs/protocol.md to it.
 
+/// eprintln! for a server: it goes on when nobody reads its log any more, where eprintln! panics.
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), (format!($($arg)*) + "\n").as_bytes());
+    }};
+}
+
 mod args;
 mod body;
 mod chat;
@@ -27,8 +34,13 @@ pub use secure::cli::{clients_main, pair_main};
 
 pub fn server_main(argv: &[String], self_is_engine: bool) -> i32 {
     if let Ok(args::Parsed::Run(a)) = args::parse_args(argv) {
-        if !a.harness && speech::is_breeze_model(&a.model) {
-            return speech::run_server(&a, self_is_engine);
+        if !a.harness {
+            // `eryth server 2>&1 | tee log`: Ctrl-C ends tee too, and the server still has to stop in order. (The programs
+            // the server starts get the signal's default action back: std::process::Command.)
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+            if speech::is_breeze_model(&a.model) {
+                return speech::run_server(&a, self_is_engine);
+            }
         }
     }
     server::main(argv, self_is_engine)

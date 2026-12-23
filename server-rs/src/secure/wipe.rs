@@ -20,7 +20,7 @@ pub fn make_private() {
     unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
     std::panic::set_hook(Box::new(|p| {
         let at = p.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
-        eprintln!("eryth: internal error{at}");
+        note!("eryth: internal error{at}");
     }));
 }
 

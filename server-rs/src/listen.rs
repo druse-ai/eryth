@@ -72,7 +72,7 @@ pub(crate) fn warn_if_open(listener: &std::net::TcpListener) {
         ip => ip.is_loopback(),
     };
     if !loopback {
-        eprintln!(
+        note!(
             "eryth server: WARNING: plain HTTP on {a}: anyone on the network can read the chats and use the model. \
              --tls encrypts them and lets only paired clients in (docs/secure-channel.md)"
         );
