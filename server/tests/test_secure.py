@@ -363,6 +363,29 @@ class TestUnix(Secure):
         self.assertNotEqual(s.proc.wait(30), 0)
         self.assertIn("mode 750", s.logged())
 
+    def test_a_socket_left_by_a_power_cut(self):
+        s = self.serve(unix=True)
+        s.proc.kill()
+        s.proc.wait()
+        # before the server could write down which socket it had made
+        lock = s.sock.with_name(s.sock.name + ".lock")
+        lock.write_text("making".ljust(63) + "\n")
+        s.start()
+        s.chat(None, "hello")
+        self.assertEqual(lock.read_text().split()[0], str(os.lstat(s.sock).st_ino))
+
+    def test_an_acl_that_lets_others_in_is_refused(self):
+        s = self.serve(unix=True, tls=True)
+        s.stop()
+        for p in (s.sock.parent, s.keys, s.keys / "identity.pem"):
+            subprocess.run(["chmod", "+a", "everyone allow read", str(p)], check=True)
+            s.start(wait=False)
+            self.assertNotEqual(s.proc.wait(30), 0, p)
+            self.assertIn("chmod -N", s.logged())
+            subprocess.run(["chmod", "-N", str(p)], check=True)
+        s.start()
+        s.chat(None, "hello")
+
     def test_a_second_server_on_the_same_socket(self):
         s = self.serve(unix=True)
         r = subprocess.run(s.cmd, env=s.env, capture_output=True, text=True)

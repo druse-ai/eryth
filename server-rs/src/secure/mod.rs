@@ -1,6 +1,7 @@
 //! Secure mode (docs/secure-channel.md): who a connection belongs to, the paired clients, open connections by client,
 //! and when a client's prompt cache is due to be purged.
 
+pub mod acl;
 pub mod cli;
 pub mod pairing;
 pub mod store;

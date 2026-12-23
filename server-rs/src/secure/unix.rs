@@ -2,11 +2,12 @@
 //! never made by removing something that is not ours.
 
 use super::store::{lock_file, private_dir};
-use std::io::{Read, Seek, Write};
+use std::io::Read;
 use std::os::fd::RawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// sockaddr_un's sun_path, with its final zero
 const MAX_PATH: usize = 104;
@@ -15,13 +16,25 @@ const MAX_PATH: usize = 104;
 pub struct Socket {
     pub listener: UnixListener,
     path: PathBuf,
-    id: (u64, u64),
+    id: String,
     /// PATH.lock: one server per path, and which socket it made
     _lock: std::fs::File,
 }
 
-fn id_of(path: &Path) -> Option<(u64, u64)> {
-    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+/// What the lock file says while a server makes its socket: PATH was free, so what stands there after a crash is it.
+const MAKING: &str = "making";
+
+/// A file's inode and time of birth. (Its device number may change when the Mac starts again.)
+fn id_of(m: &std::fs::Metadata) -> std::io::Result<String> {
+    let born = m.created()?.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Ok(format!("{} {}", m.ino(), born.as_nanos()))
+}
+
+/// Write the lock file's one line, on the disk when this returns: it must be true after a power cut. Always the same
+/// length, so that the old line or the new one is there, never a part.
+fn record(lock: &std::fs::File, line: &str) -> std::io::Result<()> {
+    lock.write_all_at(format!("{line:<63}\n").as_bytes(), 0)?;
+    lock.sync_all()
 }
 
 impl Socket {
@@ -40,27 +53,26 @@ impl Socket {
         let lock = lock_file(&lock, false)?.ok_or_else(|| format!("{shown}: another eryth server is using it"))?;
         let mut made = String::new();
         (&lock).take(100).read_to_string(&mut made).map_err(|e| format!("{shown}.lock: {e}"))?;
-        clear_stale(&path, &made)?;
+        clear_stale(&path, made.trim())?;
+        record(&lock, MAKING).map_err(|e| format!("{shown}.lock: {e}"))?;
         let listener = UnixListener::bind(&path).map_err(|e| format!("cannot listen on {shown}: {e}"))?;
         // until here only the folder keeps others out
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{shown}: {e}"))?;
         let m = std::fs::symlink_metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
-        let s = Socket { listener, id: (m.dev(), m.ino()), path, _lock: lock };
+        let id = id_of(&m).map_err(|e| format!("{shown}: {e}"))?;
+        record(&lock, &id).map_err(|e| format!("{shown}.lock: {e}"))?;
+        let s = Socket { listener, id, path, _lock: lock };
         if !m.file_type().is_socket() || m.mode() & 0o777 != 0o600 || m.uid() != unsafe { libc::geteuid() } {
             return Err(format!("{shown}: is not the private socket just made"));
         }
-        let mut f = &s._lock;
-        f.set_len(0)
-            .and_then(|_| f.rewind())
-            .and_then(|_| f.write_all(format!("{} {}\n", s.id.0, s.id.1).as_bytes()))
-            .map_err(|e| format!("{shown}.lock: {e}"))?;
         Ok(s)
     }
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        if id_of(&self.path) == Some(self.id) {
+        let now = std::fs::symlink_metadata(&self.path).and_then(|m| id_of(&m));
+        if now.is_ok_and(|id| id == self.id) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -77,7 +89,7 @@ fn clear_stale(path: &Path, made: &str) -> Result<(), String> {
     if !m.file_type().is_socket() {
         return keep("exists and is not a socket");
     }
-    if made.trim() != format!("{} {}", m.dev(), m.ino()) {
+    if made != MAKING && id_of(&m).map_or(true, |id| id != made) {
         return keep("a socket that no eryth server is known to have made");
     }
     match UnixStream::connect(path) {
@@ -144,23 +156,33 @@ mod tests {
         let path = p.to_str().unwrap();
         // left by a crash: recorded in the lock file, nobody listening
         let s = Socket::bind(path).unwrap();
-        let (id, lock) = (s.id, s._lock.try_clone().unwrap());
-        drop(s.listener.try_clone().unwrap());
-        std::mem::forget(s); // the listener's descriptor stays open: still in use
-        drop(lock);
-        assert_eq!(id_of(&p), Some(id));
-        assert!(clear_stale(&p, &format!("{} {}\n", id.0, id.1)).unwrap_err().contains("in use"));
+        let id = |p: &Path| id_of(&std::fs::symlink_metadata(p).unwrap()).unwrap();
+        assert_eq!(id(&p), s.id);
+        assert_eq!(std::fs::read_to_string(t.0.dir.join("e.sock.lock")).unwrap().trim(), s.id);
+        for made in [&s.id, MAKING] {
+            assert!(clear_stale(&p, made).unwrap_err().contains("in use"));
+        }
+        let dead = || {
+            drop(UnixListener::bind(&p).unwrap());
+            // a program that another test starts at this moment can hold a copy of it until it runs
+            while UnixStream::connect(&p).is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
         // a socket of somebody else, dead
         std::fs::remove_file(&p).unwrap();
-        drop(UnixListener::bind(&p).unwrap());
-        assert!(clear_stale(&p, "1 2\n").unwrap_err().contains("known to have made"));
+        dead();
+        assert!(clear_stale(&p, "1 2").unwrap_err().contains("known to have made"));
         assert!(clear_stale(&p, "").is_err() && p.exists());
-        let m = std::fs::symlink_metadata(&p).unwrap();
-        clear_stale(&p, &format!("{} {}\n", m.dev(), m.ino())).unwrap();
+        clear_stale(&p, &id(&p)).unwrap();
+        assert!(!p.exists());
+        // stopped by a power cut before it could say which socket it made
+        dead();
+        clear_stale(&p, MAKING).unwrap();
         assert!(!p.exists());
         // a file
         std::fs::write(&p, "mine").unwrap();
-        assert!(clear_stale(&p, "").unwrap_err().contains("not a socket"));
+        assert!(clear_stale(&p, MAKING).unwrap_err().contains("not a socket"));
         assert_eq!(std::fs::read(&p).unwrap(), b"mine");
     }
 }

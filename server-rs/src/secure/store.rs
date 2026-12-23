@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::acl;
+
 /// A file here is at most this long
 const MAX_FILE: u64 = 1 << 20;
 
@@ -43,7 +45,7 @@ pub fn decode<const N: usize>(s: &str) -> Option<[u8; N]> {
 }
 
 /// The folder and everything in it: ours, closed to others, and what it says it is (not a link).
-pub fn check_private(m: &std::fs::Metadata, what: &Path, dir: bool) -> Result<(), String> {
+fn check_private(m: &std::fs::Metadata, what: &Path, dir: bool) -> Result<(), String> {
     let what = what.display();
     if dir && !m.is_dir() || !dir && !m.is_file() {
         return Err(format!("{what}: not a {}", if dir { "folder" } else { "plain file" }));
@@ -72,10 +74,18 @@ pub fn private_dir(dir: &Path) -> Result<(), String> {
             .recursive(true)
             .mode(0o700)
             .create(dir)
+            .and_then(|_| acl::clear(dir)) // what it inherited
             .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     }
     let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    check_private(&m, dir, true)
+    check_private(&m, dir, true)?;
+    acl::check(acl::Of::Path(dir)).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// The same for a file that is open, by what is open.
+fn check_file(f: &std::fs::File, path: &Path) -> Result<(), String> {
+    check_private(&f.metadata().map_err(|e| format!("{}: {e}", path.display()))?, path, false)?;
+    acl::check(acl::Of::File(f)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Open a private file for reading and writing, made if missing, and hold its lock until it is dropped.
@@ -91,7 +101,7 @@ pub fn lock_file(path: &Path, wait: bool) -> Result<Option<std::fs::File>, Strin
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(e)?;
-    check_private(&f.metadata().map_err(e)?, path, false)?;
+    check_file(&f, path)?;
     let how = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
     if unsafe { libc::flock(f.as_raw_fd(), how) } != 0 {
         let err = std::io::Error::last_os_error();
@@ -180,7 +190,7 @@ impl Store {
             Err(x) if x.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             f => f.map_err(e)?,
         };
-        check_private(&f.metadata().map_err(e)?, &path, false)?;
+        check_file(&f, &path)?;
         let mut v = vec![];
         f.take(MAX_FILE + 1).read_to_end(&mut v).map_err(e)?;
         if v.len() as u64 > MAX_FILE {
@@ -335,11 +345,14 @@ impl Store {
     }
 
     /// Changes whenever clients.json is replaced, edited or removed.
-    fn stamp(&self) -> Option<(u64, u64, i64, i64, u32, u32)> {
+    fn stamp(&self) -> Option<Stamp> {
         let m = std::fs::symlink_metadata(self.dir.join("clients.json")).ok()?;
         Some((m.ino(), m.size(), m.ctime(), m.ctime_nsec(), m.mode(), m.uid()))
     }
 }
+
+/// inode, size, change time, mode and owner of clients.json
+type Stamp = (u64, u64, i64, i64, u32, u32);
 
 /// The keys in clients.json, read again when the file changes. A file that cannot be used allows nobody.
 #[derive(Clone)]
@@ -350,8 +363,28 @@ pub struct Allowed {
 
 #[derive(Default)]
 struct Kept {
-    stamp: Option<(u64, u64, i64, i64, u32, u32)>,
+    stamp: Option<Stamp>,
     keys: Vec<[u8; 32]>,
+    /// why the file could not be used the last time, as logged
+    said: Option<String>,
+}
+
+impl Kept {
+    /// The file with this stamp, read now. A failed read is not kept: the reason may lie outside the file (no file
+    /// descriptors left) and pass without a change to it.
+    fn renew(&mut self, stamp: Stamp, read: Result<Vec<Paired>, String>) {
+        *self = match read {
+            Ok(c) => {
+                Kept { stamp: Some(stamp), keys: c.iter().filter_map(|c| decode(&c.fingerprint)).collect(), said: None }
+            }
+            Err(e) => {
+                if self.said.as_ref() != Some(&e) {
+                    crate::server::log(&format!("no client is let in: {e}"));
+                }
+                Kept { said: Some(e), ..Default::default() }
+            }
+        };
+    }
 }
 
 impl std::fmt::Debug for Allowed {
@@ -368,18 +401,10 @@ impl Allowed {
     pub fn has(&self, key: &[u8; 32]) -> bool {
         let mut k = self.kept.lock().unwrap();
         // the stamp is taken before the file is read: a change in between is seen at the next call
-        let stamp = self.store.stamp();
-        if stamp.is_none() {
-            *k = Kept::default();
-        } else if k.stamp != stamp {
-            let keys = match self.store.clients() {
-                Ok(c) => c.iter().filter_map(|c| decode(&c.fingerprint)).collect(),
-                Err(e) => {
-                    crate::server::log(&format!("no client is let in: {e}"));
-                    vec![]
-                }
-            };
-            *k = Kept { stamp, keys };
+        match self.store.stamp() {
+            None => *k = Kept::default(),
+            Some(s) if k.stamp != Some(s) => k.renew(s, self.store.clients()),
+            _ => {}
         }
         k.keys.contains(key)
     }
@@ -403,6 +428,48 @@ pub mod tests {
     }
     pub fn pending(created: u64, expires: u64) -> Pending {
         Pending { version: 1, secret: encode(&[7; 18]), created, expires, name: None }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_clients_is_tried_again() {
+        let t = temp();
+        t.0.save_clients(vec![Paired { fingerprint: encode(&[5; 32]), name: "a".into(), added: 1 }]).unwrap();
+        let a = Allowed::new(t.0.clone());
+        let stamp = t.0.stamp().unwrap();
+        a.kept.lock().unwrap().renew(stamp, Err("Too many open files".into()));
+        assert!(a.kept.lock().unwrap().keys.is_empty());
+        assert!(a.has(&[5; 32]), "the file has not changed since");
+        assert!(!a.has(&[6; 32]));
+    }
+
+    #[test]
+    fn an_acl_for_others_is_refused() {
+        let t = temp();
+        let chmod = |how: &[&str], p: &Path| assert!(std::process::Command::new("chmod").args(how).arg(p).status().unwrap().success());
+        let clients = t.0.dir.join("clients.json");
+        t.0.save_clients(vec![Paired { fingerprint: encode(&[5; 32]), name: "a".into(), added: 1 }]).unwrap();
+        let a = Allowed::new(t.0.clone());
+        assert!(a.has(&[5; 32]));
+        for p in [&clients, &t.0.dir] {
+            chmod(&["+a", "everyone deny delete"], p); // as macOS puts on the folders of a home
+            assert!(a.has(&[5; 32]) && Store::open(t.0.dir.to_str()).is_ok(), "{p:?}");
+            chmod(&["+a", "everyone allow read,write"], p);
+            if p == &clients {
+                assert!(!a.has(&[5; 32]));
+                assert!(t.0.clients().unwrap_err().contains("chmod -N"));
+            } else {
+                assert!(Store::open(t.0.dir.to_str()).err().unwrap().contains("chmod -N"));
+            }
+            chmod(&["-N"], p);
+            assert!(a.has(&[5; 32]) && Store::open(t.0.dir.to_str()).is_ok(), "{p:?}");
+        }
+        // a new folder does not take over the list of the one it is made in
+        let open = t.0.dir.join("open");
+        std::fs::create_dir(&open).unwrap();
+        chmod(&["+a", "everyone allow list,search,add_file,file_inherit,directory_inherit"], &open);
+        let made = Store::open(open.join("keys").to_str()).unwrap();
+        made.save_clients(vec![]).unwrap();
+        assert_eq!(made.clients().unwrap().len(), 0);
     }
 
     #[test]
