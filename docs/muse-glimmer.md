@@ -32,7 +32,7 @@ run after [a conversion](glimmer-convert.md).
   `--dflash off` or `--exact-plain` turns drafting off, and `"dflash": 0` or `"draft": "none"` in a request. On M5 and
   later drafted output is checked against the reference, not bit-identical to plain greedy, and `info.settings.exact`
   is false; `--fast-verify 0` makes it bit-identical. `spec` and `mtp` above 0 are refused. `tools/serve_test.py
-  --no-spec --dflash DIR` passes on it, with and without `--engine-args "--fast-verify 0"`.
+  --no-spec --dflash DIR` passes on it (on M5 with `--engine-args "--fast-verify 0"`).
 
 ## Chat format
 

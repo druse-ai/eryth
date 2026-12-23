@@ -422,7 +422,16 @@ def main():
     check("truncate_to_snapshot", t["n_tokens"] == len(A))
     g4 = e(cmd="generate", max_tokens=G, temperature=0)
     check("truncate_same_greedy", g4["ids"] == g1["ids"])
-    bad = e(cmd="truncate", n=len(A) + 3, _expect_fail=True)
+    # a position no snapshot holds: an engine that can rewind (info "rewind") goes back to it, any other refuses
+    if info.get("rewind", 0) >= G:
+        rw = e(cmd="truncate", n=len(A) + 3)
+        check("truncate_rewinds", rw.get("rewound") and rw["n_tokens"] == len(A) + 3)
+        e(cmd="prefill", ids=g1["ids"][3:4])
+        g5 = e(cmd="generate", max_tokens=G - 4, temperature=0)
+        check("rewind_same_greedy", g5["ids"] == g1["ids"][4:])
+        bad = e(cmd="truncate", n=len(A) + G + 1, _expect_fail=True)
+    else:
+        bad = e(cmd="truncate", n=len(A) + 3, _expect_fail=True)
     check("truncate_rejects_other", not bad["ok"])
     # 5. prompt-lookup speculation (spec=3) emits the plain greedy tokens and leaves the same state
     if not a.no_spec:

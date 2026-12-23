@@ -26,4 +26,4 @@ fetch .scratch/model "$REPO" "$REV" model-files.sha256
 fetch .scratch/glimmer "$GLIMMER_REPO" "$GLIMMER_REV" model-files-glimmer.sha256
 [ "${1:-}" = "--no-test" ] && exit 0
 cd tests
-../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli test_harden test_drafters test_glimmer test_report test_vision test_speech
+../.venv/bin/python -m unittest -q test_template test_parse test_server test_stream test_engine_cli test_harden test_drafters test_glimmer test_report test_vision test_speech test_sdist
