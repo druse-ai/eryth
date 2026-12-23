@@ -67,6 +67,7 @@ impl Worker {
         if who == self.client {
             return Ok(());
         }
+        self.images = Default::default(); // also when a restart of the engine left nothing to wipe there
         if self.dirty {
             if let Err(e) = self.wipe_live() {
                 // what the engine still holds is unknown: only its end is a sure purge

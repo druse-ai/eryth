@@ -15,8 +15,8 @@ impl Worker {
         if self.ready {
             self.serve_client(who)?;
         }
-        self.dirty = true;
         let r = self.complete(body, cancel, stream);
+        self.dirty = true; // not earlier: it may have restarted the engine, and then run on the new one
         if let Err(e) = self.trim_parked() {
             log(&format!("dropping a snapshot failed: {}", quiet(&e)));
         }

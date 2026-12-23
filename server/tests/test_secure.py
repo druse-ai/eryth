@@ -2,12 +2,14 @@
 revoking, one prompt cache per client, purging, and that nothing of a chat reaches a log. The client here is Python's
 ssl module; secure_client.mjs is the documented Node.js one."""
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.client
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -29,6 +31,7 @@ MOCK = f"{sys.executable} {SERVER / 'mock_engine.py'}"
 NODE = shutil.which("node")
 NODE_CLIENT = Path(__file__).with_name("secure_client.mjs")
 CHAT = "/v1/chat/completions"
+PICTURES = SERVER.parent / "fixtures" / "vision"
 CANARY = "zanzibarquokka"  # in prompts and replies; must never be in a log
 
 
@@ -72,13 +75,14 @@ def wait_for(what, seconds=10.0):
 class SecureServer:
     """`eryth server` in secure mode in a folder of its own."""
 
-    def __init__(self, *flags, unix=False, tls=False, wait=True, env=None):
+    def __init__(self, *flags, unix=False, tls=False, wait=True, env=None, files=None):
         self.dir = Path(tempfile.mkdtemp(prefix="es-", dir="/tmp"))  # a socket path must be short
         self.sock = self.dir / "run" / "e.sock"
         self.keys = self.dir / "keys"
         self.trace = self.dir / "trace"
         self.log = self.dir / "log"
         self.n_keys = 0
+        self.files = files  # its limit of file descriptors: (soft, hard)
         cmd = [BIN, "server", "--model", str(MODEL_DIR), "--engine", MOCK, "--ctx", "32768", "--model-id", "mock",
                "--log-requests"]
         if unix:
@@ -92,12 +96,13 @@ class SecureServer:
 
     def start(self, wait=True):
         with open(self.log, "wb") as f:
-            self.proc = subprocess.Popen(self.cmd, env=self.env, stderr=f, stdout=f)
+            limit = self.files and (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, self.files))
+            self.proc = subprocess.Popen(self.cmd, env=self.env, stderr=f, stdout=f, preexec_fn=limit)
         if wait:
             wait_for(lambda: "engine ready" in self.logged() or self.proc.poll() is not None, 60)
             if self.proc.poll() is not None:
                 raise RuntimeError(f"exited {self.proc.returncode}: {self.logged()}")
-            m = re.search(r"tls://[^:]+:(\d+) \(key ([\w-]+)\)", self.logged())
+            m = re.search(r"tls://\S+:(\d+) \(key ([\w-]+)\)", self.logged())
             self.port, self.fp = (int(m[1]), m[2]) if m else (None, None)
 
     def logged(self):
@@ -127,8 +132,10 @@ class SecureServer:
         last = json.loads(self.trace.read_text().splitlines()[-1])
         return last["live"], last["snaps"]
 
-    def commands(self):
-        return [json.loads(line)["cmd"] for line in self.trace.read_text().splitlines()]
+    def commands(self, *fields):
+        """The engine's commands so far; with fields: (command, *fields) of each."""
+        all = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        return [(c["cmd"], *(c[f] for f in fields)) if fields else c["cmd"] for c in all]
 
     # ---- TLS clients ----
     def key(self):
@@ -194,6 +201,19 @@ class SecureServer:
         code, r = self.ask(who, "POST", CHAT, chat_body(text, **more))
         assert code == 200, r
         return r
+
+    def post(self, who, text, **more):
+        """A chat request that has been sent: a function that waits for (status, reply)."""
+        s = self.connect(who)
+        c = http.client.HTTPConnection("eryth")
+        c.sock = s
+        c.request("POST", CHAT, json.dumps(chat_body(text, **more)), {"Content-Type": "application/json"})
+
+        def reply():
+            r = c.getresponse()
+            with s:
+                return r.status, json.loads(r.read() or b"null")
+        return reply
 
     def stream(self, who, text, **more):
         """A streamed chat that has begun: (socket, response)."""
@@ -541,12 +561,39 @@ class TestTls(Secure):
         self.assertEqual(s.pairing("--address", "mac.example:9")[:2], ("mac.example", "9"))
 
 
+@contextlib.contextmanager
+def more_files(n=2048):
+    """For a test that opens more files than macOS lets a program open at first."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, n), hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
 def talk_open(s, method, path):
     c = http.client.HTTPConnection("eryth")
     c.sock = s
     c.request(method, path)
     r = c.getresponse()
     return r.status, json.loads(r.read())
+
+
+def open_chat(s, body):
+    c = http.client.HTTPConnection("eryth")
+    c.sock = s
+    c.request("POST", CHAT, json.dumps(body), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    return r.status, json.loads(r.read())
+
+
+def talk_raw(s, data):
+    with s:
+        s.sendall(data)
+        r = http.client.HTTPResponse(s)
+        r.begin()
+        return r.status, r.read()
 
 
 def s_talk(s, method, path):
@@ -628,6 +675,40 @@ class TestCaches(Secure):
         n = len(s.commands())
         time.sleep(1.5)
         self.assertEqual(len(s.commands()), n, "purged once")
+
+    def until_the_engine_dies(self, s, who, **more):
+        """Its last request was answered by a new engine."""
+        for i in range(20):
+            s.chat(who, f"{i} {self.PROMPT}", **more)
+            if "engine died" in s.logged():
+                return len(s.commands())
+        self.fail("the engine did not die")
+
+    def test_purges_after_a_crash(self):
+        def end(s, a):
+            s.stop()
+        for how in (lambda s, a: s.ask(a, "POST", "/v1/cache/purge", {}), lambda s, a: s.cli("clients", "revoke", "it"), end):
+            s = self.serve(tls=True, env={"MOCK_DIE_AFTER": 16})
+            a = s.paired("it")
+            n = self.until_the_engine_dies(s, a)
+            self.assertGreater(len(s.engine_state()[0]), 300)
+            how(s, a)
+            wait_for(lambda: s.engine_state() == ([], {}))
+            self.assertIn("purge", s.commands()[n:])
+
+    def test_the_next_client_after_a_crash(self):
+        s = self.serve(unix=True, tls=True, env={"MOCK_DIE_AFTER": 16, "MOCK_VISION": 1})
+        picture = base64.b64encode((PICTURES / "photo.jpg").read_bytes()).decode()
+        ask = {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{picture}"}}]}]}
+        n = self.until_the_engine_dies(s, s.paired(), **ask)
+        again = s.chat(None, "", **ask)["timings"]
+        self.assertEqual(s.commands()[n], "purge")
+        self.assertEqual(again["cache_n"], 0)
+        kept = s.chat(None, "", **ask)["timings"]
+        self.assertGreater(again["image_decode_ms"], 1, "the picture of the other client is not kept")
+        self.assertLess(kept["image_decode_ms"], again["image_decode_ms"])
 
     def test_purge_at_shutdown(self):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
