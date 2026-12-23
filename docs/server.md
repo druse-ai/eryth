@@ -159,5 +159,5 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   `tests/ref.json` and `tests/ref_glimmer.json` hold the transformers renderings and token ids the template tests
   compare against (`tests/make_ref.py` makes them).
 
-The `eryth` binary with the server is 9.1 MB stripped (`ERYTH_STRIP=1 ./build.sh`; 12.3 MB unstripped); the
+The `eryth` binary with the server is 9.1 MB stripped (`ERYTH_STRIP=1 ./build.sh`; 12.4 MB unstripped); the
 server is built with opt-level "s". The wheel is 3.8 MB.
