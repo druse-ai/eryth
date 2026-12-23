@@ -432,10 +432,22 @@ exec {MOCK} "$@"
         s.start()
         self.assertEqual((s.dir / "sigpipe").read_text(), "default")
 
+    def connected(self, s):
+        """A connection on the Unix socket. macOS refuses one while 128 others wait to be accepted, which a burst can
+        reach on a slow machine: tried again."""
+        end = time.monotonic() + 30
+        while True:
+            try:
+                return s.connect(None)
+            except ConnectionRefusedError:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.02)
+
     def test_more_connections_than_macos_gives_files(self):
         with more_files():
             s = self.serve("--max-connections", "320", unix=True, files=(256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
-            held = [s.connect(None) for _ in range(300)]
+            held = [self.connected(s) for _ in range(300)]
             for c in held:
                 self.assertEqual(talk(c, "GET", "/health")[0], 200)
 
