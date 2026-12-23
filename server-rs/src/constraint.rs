@@ -93,19 +93,8 @@ impl Vocab {
         {
             return Err("expected ByteLevel tokenizer fitting model vocabulary".into());
         }
-        // Inverse of ByteLevel's bytes_to_unicode. Per-id decode would replace partial UTF-8 with U+FFFD.
-        let mut inverse = [None; 512];
-        let mut extra = 256;
-        for b in 0u8..=255 {
-            let cp = match b {
-                33..=126 | 161..=172 | 174..=255 => b as usize,
-                _ => {
-                    extra += 1;
-                    extra - 1
-                }
-            };
-            inverse[cp] = Some(b);
-        }
+        // by byte: per-id decode would replace partial UTF-8 with U+FFFD
+        let inverse = crate::min_tokens::byte_level();
         let mut bytes = vec![vec![]; size];
         let mut single = [-1; 256];
         let mut buckets = vec![vec![]; 256];

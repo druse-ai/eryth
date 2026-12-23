@@ -12,6 +12,7 @@
 //! <parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`. Parameter values are strings unless the tool's
 //! schema says otherwise, as in llama.cpp's and vLLM's Qwen3-Coder XML parsers.
 
+use crate::min_tokens::MinTokens;
 use crate::{glimmer, py, vision};
 use minijinja::value::{Kwargs, Rest, ValueKind};
 use minijinja::{Environment, Error as MjError, ErrorKind, State, Value as MjValue};
@@ -51,6 +52,8 @@ pub struct ChatFormat {
     env: Environment<'static>,
     raised: Arc<Mutex<Option<String>>>,
     tok: Tokenizer,
+    /// made when the first long text comes
+    min_tokens: OnceLock<MinTokens>,
     special: Map<String, Value>,
     pub gen_config: Map<String, Value>,
     pub stop_ids: Vec<u32>,
@@ -202,7 +205,7 @@ impl ChatFormat {
         stop.sort();
         stop.dedup();
         let im_end = tok.token_to_id("<|im_end|>");
-        Ok(ChatFormat { dialect, env, raised, tok, special, gen_config, stop_ids: stop, im_end })
+        Ok(ChatFormat { dialect, env, raised, tok, min_tokens: OnceLock::new(), special, gen_config, stop_ids: stop, im_end })
     }
 
     /// The chat template with messages, tools, add_generation_prompt, the special tokens and the request's
@@ -242,6 +245,11 @@ impl ChatFormat {
             });
             TemplateError(format!("chat template: {msg}"))
         })
+    }
+
+    /// A number of tokens that `text` has at least.
+    pub fn min_tokens(&self, text: &str) -> usize {
+        self.min_tokens.get_or_init(|| MinTokens::new(&self.tok)).of(text)
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {

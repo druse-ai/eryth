@@ -25,6 +25,15 @@ impl Worker {
 
     /// One chat completion; `stream`: send deltas to a streaming handler as they are generated. `cancel` is set when
     /// the client goes away: the work stops at the next prefill piece or token.
+    fn too_long(&self, tokens: String) -> ReqErr {
+        // llama-server's wording, so clients that detect context overflow there detect it here
+        let message = format!(
+            "the request exceeds the available context size ({tokens} tokens, n_ctx {}), try increasing it",
+            self.ctx
+        );
+        ReqErr { code: 400, message, etype: "exceed_context_size_error" }
+    }
+
     pub(super) fn complete(
         &mut self,
         body: &Map<String, Value>,
@@ -73,6 +82,13 @@ impl Worker {
         };
         let t_render = Instant::now();
         check_gone()?;
+        // a text that is far too long is not tokenized at all; one of up to 4 bytes per token is no trouble either way
+        if text.len() as i64 / 4 >= self.ctx {
+            let n = self.fmt.min_tokens(&text);
+            if n as i64 >= self.ctx {
+                return Err(self.too_long(format!("at least {n}")));
+            }
+        }
         let ids = self.fmt.encode(&text).map_err(ReqErr::internal)?;
         let t_tok = Instant::now();
         check_gone()?;
@@ -86,16 +102,7 @@ impl Worker {
         let input = vision::Prompt::new(ids, images, self.vision.as_ref()).map_err(ReqErr::bad)?;
         let prompt = &input.ids;
         if prompt.len() as i64 >= self.ctx {
-            // llama-server's wording, so clients that detect context overflow there detect it here
-            return Err(ReqErr {
-                code: 400,
-                message: format!(
-                    "the request exceeds the available context size ({} tokens, n_ctx {}), try increasing it",
-                    prompt.len(),
-                    self.ctx
-                ),
-                etype: "exceed_context_size_error",
-            });
+            return Err(self.too_long(prompt.len().to_string()));
         }
         let room = self.ctx - prompt.len() as i64;
         let max_tokens = req_max.map(|m| m.min(room)).unwrap_or(room);

@@ -17,6 +17,7 @@ mod engine;
 mod glimmer;
 mod harness;
 mod loudness;
+mod min_tokens;
 mod py;
 mod report;
 mod report_scrub;

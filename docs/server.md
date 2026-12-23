@@ -64,6 +64,9 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - Bodies over 64 MB get 413. All bodies being read, waiting or worked on share 256 MB; beyond that, and with more
     than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused, or
     than the system's limit of open files has room for, which the server raises as needed and logs if it cannot.
+  - Text that cannot fit the context gets its 400 before it is tokenized once it is clearly too long: for words, from
+    about 50 bytes per token of the context. A shorter one is tokenized first, which takes about 120 times its size in
+    memory (1.5 GB for 12 MB); the server keeps that memory for later requests.
   - `--http-timeout` (60 s) ends a connection that stalls: sending the next part of its body (408; the whole body
     gets ten times as long), or not reading the reply. Waiting for the model is not stalling.
   - `--keep-alive` (300 s) ends a connection that has sent no new request, or not finished a request's headers, in
@@ -148,7 +151,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
   logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 252 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
+  the protocol: 258 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
   actual token state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
   files and options, drafter downloads from a local server, a Glimmer tool-call round trip). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
