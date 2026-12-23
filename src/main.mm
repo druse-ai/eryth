@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
 #ifndef ERYTH_NO_SERVER
   {
     std::string a = argc > 1 ? argv[1] : "help";
-    if (a == "server" || a == "report" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
+    if (a == "server" || a == "report" || a == "pair" || a == "clients" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
       return eryth_server_main(argc, argv);
   }
 #endif

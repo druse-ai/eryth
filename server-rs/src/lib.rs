@@ -13,6 +13,7 @@ mod py;
 mod report;
 mod report_scrub;
 mod report_sweep;
+mod secure;
 mod server;
 mod speech;
 mod vision;
@@ -21,6 +22,7 @@ mod voices;
 use std::ffi::{c_char, c_int, CStr};
 
 pub use report::main as report_main;
+pub use secure::cli::{clients_main, pair_main};
 
 pub fn server_main(argv: &[String], self_is_engine: bool) -> i32 {
     if let Ok(args::Parsed::Run(a)) = args::parse_args(argv) {
@@ -37,6 +39,8 @@ pub const HELP: &str = "\
 The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
 
     eryth server --model DIR [--port 8104 ...]   OpenAI-compatible HTTP server (docs/server.md)
+        [--unix PATH] [--tls]                    chats nobody in between can read (docs/secure-channel.md)
+    eryth pair, eryth clients                    pair a client with `eryth server --tls`; list and revoke them
     eryth serve --model DIR [--ctx auto]         engine JSON-lines protocol on stdin/stdout (docs/protocol.md)
     eryth --model DIR --ids FILE [--gen N]       one-shot generation from token ids
         [--image FILE]...                        the image for each <|image_pad|> in the ids (docs/vision.md)
@@ -52,12 +56,14 @@ The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
     eryth tune --model DIR                       per-chip launch tuning (source checkout: tools/autotune.py)
     eryth --version";
 
-/// Entry point for the commands the engine binary delegates: `server ...`, `report ...`, `--version`/`-V`,
-/// `--help`/`-h`/`help` and no arguments. Returns the exit code.
+/// Entry point for the commands the engine binary delegates: `server ...`, `report ...`, `pair ...`, `clients ...`,
+/// `--version`/`-V`, `--help`/`-h`/`help` and no arguments. Returns the exit code.
 pub fn cli(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("server") => server_main(&args[1..], true),
         Some("report") => report::main(&args[1..], true),
+        Some("pair") => secure::cli::pair_main(&args[1..]),
+        Some("clients") => secure::cli::clients_main(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("eryth {VERSION}");
             0
