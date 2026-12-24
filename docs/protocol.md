@@ -5,10 +5,10 @@ behaves and replies as in v0. `info` says `"protocol": 1` and `"stream": true`.
 
 `eryth serve --model <dir> [--preset NAME] [--ctx N|auto] [--kv 8|16] [--nsg N] [--mtp K] [--mtp-weights FILE|off]
 [--dflash DIR|off] [--fast-accept M] [--exact-plain] [--quiet] [--log-requests|--no-log-requests] [--no-nax]
-[--tune FILE|off] [--dump-dir DIR]` loads the model once and reads commands from stdin, one JSON object per line,
-answering each with one JSON line on stdout (logs go to stderr). The preset (default balanced, see Presets below) loads
-the drafters `eryth drafters` made, if it finds them (docs/design.md, fast exact decoding), unless `--exact-plain`;
-without any it prints one hint line to stderr (`--quiet` silences it).
+[--tune FILE|off] [--dump-dir DIR | --private]` loads the model once and reads commands from stdin, one JSON object per
+line, answering each with one JSON line on stdout (logs go to stderr). The preset (default balanced, see Presets below)
+loads the drafters `eryth drafters` made, if it finds them (docs/design.md, fast exact decoding), unless
+`--exact-plain`; without any it prints one hint line to stderr (`--quiet` silences it).
 
 Status lines on stderr, for a person watching: one when loading starts (with the preset), one when ready (load time,
 preset, bits, context, KV bits, the default drafter), one per `generate` (a counter, the tokens in the state, how many
@@ -32,12 +32,16 @@ engine side around GPU work (command buffer completion), not including the pipe.
 | `generate` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop_ids` (list), optional `spec` (prompt-lookup draft length, 0-3) or `mtp` (MTP drafts per pass, 0-3; needs an MTP head) or `dflash` (DFlash drafts per pass at most: Qwen4 0-7, greedy or constrained; Muse Glimmer 0-15, greedy and sampled; needs the drafter); a request that names none of them gets the defaults in `info` (so `"mtp": 0` asks for plain decoding); optional `draft` (`"none"`: plain; `"preset"`: the default), optional `stream` (bool, see below) | `ids` (generated, the stop id included if hit), `draft` (what drafted: `mtp`, `dflash`, `lookup` or `none`), `finish` (`stop`/`length`), `predicted_n`, `predicted_ms`, `n_tokens`; with drafts also `spec_drafted`, `spec_accepted`, `passes`, `gpu_draft_ms`, `gpu_verify_ms`, `drafted_at`/`accepted_at` (by draft position) |
 | `snapshot` | `name` | saves the live state under `name`: KV of the attention layers up to `n_tokens`, the gated-delta recurrent and conv states, the QSA indexer state, PLE n-gram history, position (and the pending MTP row, the DFlash drafter's KV ring, when loaded). Reply: `n_tokens`, `bytes`; `ok: false` with an error containing "memory" if it does not fit in the snapshot memory budget even after evicting the others |
 | `restore` | `name` | the live state becomes the snapshot (snapshot kept). Reply: `n_tokens` |
-| `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` positions back; else `ok: false` |
+| `truncate` | `n` | `n` is `n_tokens` or a snapshot's position, or (`rewind` > 0) at most `rewind` back from the last position written (drafts too; then `prefill` before `generate`); else `ok: false` |
 | `drop` | `name` | frees a snapshot (`ok: false`, "no such snapshot", if there is none) |
 | `cancel` | | `{"ok": true}`; stops a streaming `generate` (see below), otherwise a no-op |
+| `purge` | | with `--private` only: `reset` that also overwrites the live state's memory (`n_tokens` 0); snapshots stay, `drop` overwrites theirs |
+
+**`--private`** ([secure channel](secure-channel.md)): freed memory is overwritten, `info` says `"purge": true`, and
+`--dump-dir`, `QW_DUMP2` and `QW_DFTRACE` are refused.
 
 **Snapshot sizes and the memory budget.** The replies of `info`, `reset`, `prefill`, `generate`, `snapshot`,
-`restore`, `truncate` and `drop` carry `snapshot_bytes` (`{"name": bytes, ...}`, every snapshot the engine holds
+`restore`, `truncate`, `drop` and `purge` carry `snapshot_bytes` (`{"name": bytes, ...}`, every snapshot the engine holds
 after the command, at its current size) and, when the command evicted any, `evicted` (names). A snapshot grows when
 the live state overwrites positions it still shares (copy-on-write). Before allocating such a copy, or a new
 snapshot, the engine checks the device's allocated bytes plus the new allocation against a budget (the GPU working
@@ -107,20 +111,17 @@ cancel line is then read as an ordinary command and answered `{"ok": true}`, so 
 reply per line it wrote, also when the cancel arrives after generation had already ended. The engine checks with a
 non-blocking `poll` on stdin after each event, so a cancel needs streaming on.
 
-A v0 engine ignores `stream` and replies once; `eryth server` then sends the whole answer as the
-stream's deltas when it arrives.
+A v0 engine ignores `stream` and replies once; `eryth server` then streams the whole answer when it arrives.
 
 One request at a time (the server queues).
 
 ## Serve mode
 
-`build/eryth serve` (options above) implements this protocol: `info`, `reset`, `prefill`, `generate` (streaming or
-not), `snapshot`, `restore`, `truncate`, `drop`, `cancel`, plus a debug `logits` command (`k`, and an optional `dump`:
-a file name under which the raw fp32 next-token row is written inside `--dump-dir`; without that flag, or with a path
+`build/eryth serve` implements the protocol above (v1), plus a debug `logits` command (`k`, and an optional `dump`: a
+file name under which the raw fp32 next-token row is written inside `--dump-dir`; without that flag, or with a path
 instead of a name, it is an error).
 
-- **Ready signal.** Loading and paging in the weights takes ~10-20 s; the first reply comes after that. Send
-  `info` first and wait for it.
+- **Ready signal.** Loading the weights takes ~10-20 s. Send `info` first and wait for its reply.
 - **Live state.**
   - Every generated token is fed, so after `generate` the state holds the stop token too, and the next-token logits
     are kept for the next `generate`.
@@ -128,8 +129,8 @@ instead of a name, it is an error).
   - `generate` with `n_tokens == 0` fails: prefill first.
 - **Sampling.**
   - `temperature` 0 (or absent) is greedy: on-GPU argmax, first maximum, two passes in flight.
-  - Otherwise, on the CPU: temperature, top-k, softmax, top-p, min-p, then a draw from a `seed`-ed mt19937_64.
-    No seed means a random one.
+  - Otherwise, on the CPU: temperature, top-k, softmax, top-p, min-p, then a draw from an mt19937_64 (no `seed`: a
+    random one).
   - Reply speed fields are `predicted_tps` and `prompt_tps`. Times are engine-side wall time (GPU work plus
     encoding), not the pipe.
 - **Snapshots.**
@@ -147,17 +148,16 @@ instead of a name, it is an error).
 - **Test.** `tools/serve_test.py --model M --ids ids.txt` (stdlib only), run through `tools/bench.sh`. It checks:
   - restore gives identical greedy tokens;
   - A+B in one prefill vs A then B: same greedy tokens and next-token logprobs (max diff reported);
-  - copy-on-write survives overwriting positions past a snapshot, for both a longer and a shorter snapshot;
+  - copy-on-write survives overwriting positions past a longer and a shorter snapshot;
   - seeded sampling is reproducible;
-  - stop_ids, and continuing after a stop;
-  - truncate, and drop;
+  - stop_ids, continuing after a stop, truncate and drop;
   - `generate` with `spec: 3` (prompt lookup) gives the plain greedy tokens, stops, and continues exactly;
   - streaming: the events add up to the reply's ids, which equal the non-streamed ones (greedy, `spec`, seeded
     sampling, `stop_ids`), and a cancel leaves exactly the streamed tokens in the live state;
   - with `--mtp-weights`: MTP drafts (`mtp` 1-3) give the plain greedy tokens, also after a restore, a split prefill
     and a stop; seeded MTP sampling is reproducible and follows the model's distribution.
 
-  It also reports, without asserting, the batched prefill against the 8-token path (see "Prefill exactness").
+  It also reports the batched prefill against the 8-token path.
 
 - **`spec`.** `generate` takes an optional `spec` (0-3; verify passes of up to 4 tokens). It applies to greedy and
   constrained requests. Replies add `spec_drafted`, `spec_accepted` and `passes`.
@@ -167,6 +167,5 @@ instead of a name, it is an error).
   so the output follows the model's own distribution. Greedy output is the plain greedy output token for token,
   except with a margin (`settings.lossy`; [correctness](correctness.md#what-exact-means)). With both `spec` and
   `mtp`, `mtp` is used.
-- **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`. Benchmarks use the canonical prompt set
-  (`tools/prompts.py`, `docs/benchmarks.md`).
+- **Prompt ids without mlx-vlm.** `tools/mkids.py` needs only `tokenizers`.
 

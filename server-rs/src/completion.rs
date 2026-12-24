@@ -4,8 +4,36 @@ use super::*;
 impl Worker {
     // ---- one request ----
 
+    /// `complete` with the client's own prompt cache.
+    pub(super) fn complete_for(
+        &mut self,
+        who: Client,
+        body: &Map<String, Value>,
+        cancel: &AtomicBool,
+        stream: Option<StreamCtx>,
+    ) -> Result<Value, ReqErr> {
+        if self.ready {
+            self.serve_client(who)?;
+        }
+        let r = self.complete(body, cancel, stream);
+        self.dirty = true; // not earlier: it may have restarted the engine, and then run on the new one
+        if let Err(e) = self.trim() {
+            log(&format!("dropping a snapshot failed: {}", quiet(&e)));
+        }
+        r
+    }
+
     /// One chat completion; `stream`: send deltas to a streaming handler as they are generated. `cancel` is set when
     /// the client goes away: the work stops at the next prefill piece or token.
+    fn too_long(&self, tokens: String) -> ReqErr {
+        // llama-server's wording, so clients that detect context overflow there detect it here
+        let message = format!(
+            "the request exceeds the available context size ({tokens} tokens, n_ctx {}), try increasing it",
+            self.ctx
+        );
+        ReqErr { code: 400, message, etype: "exceed_context_size_error" }
+    }
+
     pub(super) fn complete(
         &mut self,
         body: &Map<String, Value>,
@@ -13,10 +41,13 @@ impl Worker {
         stream: Option<StreamCtx>,
     ) -> Result<Value, ReqErr> {
         let gone = || cancel.load(Ordering::SeqCst);
+        // between the steps before prefill too: each can take seconds for a large request
+        let check_gone = || if gone() { Err(ReqErr::internal("ClientGone: gone before prefill")) } else { Ok(()) };
         if !self.ready {
             return Err(ReqErr { code: 503, message: "Loading model".into(), etype: "unavailable_error" });
         }
         let t_start = Instant::now();
+        check_gone()?;
         let msgs = match body.get("messages") {
             Some(Value::Array(m)) if !m.is_empty() => m,
             _ => return Err(ReqErr::bad("messages must be a non-empty list")),
@@ -50,8 +81,17 @@ impl Worker {
             _ => text,
         };
         let t_render = Instant::now();
+        check_gone()?;
+        // a text that is far too long is not tokenized at all; one of up to 4 bytes per token is no trouble either way
+        if text.len() as i64 / 4 >= self.ctx {
+            let n = self.fmt.min_tokens(&text);
+            if n as i64 >= self.ctx {
+                return Err(self.too_long(format!("at least {n}")));
+            }
+        }
         let ids = self.fmt.encode(&text).map_err(ReqErr::internal)?;
         let t_tok = Instant::now();
+        check_gone()?;
         let images = match &self.vision {
             Some(c) if !urls.is_empty() => self.images.load(&urls, c, &gone).map_err(ReqErr::bad)?,
             _ => vec![],
@@ -62,16 +102,7 @@ impl Worker {
         let input = vision::Prompt::new(ids, images, self.vision.as_ref()).map_err(ReqErr::bad)?;
         let prompt = &input.ids;
         if prompt.len() as i64 >= self.ctx {
-            // llama-server's wording, so clients that detect context overflow there detect it here
-            return Err(ReqErr {
-                code: 400,
-                message: format!(
-                    "the request exceeds the available context size ({} tokens, n_ctx {}), try increasing it",
-                    prompt.len(),
-                    self.ctx
-                ),
-                etype: "exceed_context_size_error",
-            });
+            return Err(self.too_long(prompt.len().to_string()));
         }
         let room = self.ctx - prompt.len() as i64;
         let max_tokens = req_max.map(|m| m.min(room)).unwrap_or(room);
@@ -140,7 +171,7 @@ impl Worker {
                 Err((EngineErr::Error(msg), false)) => return Err(EngineErr::Error(msg).into()), // the cache is fine
                 Err((EngineErr::Error(msg), true)) => {
                     // e.g. a snapshot the engine no longer has: start clean once
-                    log(&format!("engine error, retrying from an empty state: {msg}"));
+                    log(&format!("engine error, retrying from an empty state: {}", quiet(&msg)));
                     self.cache.clear(Some(&mut self.engine));
                     if attempt == 1 || streamed {
                         return Err(EngineErr::Error(msg).into());
@@ -225,7 +256,8 @@ impl Worker {
             "predicted_n": dn, "predicted_ms": dms,
             "predicted_per_token_ms": per(dn, dms), "predicted_per_second": rate(dn, dms),
             // server-side extras
-            "cache_source": load.source, "cache_ms": round1(load.cache_ms),
+            "cache_source": if private() && load.source.starts_with('c') { "snapshot" } else { &load.source },
+            "cache_ms": round1(load.cache_ms),
             "render_ms": round1((t_render - t_start).as_secs_f64() * 1000.0),
             "tokenize_ms": round1((t_tok - t_render).as_secs_f64() * 1000.0),
             "snapshot_bytes": self.cache.snapshot_bytes(), "wall_ms": round1(wall_ms),

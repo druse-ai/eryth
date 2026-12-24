@@ -93,19 +93,8 @@ impl Vocab {
         {
             return Err("expected ByteLevel tokenizer fitting model vocabulary".into());
         }
-        // Inverse of ByteLevel's bytes_to_unicode. Per-id decode would replace partial UTF-8 with U+FFFD.
-        let mut inverse = [None; 512];
-        let mut extra = 256;
-        for b in 0u8..=255 {
-            let cp = match b {
-                33..=126 | 161..=172 | 174..=255 => b as usize,
-                _ => {
-                    extra += 1;
-                    extra - 1
-                }
-            };
-            inverse[cp] = Some(b);
-        }
+        // by byte: per-id decode would replace partial UTF-8 with U+FFFD
+        let inverse = crate::min_tokens::byte_level();
         let mut bytes = vec![vec![]; size];
         let mut single = [-1; 256];
         let mut buckets = vec![vec![]; 256];
@@ -212,7 +201,7 @@ impl Vocab {
 
     fn encode(&self, raw: &[u8]) -> Vec<i32> {
         if let Ok(text) = std::str::from_utf8(raw) {
-            if let Ok(enc) = self.tokenizer.encode(text, false) {
+            if let Ok(enc) = crate::chat::encode_ids(&self.tokenizer, text) {
                 let ids = enc.get_ids();
                 if ids.iter().all(|&i| self.bytes.get(i as usize).is_some_and(|x| !x.is_empty()))
                     && ids.iter().flat_map(|&i| &self.bytes[i as usize]).eq(raw.iter())
@@ -441,6 +430,12 @@ fn open(model: &str, n: usize, line: &str, prompt_end: i32) -> Result<Decoder, S
     Ok(Decoder::new(v, g, phase, open_schema))
 }
 
+// `eryth serve --private` (src/wipe.h): this library's part of the process, too, overwrites what it frees.
+#[no_mangle]
+extern "C" fn eryth_make_private() {
+    crate::secure::wipe::make_private();
+}
+
 // C ABI for json_constraint.h. C++ owns the handle from create to free, uses it serially,
 // and supplies a full vocabulary row and writable space for up to cap forced ids.
 #[no_mangle]
@@ -454,7 +449,9 @@ unsafe extern "C" fn eryth_json_create(
     match result {
         Ok(d) => Box::into_raw(Box::new(d)),
         Err(e) => {
-            eprintln!("[eryth] response_format: {e}");
+            if !crate::secure::wipe::private() {
+                eprintln!("[eryth] response_format: {e}");
+            }
             std::ptr::null_mut()
         }
     }

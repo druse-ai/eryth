@@ -110,13 +110,14 @@ int main(int argc, char** argv) {
 #ifndef ERYTH_NO_SERVER
   {
     std::string a = argc > 1 ? argv[1] : "help";
-    if (a == "server" || a == "report" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
+    if (a == "server" || a == "report" || a == "pair" || a == "clients" || a == "help" || a == "-h" || a == "--help" || a == "-V" || a == "--version")
       return eryth_server_main(argc, argv);
   }
 #endif
   if (argc == 3 && std::string(argv[1]) == "selftest-json") return selftest_json(argv[2]);
   if (argc > 1 && std::string(argv[1]) == "selftest-spec") return selftest_spec();
   if (argc > 1 && std::string(argv[1]) == "selftest-breeze") return selftest_breeze();
+  if (argc > 2 && std::string(argv[1]) == "selftest-purge") return selftest_purge(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-vision") return selftest_vision(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "selftest-bk8") return selftest_bk8();
   if (argc > 1 && std::string(argv[1]) == "selftest-dist") return selftest_dist();

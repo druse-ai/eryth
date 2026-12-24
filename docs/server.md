@@ -9,7 +9,7 @@ The server runs the same binary's `serve` as its engine process and speaks [the 
 eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx auto] [--kv 8] [--spec N | --mtp K]
              [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--engine CMD] [--stats-log FILE]
              [--cache-generated] [--max-queue N] [--max-connections N] [--http-timeout S] [--keep-alive S]
-             [--log-requests | --no-log-requests]
+             [--log-requests | --no-log-requests] [--unix PATH] [--tls]
 ```
 
 - **Endpoints.**
@@ -57,16 +57,23 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   of strings), `chat_template_kwargs` (an object). `null` means not set: the model's `generation_config.json`
   default, or a random seed. Values the engine's 32-bit numbers cannot hold are clamped, and a `top_p` of 0 means
   greedy. A request the engine still refuses fails alone: the prompt cache stays.
-- **Limits.** There is no authentication: `--host` other than the default 127.0.0.1 lets everyone who reaches the
-  port use the model. One client cannot block the others for long, though:
+- **Limits.** Plain HTTP has no encryption and no authentication: `--host` other than the default 127.0.0.1 lets
+  everyone who reaches the port use the model, and the network read the chats (the server warns). `--unix` and `--tls`
+  close both ([secure channel](secure-channel.md)). Requests are answered one at a time, in the order they came: a
+  client with many or long ones makes the others wait. These limits keep a stalled or broken client from doing so:
   - Bodies over 64 MB get 413. All bodies being read, waiting or worked on share 256 MB; beyond that, and with more
-    than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused.
+    than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused, or
+    than the system's limit of open files has room for, which the server raises as needed and logs if it cannot.
+  - Text that cannot fit the context gets its 400 before it is tokenized once it is clearly too long: for words, from
+    about 50 bytes per token of the context. A shorter one is tokenized first, which takes about 120 times its size in
+    memory (1.5 GB for 12 MB); the server keeps that memory for later requests.
   - `--http-timeout` (60 s) ends a connection that stalls: sending the next part of its body (408; the whole body
     gets ten times as long), or not reading the reply. Waiting for the model is not stalling.
   - `--keep-alive` (300 s) ends a connection that has sent no new request, or not finished a request's headers, in
     that long. Clients that pool connections longer should expect the server to close them.
-  - A client that disconnects, streaming or not, gives its place in the queue back, or stops its request at the next
-    token, or during prefill at the next 8,192 tokens (what is in stays usable for a retry).
+  - A client that disconnects, streaming or not, gives its place in the queue back, or stops its request: at the next
+    token, during prefill at the next 8,192 tokens (what is in stays usable for a retry), and before it at the end of
+    the step it is in (chat template, tokenizer).
 - **Streaming** (`stream: true`). OpenAI's chunk format: a role chunk, `reasoning_content` deltas while the model
   thinks, `content` deltas, each tool call as one `tool_calls` delta once its `</tool_call>` arrived (markup is never
   sent as content), a chunk with `finish_reason`, with `stream_options.include_usage` a chunk with `usage`, then
@@ -78,13 +85,13 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - Text is detokenized incrementally without splitting UTF-8 characters, and held back while it could still
     become a stop string or a tag. The deltas add up to the non-streaming answer. A stop string stops the engine
     early, and a client that stops reading stops generation at the next token with the engine's `cancel`.
-  - With a v0 engine (through `--engine`), `stream: true` still gets a valid event stream, but all deltas arrive
-    together after generation ends (`engine_streamed` false, `ttft_ms` and `stream_per_second` null), and a stop
-    string or a disconnect cannot stop it early.
+  - With a v0 engine (through `--engine`), `stream: true` gets all deltas together after generation ends
+    (`engine_streamed` false, `ttft_ms` and `stream_per_second` null), and a stop string or a disconnect cannot stop
+    it early.
   - The 200 and the event-stream headers go out with the first generated token (or with the final reply), so an
     error before the first token is a plain JSON error with its status; a later one is an `error` event.
-  - One known difference from the non-streaming parse: a malformed tool call after earlier ones were already sent
-    becomes content on its own; the sent calls stay.
+  - One difference from the non-streaming parse: a malformed tool call after earlier ones were sent becomes content
+    on its own; the sent calls stay.
 - **Prompt cache.**
   - The server keeps the token ids of the engine's live state and of the newest K snapshots (`--snapshots`,
     default 4).
@@ -104,27 +111,25 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
     (`snapshot_bytes`) in its replies and may evict snapshots; the server follows those sizes (`--snapshot-gb`
     uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
     request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
-    engine that does not, the size at snapshot time is used.
+    engine that does not, the size at snapshot time is used. In secure mode `--snapshot-gb` is for all clients together:
+    the one just served gives up its own older snapshots first, then the longest idle one does.
 - **Images.** `image_url` content parts with `data:` URLs (PNG, JPEG, WebP, GIF); the server never fetches a URL.
   Limits, resizing and the timing fields: [vision](vision.md), [Muse Glimmer](glimmer-vision.md).
 - **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|fast-lossy|max-context|exact|none`,
   default balanced; [presets](presets.md)) loads the drafters `eryth drafters --model DIR` made, and every request
   drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding); Muse Glimmer drafts
   both with DFlash 2 and prompt lookup ([Glimmer drafting](muse-glimmer-dflash.md)). Greedy replies are the plain
-  greedy replies (Glimmer's default on M5 checks them against the reference instead), except where a relaxed
-  acceptance margin applies: `fast-lossy` at 4 bits with the MTP head (at 8 bits, with DFlash, without a drafter or on an
-  M5 without tensor ops it is `balanced`), or `--fast-accept M` above 0 where something drafts. Those are lossy
-  (`settings.lossy` in `/props`, LOSSY in the engine ready line), and their drafts depend on neither timing nor cache
-  history ([presets](presets.md)); sampled ones follow the model's distribution (a `seed` gives other tokens than
-  without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted a reply, and
-  `draft_n` / `draft_n_accepted` how many draft tokens there were and how many were kept.
-- **`--fast-accept M`** passes the relaxed acceptance margin to the engine (a finite number >= 0; above 0, lossy where
-  something drafts).
+  greedy replies (Glimmer's default on M5 checks them against the reference instead), except with a relaxed acceptance
+  margin: `fast-lossy` where it sets one ([rules](presets.md#rules)), or `--fast-accept M` (finite, >= 0) above 0
+  where something drafts. Those are lossy (`settings.lossy` in `/props`, LOSSY in the engine ready line), but depend on
+  neither timing nor cache history. Sampled replies follow the model's distribution (a `seed` gives other tokens than
+  without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted a reply,
+  and `draft_n` / `draft_n_accepted` how many draft tokens there were and how many were kept.
 - **Draft flags** replace the preset's choice for every request: `--mtp K` (1-3; the preset finds the head, or
   `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly
   (Qwen4; Muse Glimmer's prompt lookup is part of its DFlash drafting, and it refuses both). The two are exclusive.
-  `--mtp K` without an MTP head is an error at startup. The engine gets `--mtp K` too, so `settings` in `/props`
-  describes the drafts requests get: `fast-lossy` with a chain length it was not timed with is not lossy.
+  `--mtp K` without an MTP head is an error at startup. `settings` in `/props` describes the drafts
+  requests get: `fast-lossy` sets no margin for a chain length it was not timed with.
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed). One that does not come up again is tried again after 1 s, 2 s and so on up to every
   minute; until then requests get 503.
@@ -133,10 +138,10 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
 - **Status lines.** For a person watching, the server writes one short line per event to stderr: the engine ready
-  (load time, model, preset, bits, context, KV bits, the default drafter, LOSSY and the margin when lossy), each request done (a counter, prompt tokens and how many came
-  from the cache, prefill and decode speed, the drafter's acceptance rate when it drafted, the finish reason or
-  `client gone` / `client not reading`, wall time), a client that leaves while queued or during prefill, and
-  requests refused or failed. The numbers are the reply's `usage` and `timings`.
+  (load time, model, preset, bits, context, KV bits, the default drafter, LOSSY and the margin if lossy), each
+  request done (a counter, prompt tokens and how many came from the cache, prefill and decode speed, the drafter's
+  acceptance rate, the finish reason or `client gone` / `client not reading`, wall time), a client that leaves while
+  queued or during prefill, and requests refused or failed. The numbers are the reply's `usage` and `timings`.
 
   ```
   [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit (balanced) 4-bit · ctx 240640 · kv 16 · mtp2
@@ -145,17 +150,17 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   [20:51:12] refused 400: temperature must be at least 0, got -1.0
   ```
 
-  On when stderr is a terminal, off otherwise; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1` /
-  `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
-  logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
+  On when stderr is a terminal, off otherwise; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1|0`. When off,
+  the engine's start (`engine ready: {info}`), engine crashes and failed requests are still logged. The server's engine
+  gets `ERYTH_LOG=0`.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 145 tests (template, parsing, cache hits and fallbacks checked against the engine's actual token
-  state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
+  the protocol: 277 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
+  actual token state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
   files and options, drafter downloads from a local server, a Glimmer tool-call round trip). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
-  `tests/ref.json` and `tests/ref_glimmer.json` hold the transformers renderings and token ids the template tests
-  compare against (`tests/make_ref.py` makes them).
+  `tests/make_ref.py` makes `tests/ref.json` and `tests/ref_glimmer.json`, the transformers renderings and token ids
+  the template tests compare against.
 
-The `eryth` binary with the server is 4.9 MB stripped (`ERYTH_STRIP=1 ./build.sh`; about 7 MB unstripped); the
-server is built with opt-level "s". The wheel is 1.9 MB.
+The `eryth` binary with the server is 9.2 MB stripped (`ERYTH_STRIP=1 ./build.sh`; 12.5 MB unstripped); the
+server is built with opt-level "s". The wheel is 3.8 MB.

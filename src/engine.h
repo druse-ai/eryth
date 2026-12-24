@@ -5,6 +5,7 @@
 #include "json.h"
 #include "shape.h"
 #include "vision.h"
+#include "wipe.h"
 #include <memory>
 #include "store.h"
 
@@ -87,7 +88,11 @@ struct Engine {
   int decode_tg(const std::string& name) const;
   id<MTLComputePipelineState> make_pso(id<MTLFunction> f, const std::string& name, NSError** err);
   id<MTLComputePipelineState> pso(const std::string& name);
-  id<MTLBuffer> mk(size_t bytes, bool shared = false);
+  id<MTLBuffer> raw(size_t bytes, bool shared = false);
+  id<MTLBuffer> mk(size_t bytes, bool shared = false) { id<MTLBuffer> b = raw(bytes, shared); wiper.hold(b); return b; }
+  // Buffers from mk() are scratch and state that purge() may overwrite; what holds weights comes from raw(), and so does
+  // what is let go earlier than the engine, which is shredded then.
+  Wiper wiper;
   // Wait for a command buffer and stop the engine if the GPU did not complete it: state it was mutating (KV, delta
   // states, snapshot copies) is then unknown, so nothing may be published from it. The server restarts the engine.
   static void wait_ok(id<MTLCommandBuffer> cb, const char* what);
@@ -241,8 +246,13 @@ struct Engine {
   void restore_meta(const Snap& x);
   Snap* find_snap(const std::string& name);
   void drop_snap(const std::string& name) {
-    for (size_t i = 0; i < snaps.size(); ++i) if (snaps[i].name == name) { snaps.erase(snaps.begin() + i); return; }
+    for (size_t i = 0; i < snaps.size(); ++i) if (snaps[i].name == name) { erase_snap(i); return; }
   }
+  void erase_snap(size_t i) {
+    Wiper::shred(queue, {snaps[i].rec, snaps[i].kv});
+    snaps.erase(snaps.begin() + i);
+  }
+  void purge();  // reset(), and in a private process overwrite what the live state was; snapshots stay
   // the snapshot's size in bytes, or 0 if it does not fit in the memory budget even after evicting all others
   size_t take_snapshot(const std::string& name);
   void restore_snapshot(Snap& x0);

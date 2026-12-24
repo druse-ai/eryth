@@ -18,7 +18,7 @@ bool Engine::evict_lru(const Snap* keep) {
   if (vi < 0) return false;
   fprintf(stderr, "[eryth] evicting snapshot %s (%zu bytes): GPU memory budget\n", snaps[vi].name.c_str(), snap_bytes(snaps[vi]));
   evicted.push_back(snaps[vi].name);
-  snaps.erase(snaps.begin() + vi);
+  erase_snap(vi);
   return true;
 }
 
@@ -97,7 +97,7 @@ void Engine::kv_release(int q, const Snap* except) {
     if (&y == except || y.s <= f) continue;
     if (!cb) { cb = [queue commandBuffer]; bl = [cb blitCommandEncoder]; }
     int L = y.n - f, B = y.n / S.CR - f / S.CR;
-    id<MTLBuffer> nb = mk((size_t)natt * kv_layer_bytes(L, B));
+    id<MTLBuffer> nb = raw((size_t)natt * kv_layer_bytes(L, B));
     KVV live{nil, 0, 0}, old{y.kv, y.s, y.n}, nw{nb, f, y.n};
     kv_copy(bl, live, nw, f, y.s, f / S.CR, y.s / S.CR);
     if (y.kv) kv_copy(bl, old, nw, y.s, y.n, y.s / S.CR, y.n / S.CR);
@@ -106,7 +106,19 @@ void Engine::kv_release(int q, const Snap* except) {
   if (!cb) return;
   [bl endEncoding]; [cb commit];
   wait_ok(cb, "snapshot copy-on-write");
-  for (auto& u : upd) { u.y->kv = u.kv; u.y->s = u.s; }
+  std::vector<id<MTLBuffer>> old;
+  for (auto& u : upd) { old.push_back(u.y->kv); u.y->kv = u.kv; u.y->s = u.s; }
+  Wiper::shred(queue, old);
+}
+
+void Engine::purge() {
+  kv_release(0);  // snapshots that share the live KV get their own copy of it first
+  wiper.wipe(queue);
+  reset();
+  std::vector<int>().swap(live_toks);  // freed, not only empty: overwritten (wipe.h)
+  std::vector<float>().swap(nextlog);
+  std::vector<ImgSpan>().swap(live_imgs);
+  std::vector<uint8_t>().swap(arena);
 }
 
 void Engine::flush_commit() {
@@ -158,7 +170,7 @@ size_t Engine::take_snapshot(const std::string& name) {
   const size_t need = rec_bytes(dfs) + nextlog.size() * 4 + live_toks.size() * 4;
   while (!fits(need)) if (!evict_lru(nullptr)) return 0;
   Snap s = snap_meta(name);
-  s.rec = mk(rec_bytes(s.df_slots));
+  s.rec = raw(rec_bytes(s.df_slots));
   id<MTLCommandBuffer> cb = [queue commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   rec_copy(bl, s.rec, true, s.df_slots);
@@ -179,6 +191,7 @@ void Engine::restore_snapshot(Snap& x0) {
   if (x.kv) kv_copy(bl, KVV{x.kv, x.s, x.n}, KVV{nil, 0, 0}, x.s, x.n, x.s / S.CR, x.n / S.CR);
   [bl endEncoding]; [cb commit];
   wait_ok(cb, "restore");
+  Wiper::shred(queue, {x.kv});
   x.kv = nil; x.s = x.n;  // live now holds all of it
   restore_meta(x);
   set_positions();

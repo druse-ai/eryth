@@ -107,6 +107,7 @@ diverges early when the first token is a near-tie, but stays on topic.
 | CLI limits, logit dumps, `--tf`, presets, `selftest-bk8`, `-spec`, `-dist`, `-snap`, `-nan`, `-presets` | `tools/cli_check.sh MODEL IDS` |
 | server on the real engine | `tools/stream_check.py`, `server/smoke.py`, `server/chat_check.py --stream` |
 | server on a mock engine, no GPU | `server/setup.sh` |
+| nothing of a chat left in memory after a purge (random weights) | `tools/purge_check.sh` |
 | images: pixels, tower, positions, caching, drafters | [vision](vision.md#checks) |
 | tokens vs mlx-vlm, teacher-forced | `tools/check.sh LABEL MODEL IDS GEN` |
 | full-vocabulary KL vs a reference | `build/eryth --tf IDS --tf-out FILE`, then `tools/fvk_kl.py` |

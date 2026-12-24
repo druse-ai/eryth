@@ -24,14 +24,15 @@ run after [a conversion](glimmer-convert.md).
   or sampled generate, streaming and cancel, snapshots, restore and truncate (the server's prompt cache), and logits.
   A snapshot copies the global layers' KV up to its length and the local rings (and the drafter's ring). `truncate`
   also rewinds up to 2,048 positions (`info` `rewind`: the local ring is window plus one chunk), so the server reuses
-  a cached prompt that the new one leaves near its end (a review's critic and judge). It has no
+  a cached prompt that the new one leaves near its end (a review's critic and judge). Rewinding into overwritten
+  rows is refused, also after a restore (`tools/glimmer_rewind_check.py`). It has no
   presets: `info` reports preset `none`. Greedy and sampled generates draft with DFlash 2 and prompt lookup (below)
   when the drafter is found beside the model (`<model>-assistant`, or the same repo in the Hugging Face cache), where
   `eryth drafters --model DIR` downloads it (pinned revision, SHA-256 checked), or given with `--dflash DIR`;
   `--dflash off` or `--exact-plain` turns drafting off, and `"dflash": 0` or `"draft": "none"` in a request. On M5 and
   later drafted output is checked against the reference, not bit-identical to plain greedy, and `info.settings.exact`
   is false; `--fast-verify 0` makes it bit-identical. `spec` and `mtp` above 0 are refused. `tools/serve_test.py
-  --no-spec --dflash DIR` passes on it, with and without `--engine-args "--fast-verify 0"`.
+  --no-spec --dflash DIR` passes on it (on M5 with `--engine-args "--fast-verify 0"`).
 
 ## Chat format
 

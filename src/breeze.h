@@ -66,6 +66,9 @@ std::string breeze_shape(const std::string& dir, BShape& s);  // "" or error rea
 bool is_breeze(const std::string& dir);                       // config.json model_type == "breeze_tts"
 int breeze_main(int argc, char** argv);
 int selftest_breeze();
+// "" or why a segment does not fit: the text encoder takes max_te tokens per text; the voice prefix, the longer of
+// the two prompts and max_tokens share max_ctx positions
+std::string breeze_fit(int cond, int uncond, int ref_text, int prefix, int max_tokens, int max_te, int max_ctx);
 
 // MXFP8 weight matrix: packed E4M3FN bytes [rows, K/4] uint32 + E8M0 scales [rows, K/32] uint8
 struct BMat {
@@ -336,6 +339,10 @@ struct Breeze {
   std::vector<int32_t> encode_mimi_ref(const std::vector<float>& pcm_24k);
   const VoicePrefix* get_or_build_prefix(const std::string& key, const std::vector<int>& ref_text_ids,
                                          const std::vector<float>& ref_pcm, bool* cache_hit);
+  long long ref_frames(size_t n_samples) const;      // of a reference clip, without encoding it
+  std::string prefix_key(const BreezeReq& r) const;  // the voice cache's key for this request
+  // "" or why the engine cannot run r with a reference clip of that many samples (breeze_fit on its lengths)
+  std::string too_long(const BreezeReq& r, size_t ref_samples) const;
   void codec_streaming_step(const int32_t* codes_t16, int n_frames, std::vector<float>& out_pcm);
   BreezeStats generate(const BreezeReq& req,
                        const std::function<bool(const float*, int, int)>& on_chunk,
