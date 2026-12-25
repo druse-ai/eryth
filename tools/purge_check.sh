@@ -16,6 +16,8 @@ for m in qwen4 glimmer; do python3 tools/synthetic_model.py "$m" "$tmp/$m"; done
 run "$tmp/qwen4"
 run "$tmp/qwen4" --kv 8 --dflash "$tmp/qwen4/dflash"
 QW_FASTVP=1 run "$tmp/qwen4" --dflash "$tmp/qwen4/dflash"  # drafts checked by the batched pass and head
+# with a margin the drafts decide the tokens: a snapshot kept through a purge must still hold the drafter's context
+run "$tmp/qwen4" --dflash "$tmp/qwen4/dflash" --fast-accept 2
 run "$tmp/glimmer"
 run "$tmp/glimmer" --dflash "$tmp/glimmer/dflash"
 # a server that is killed while the engine streams: the engine stops by itself and purges on its way out, instead of

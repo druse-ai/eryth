@@ -101,6 +101,7 @@ def main():
     ap.add_argument("--ctx", default="auto")
     ap.add_argument("--kv", type=int, default=16)
     ap.add_argument("--preset", default="balanced")
+    ap.add_argument("--fast-accept", type=float)  # the relaxed acceptance margin; None: the preset's
     ap.add_argument("--private", action="store_true")
     a, _ = ap.parse_known_args()
     a.ctx = 1048576 if a.ctx == "auto" else int(a.ctx)
@@ -206,8 +207,10 @@ def main():
                 if not no_stream:
                     r.update(protocol=1, stream=True)
                 if os.environ.get("MOCK_PRESETS", "0") != "0":
+                    acc = a.fast_accept if a.fast_accept is not None else 2 if a.preset == "fast-lossy" else 0
                     r.update(preset=a.preset, mtp=os.environ["MOCK_PRESETS"] == "1", dflash=False,
-                             settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1, "exact": a.kv == 16})
+                             settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1,
+                                       "fast_accept": acc, "lossy": acc > 0, "exact": a.kv == 16 and acc == 0})
                 r["vision"] = vision
                 if a.private and os.environ.get("MOCK_NO_PURGE") != "1":
                     r["purge"] = True

@@ -18,7 +18,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - `GET /props`: `preset`, `settings` ([fields](protocol.md#presets)), `default_generation_settings.n_ctx` and
     `draft_default` (`"preset"`, or the `--spec` / `--mtp` values).
   - `GET /report`: [`eryth report`](report.md) without the sweep, plus the preset and settings this server runs.
-    One at a time: a request that comes while a report is being made gets 503.
+    One at a time: a request while a report is being made gets 503.
   - `GET /health` answers 503 until the engine's first `info` reply, then 200 with the cache totals.
   - Generation requests run one at a time, in arrival order, on one worker thread that owns the engine.
 - **Prompt.** The model's own `chat_template.jinja` is rendered the way transformers' `apply_chat_template` does it:
@@ -85,48 +85,52 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - Text is detokenized incrementally without splitting UTF-8 characters, and held back while it could still
     become a stop string or a tag. The deltas add up to the non-streaming answer. A stop string stops the engine
     early, and a client that stops reading stops generation at the next token with the engine's `cancel`.
-  - With a v0 engine (through `--engine`), `stream: true` still gets a valid event stream, but all deltas arrive
-    together after generation ends (`engine_streamed` false, `ttft_ms` and `stream_per_second` null), and a stop
-    string or a disconnect cannot stop it early.
+  - With a v0 engine (through `--engine`), `stream: true` gets all deltas together after generation ends
+    (`engine_streamed` false, `ttft_ms` and `stream_per_second` null), and a stop string or a disconnect cannot stop
+    it early.
   - The 200 and the event-stream headers go out with the first generated token (or with the final reply), so an
     error before the first token is a plain JSON error with its status; a later one is an `error` event.
-  - One known difference from the non-streaming parse: a malformed tool call after earlier ones were already sent
-    becomes content on its own; the sent calls stay.
+  - One difference from the non-streaming parse: a malformed tool call after earlier ones were sent becomes content
+    on its own; the sent calls stay.
 - **Prompt cache.**
   - The server keeps the token ids of the engine's live state and of the newest K snapshots (`--snapshots`,
     default 4).
-  - For each request it uses the longest of those that is a prefix of the new prompt, restoring a snapshot if
-    that is the one, and prefills only the rest. Then it snapshots the end of the prompt.
+  - Each request uses the longest of those that is a prefix of its prompt (a snapshot is restored) and prefills only
+    the rest. Then the server snapshots the end of the prompt.
   - An engine whose `info` has `rewind` > 0 (Muse Glimmer) also reuses one that the prompt leaves at most that many
     tokens before its end: restore, `truncate` to the shared prefix, prefill the rest (at least one token).
   - Exact by default: a cached state gives the same logits as a fresh engine prefilling the whole prompt. Every
     prefill uses the engine's batched path (`"path": "batched"`, which gives the same result however the prompt is
     split; the short-prompt 8-token path does not), and a state holding generated tokens is never reused, because
     decoding and prefilling the same tokens use different arithmetic. So the next turn restores the snapshot of the
-    previous prompt and prefills the reply along with the new messages.
+    previous prompt and prefills the reply with the new messages.
   - `--cache-generated` reuses the live state with the reply's generated tokens when the next prompt extends it
-    (Qwen4 writes its replies in the template's own layout, so it usually does): fewer tokens to prefill per agent
-    turn, but not exact; answers can differ from a fresh engine's.
-  - Snapshot memory: an engine that manages a snapshot budget reports every snapshot's current size
-    (`snapshot_bytes`) in its replies and may evict snapshots; the server follows those sizes (`--snapshot-gb`
-    uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
-    request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
-    engine that does not, the size at snapshot time is used. In secure mode `--snapshot-gb` is for all clients together:
-    the one just served gives up its own older snapshots first, then the longest idle one does.
+    (Qwen4 writes its replies in the template's layout, so it usually does): less to prefill per agent turn, but not
+    exact; answers can differ from a fresh engine's.
+  - Snapshot memory: an engine with a snapshot budget reports every snapshot's current size (`snapshot_bytes`) in its
+    replies and may evict some; the server follows those sizes (`--snapshot-gb` uses them) and forgets evicted ones.
+    A snapshot the engine cannot fit leaves that prompt uncached and the request goes on. The bundled engine reports
+    sizes and evicts by its GPU memory budget (docs/protocol.md); with an engine that does not, the size at snapshot
+    time is used. In secure mode `--snapshot-gb` is for all clients together: the one just served gives up its older
+    snapshots first, then the longest idle one does.
 - **Images.** `image_url` content parts with `data:` URLs (PNG, JPEG, WebP, GIF); the server never fetches a URL.
   Limits, resizing and the timing fields: [vision](vision.md), [Muse Glimmer](glimmer-vision.md).
-- **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|max-context|exact|none`,
+- **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|fast-lossy|max-context|exact|none`,
   default balanced; [presets](presets.md)) loads the drafters `eryth drafters --model DIR` made, and every request
   drafts with them: MTP or DFlash for greedy requests, MTP for sampled ones (fast exact decoding); Muse Glimmer drafts
   both with DFlash 2 and prompt lookup ([Glimmer drafting](muse-glimmer-dflash.md)). Greedy replies are the plain
-  greedy replies (Glimmer's default on M5 checks them against the reference instead), sampled ones follow the model's
-  distribution (a `seed` gives other tokens than without drafts). `--exact-plain` (or `--preset exact`) turns drafting
-  off. `timings.draft` says what drafted a reply, and `draft_n` / `draft_n_accepted` how many draft tokens there were
-  and how many were kept.
+  greedy replies (Glimmer's default on M5 checks them against the reference instead), except with a relaxed acceptance
+  margin: `fast-lossy` where it sets one ([rules](presets.md#rules)), or `--fast-accept M` (finite, >= 0) above 0
+  where something drafts. Those are lossy (`settings.lossy` in `/props`, LOSSY in the engine ready line). They depend on
+  neither timing nor cache history, except with `--cache-generated` or `QW_DFADAPT=1`
+  ([correctness](correctness.md#what-exact-means)). Sampled replies follow the model's distribution (a `seed` gives
+  other tokens than without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says
+  what drafted a reply, `draft_n` / `draft_n_accepted` how many tokens were drafted and kept.
 - **Draft flags** replace the preset's choice for every request: `--mtp K` (1-3; the preset finds the head, or
   `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly
   (Qwen4; Muse Glimmer's prompt lookup is part of its DFlash drafting, and it refuses both). The two are exclusive.
-  `--mtp K` without an MTP head is an error at startup.
+  `--mtp K` without an MTP head is an error at startup. `settings` in `/props` describes the drafts
+  requests get: `fast-lossy` sets no margin for a chain length it was not timed with.
 - **Engine crashes.** A dead engine is restarted and the request retried once from an empty cache (not when tokens
   were already streamed). One that does not come up again is tried again after 1 s, 2 s and so on up to every
   minute; until then requests get 503.
@@ -134,11 +138,11 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - `prompt_n` (the tokens actually prefilled), `prompt_ms`, `predicted_n`, `predicted_ms` and `cache_n`;
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
-- **Status lines.** For a person watching, the server writes one short line per event to stderr: the engine ready
-  (load time, model, preset, bits, context, KV bits, the default drafter), each request done (a counter, prompt tokens and how many came
-  from the cache, prefill and decode speed, the drafter's acceptance rate when it drafted, the finish reason or
-  `client gone` / `client not reading`, wall time), a client that leaves while queued or during prefill, and
-  requests refused or failed. The numbers are the reply's `usage` and `timings`.
+- **Status lines.** For a person watching, the server writes one line per event to stderr: the engine ready
+  (load time, model, preset, bits, context, KV bits, the default drafter, LOSSY and the margin if lossy), each
+  request done (a counter, prompt tokens and how many came from the cache, prefill and decode speed, the drafter's
+  acceptance rate, the finish reason or `client gone` / `client not reading`, wall time), a client that leaves while
+  queued or during prefill, and requests refused or failed. The numbers are the reply's `usage` and `timings`.
 
   ```
   [20:51:02] engine ready in 14.2 s: mlx-community/Qwen4-35B-A3B-4bit (balanced) 4-bit · ctx 240640 · kv 16 · mtp2
@@ -147,17 +151,17 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   [20:51:12] refused 400: temperature must be at least 0, got -1.0
   ```
 
-  On when stderr is a terminal, off otherwise; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1` /
-  `ERYTH_LOG=0`. When off, the engine's start (`engine ready: {info}`), engine crashes and failed requests are still
-  logged. The engine the server runs gets `ERYTH_LOG=0`, since its own lines would repeat the server's.
+  On when stderr is a terminal, off otherwise; `--log-requests` / `--no-log-requests` decide, else `ERYTH_LOG=1|0`. When off,
+  the engine's start (`engine ready: {info}`), engine crashes and failed requests are still logged. The server's engine
+  gets `ERYTH_LOG=0`.
 - **Tests.** `server/setup.sh` runs them on any Mac, with no GPU, against `mock_engine.py`, a fake engine that speaks
-  the protocol: 258 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
+  the protocol: 277 tests (template, parsing, secure mode, cache hits and fallbacks checked against the engine's
   actual token state, context overflow, crash and restart, streaming, disconnects, stalled and greedy clients, malformed model
   files and options, drafter downloads from a local server, a Glimmer tool-call round trip). They drive `build/eryth` as a black box
   (`ERYTH_BIN=<binary>` for another one; `tests/backend.py`): the HTTP API, the formatting through
   `eryth server --harness` and the server's internals through `--test-hooks`, both for the tests only.
-  `tests/ref.json` and `tests/ref_glimmer.json` hold the transformers renderings and token ids the template tests
-  compare against (`tests/make_ref.py` makes them).
+  `tests/make_ref.py` makes `tests/ref.json` and `tests/ref_glimmer.json`, the transformers renderings and token ids
+  the template tests compare against.
 
-The `eryth` binary with the server is 9.1 MB stripped (`ERYTH_STRIP=1 ./build.sh`; 12.4 MB unstripped); the
+The `eryth` binary with the server is 9.2 MB stripped (`ERYTH_STRIP=1 ./build.sh`; 12.5 MB unstripped); the
 server is built with opt-level "s". The wheel is 3.8 MB.

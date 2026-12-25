@@ -324,6 +324,22 @@ void Engine::encode_prefill_mtp(int C, int pos0, int next_tok) {
   block_p(mtpL, -1, rows, pos0, np0);
 }
 
+void Engine::mtp_flush_batched(int tok, int pos) {
+  if (mtp_pend == 0) return;
+  ensure_pbuf();
+  id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+  pcb = cb;
+  enc = prefill_enc(cb, true);
+  [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
+  copy_buf(hkeep, 0, pH, 0, S.HCD * 2);
+  encode_prefill_mtp(1, pos, tok);
+  [enc endEncoding];
+  cenc = false;
+  [cb commit];
+  wait_ok(cb, "mtp");
+  mtp_pend = 0;
+}
+
 int Engine::prefill_batched(const std::vector<int>& toks, int pos0) {
   ensure_pbuf();
   int n = (int)toks.size();
@@ -370,8 +386,10 @@ int Engine::prefill_(const std::vector<int>& toks, int pos0, bool write_logits) 
     }
   } dump_out{this};
   if (toks.empty()) return 0;
-  if (has_mtp) mtp_flush_pending(toks[0], pos0 - 1);
-  if (batched && !dump_layers && probe_layer < 0) {
+  if (dump_layers || probe_layer >= 0) batched = false;
+  if (has_mtp && batched && margin_mtp) mtp_flush_batched(toks[0], pos0 - 1);
+  else if (has_mtp) mtp_flush_pending(toks[0], pos0 - 1);
+  if (batched) {
     int r = prefill_batched(toks, pos0);
     if (has_mtp) mtp_pend = 1;
     return r;

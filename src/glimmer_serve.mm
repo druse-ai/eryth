@@ -63,6 +63,7 @@ int glimmer_serve_main(int argc, char** argv) {
     else if (a == "--kv") { if (nx() != "16") die("Muse Glimmer keeps its KV in bf16: --kv 16"); }
     else if (a == "--exact-plain" || a == "--no-fast-exact") plain = true;  // no drafter
     else if (a == "--dflash") dfdir = nx();
+    else if (a == "--mtp") die("Muse Glimmer has no MTP head: drop --mtp");
     else if (a == "--fast-verify") fastv = atoi(nx().c_str()) > 0;  // 0: verify bit-identical to plain decode (M5)
     else if (a == "--pld") pld = atoi(nx().c_str());                  // prompt lookup N-gram length in DFlash rounds (default 3; 0: off)
     else if (a == "--quiet") quiet = true;

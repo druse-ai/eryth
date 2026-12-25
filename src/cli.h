@@ -174,3 +174,4 @@ int selftest_dist();
 int selftest_store(const std::string& path);
 int selftest_nan(const char* file);
 int selftest_bk8();
+int selftest_snap();

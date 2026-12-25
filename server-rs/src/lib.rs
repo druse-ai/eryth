@@ -58,7 +58,9 @@ The `eryth` command (druse.ai, https://github.com/druse-ai/eryth).
     eryth serve --model DIR [--ctx auto]         engine JSON-lines protocol on stdin/stdout (docs/protocol.md)
     eryth --model DIR --ids FILE [--gen N]       one-shot generation from token ids
         [--image FILE]...                        the image for each <|image_pad|> in the ids (docs/vision.md)
-        [--preset balanced]                      or fastest, max-context, exact; each sets context, KV cache, drafts
+        [--preset balanced]                      or fastest, fast-lossy, max-context, exact; each sets context,
+                                                 KV cache, drafts. fast-lossy is LOSSY at 4 bits with the MTP
+                                                 head, and balanced elsewhere
         [--exact-plain]                          no drafting (default: fast exact decoding with the drafter
                                                  weights found, same tokens as plain greedy decoding)
     eryth presets [--model DIR]                  what each preset means on this Mac, and why
@@ -96,4 +98,24 @@ pub unsafe extern "C" fn eryth_server_main(argc: c_int, argv: *const *const c_ch
     let args: Vec<String> =
         (1..argc as isize).map(|i| CStr::from_ptr(*argv.offset(i)).to_string_lossy().into_owned()).collect();
     cli(&args)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::args::{parse_args, Parsed, USAGE};
+
+    #[test]
+    fn presets_include_the_lossy_one() {
+        let argv = |p: &str| ["--model", "m", "--preset", p].map(String::from).to_vec();
+        match parse_args(&argv("fast-lossy")) {
+            Ok(Parsed::Run(a)) => assert_eq!(a.preset.as_deref(), Some("fast-lossy")),
+            _ => panic!("--preset fast-lossy refused"),
+        }
+        assert!(matches!(parse_args(&argv("turbo")), Err(e) if e.contains("fast-lossy")));
+        // the usage names it and says when it is lossy and when not; it is never the default
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let when = "fast-lossy is LOSSY at 4 bits with the MTP head, and balanced elsewhere";
+        assert!(flat(USAGE).contains(when) && flat(crate::HELP).contains(when));
+        assert!(USAGE.contains("default: the engine's, balanced"));
+    }
 }

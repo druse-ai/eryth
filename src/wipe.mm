@@ -319,14 +319,40 @@ int selftest_purge(int argc, char** argv) {
   if (info.flag("mtp")) drafters.insert(drafters.end(), {"\"mtp\": 2", "\"mtp\": 2, " + hot});
   if (info.flag("dflash")) drafters.push_back("\"dflash\": 4");
   if (info.flag("dflash") && glimmer) drafters.push_back("\"dflash\": 4, " + hot);
+  auto reply = [&](const Masked& m, const std::string& how) {
+    named("restore", "a");
+    prefill(m);
+    return generate(how);
+  };
+  // With a margin, a kept snapshot that lost the DFlash drafter's context gives other tokens, but only where the margin
+  // keeps a draft that is not the top token: there the reply is not the plain greedy one. Even then a reply can stay as
+  // it was, so the drafters answer several such prompts.
+  std::vector<Masked> asked = {q};
+  const JV* settings = info.field("settings");
+  const JV* margin = settings ? settings->get("fast_accept") : nullptr;
+  if (!glimmer && (!margin || margin->t != JV::NUM)) die("selftest-purge: info does not say whether a margin is set");
+  if (margin && margin->n > 0 && info.flag("dflash")) {
+    const size_t want = 4;
+    const int most = 16;
+    int n = 0;
+    asked.clear();
+    while (asked.size() < want && n < most) {
+      const Masked m = n++ ? prompt(90) : q;
+      if (reply(m, "\"dflash\": 4") != reply(m, "\"draft\": \"none\"")) asked.push_back(m);
+    }
+    dprintf(report, "     the margin decides a token of the DFlash reply to %zu of %d prompts\n", asked.size(), n);
+    check("the margin decides tokens", asked.size() == want);
+  }
   auto drafts = [&](bool say) {
     std::vector<int> all;
     for (const std::string& how : drafters) {
-      named("restore", "a");
-      prefill(q);
-      const std::vector<int> v = generate(how);
-      all.insert(all.end(), v.begin(), v.end());
-      if (say) check(("drafts with " + how.substr(0, how.find(':') + 3)).c_str(), drafted > 0);
+      bool ok = !asked.empty();
+      for (const Masked& m : asked) {
+        const std::vector<int> v = reply(m, how);
+        all.insert(all.end(), v.begin(), v.end());
+        ok = ok && drafted > 0;
+      }
+      if (say) check(("drafts with " + how.substr(0, how.find(':') + 3)).c_str(), ok);
     }
     return all;
   };

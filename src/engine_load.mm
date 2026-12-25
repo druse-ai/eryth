@@ -451,7 +451,7 @@ void Engine::reset() {
   memset(dconv.contents, 0, dconv.length);
   memset(dstate.contents, 0, dstate.length);
   memset(pconv.contents, 0, pconv.length);
-  cur = 0; pending_commit = 0; mtp_pend = 0; df_n = 0;
+  cur = 0; pending_commit = 0; mtp_pend = 0; mtp_gap = false; df_n = 0;
   n_tokens = 0; live_toks.clear(); nextlog.clear();
   live_imgs.clear(); set_positions();
 }
