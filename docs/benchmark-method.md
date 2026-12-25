@@ -77,8 +77,8 @@ these is true:
 In a queue job, `rowguard.py` still runs every check above, and after the row's tree has exited it reads the job's
 record (`P_JOB_RECORD`: samples of every process outside the job, 1 s apart). It waits up to 3 s for a sample that
 ends at or after the row end, takes the samples whose interval overlaps the row (a sample across an edge counts
-whole), and judges them by the record's thresholds, or where it has none by rowguard's: foreign CPU over 5% of one
-core on average or over 3 s in a row shorter than 60 s, foreign GPU over 50 ms, foreign disk over 200 MB. The row is
+whole), and judges them by the record's thresholds, or where it has none by rowguard's: a foreign process using over 5% of one
+core on average or over 3 s in a row shorter than 60 s (per process from `top`, aggregate if absent), foreign GPU over 50 ms, foreign disk over 200 MB. The row is
 contended when rowguard's own rule (`contended_rowguard`) or the window (`contended_job_record`) says so: the record
 can add contention, never remove it. A record that is missing, malformed or does not cover the window adds nothing
 and says why in `job_record.error`. The record as read (with its sha256) and the window's samples are kept next to

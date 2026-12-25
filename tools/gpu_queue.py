@@ -37,7 +37,8 @@ _probe = {}
 
 def queue_cmd(env=None):
     """Path of the installed GPU job queue command when it supports --bench, else None. Probed once per process:
-    `QUEUE --help` must name --bench (without it the queue has no quiet-machine wait and no contention record)."""
+    `QUEUE --help` or `QUEUE run --help` must name --bench (without it the queue has no quiet-machine wait and no
+    contention record)."""
     env = os.environ if env is None else env
     cand = env.get("GPU_QUEUE_CMD")
     if not cand:
@@ -53,12 +54,14 @@ def queue_cmd(env=None):
     path = cand if os.sep in cand else shutil.which(cand, path=env.get("PATH"))
     found = None
     if path and os.path.isfile(path) and os.access(path, os.X_OK):
-        try:
-            r = subprocess.run([path, "--help"], capture_output=True, text=True, timeout=10)
-            if "--bench" in (r.stdout or "") + (r.stderr or ""):
-                found = path
-        except (OSError, subprocess.SubprocessError):
-            pass
+        for args in (["--help"], ["run", "--help"]):
+            try:
+                r = subprocess.run([path] + args, capture_output=True, text=True, timeout=10)
+                if "--bench" in (r.stdout or "") + (r.stderr or ""):
+                    found = path
+                    break
+            except (OSError, subprocess.SubprocessError):
+                pass
     _probe[cand] = found
     return found
 

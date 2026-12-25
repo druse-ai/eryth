@@ -119,6 +119,14 @@ class RecordWindow(unittest.TestCase):
         self.assertIn("foreign CPU", b["window"]["contended_reasons"][0])
         self.assertEqual(b["window"]["top_cpu_s_gpu_ms"][0][:2], [77, "searchpartyd"])
 
+    def test_idle_os_daemons_not_contended(self):
+        # several idle daemons summing to >5 % of one core, each well under 5 %: not contended (per-process limit)
+        r = record(T0, T0 + 45000, cpu=7.2, top=[[10, 1.8, 0.0], [11, 1.8, 0.0], [12, 1.8, 0.0], [13, 1.8, 0.0]])
+        self.write(r)
+        b = self.row()
+        self.assertFalse(b["contended"], b["window"]["contended_reasons"])
+        self.assertAlmostEqual(b["window"]["foreign_cpu_avg_pct"], 7.2, places=1)
+
     def test_contended_gpu_and_disk(self):
         self.write(record(T0, T0 + 45000, gpu=10.0, disk=10.0))
         b = self.row()
@@ -249,7 +257,16 @@ class RecordWindow(unittest.TestCase):
 
 FAKE_JOB = """#!/bin/sh
 if [ "$1" = "--help" ]; then echo "usage: example-job [--gpu|--exclusive%s] --name NAME -- CMD"; exit 0; fi
-while [ "$1" != "--" ]; do shift; done; shift
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ "$#" -gt 0 ] && shift
+exec "$@"
+"""
+
+FAKE_WRAPPER_JOB = """#!/bin/sh
+if [ "$1" = "--help" ]; then echo "usage: example-job [--gpu|--exclusive] --name NAME -- CMD"; exit 0; fi
+if [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "usage: example-job run [--gpu|--bench] --name NAME -- CMD"; exit 0; fi
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ "$#" -gt 0 ] && shift
 exec "$@"
 """
 
@@ -286,6 +303,18 @@ class GpuQueue(unittest.TestCase):
     def test_queue_without_bench_keeps_lockf(self):
         self.assertEqual(gpu_queue.prefix("row", [self.lock], env={"GPU_QUEUE_CMD": self.fake_job(bench=False)})[0],
                          "lockf")
+
+    def test_queue_wrapper_run_help(self):
+        b = os.path.join(self.d, "wrap")
+        os.makedirs(b, exist_ok=True)
+        p = os.path.join(b, "wrap-job")
+        with open(p, "w") as fh:
+            fh.write(FAKE_WRAPPER_JOB)
+        os.chmod(p, 0o755)
+        mode, pre, notes = gpu_queue.prefix("row-16k", [self.lock], env={"GPU_QUEUE_CMD": p})
+        self.assertEqual(mode, "wrap-job --bench")
+        self.assertEqual(pre, [p, "--bench", "--name", "row-16k", "--", "env", "GPU_QUEUE_MODE=wrap-job --bench"])
+        self.assertEqual(notes, [])
 
     def test_queue_from_env(self):
         p = self.fake_job()

@@ -16,8 +16,9 @@ memory-bandwidth note (mem_bw) and its thresholds.
 for_row(path, start_ms, end_ms) waits (up to WAIT_S, 3 s) until the record has a sample that ends at or after the row
 end, then judges the row window [start_ms, end_ms] from the samples whose interval overlaps it (a sample that
 straddles an edge counts whole, so the window verdict can only be stricter than an exact slice):
-- foreign CPU: the samples' CPU seconds average more than thresholds.cpu_avg_pct % of one core, or exceed
-  thresholds.cpu_s_short s in a row shorter than 60 s;
+- foreign CPU: a foreign process in `top` averages more than thresholds.cpu_avg_pct % of one core over the window, or
+  exceeds thresholds.cpu_s_short s in a row shorter than 60 s (falling back to aggregate foreign_cpu_pct when no sample
+  carries `top`);
 - foreign GPU: more than thresholds.gpu_ms ms over the window;
 - foreign disk: more than thresholds.disk_mb MB over the window;
 - a sample that lists a failed probe (probe_failures, when the queue adds it per sample).
@@ -136,18 +137,6 @@ def window(rec, samples, start_ms, end_ms):
     gpu_ms = sum(s["foreign_gpu_ms"] for s in ss)
     disk_mb = sum(s["foreign_disk_mbs"] * s["dt_ms"] / 1000.0 for s in ss)
     avg = 100.0 * cpu_s / span_s if span_s > 0 else 0.0
-    reasons = []
-    if avg > th["cpu_avg_pct"]:
-        reasons.append("foreign CPU %.1f %% of one core on average > %g" % (avg, th["cpu_avg_pct"]))
-    if row_s < 60 and cpu_s > th["cpu_s_short"]:
-        reasons.append("foreign CPU %.2f s in a row under 60 s > %g" % (cpu_s, th["cpu_s_short"]))
-    if gpu_ms > th["gpu_ms"]:
-        reasons.append("foreign GPU %.1f ms > %g" % (gpu_ms, th["gpu_ms"]))
-    if disk_mb > th["disk_mb"]:
-        reasons.append("foreign disk %.1f MB > %g" % (disk_mb, th["disk_mb"]))
-    failed = [s["t_ms"] for s in ss if s.get("probe_failures")]
-    if failed:
-        reasons.append("probe failed in %d samples" % len(failed))
     top = {}
     for s in ss:
         for x in s.get("top", []):
@@ -156,6 +145,29 @@ def window(rec, samples, start_ms, end_ms):
             e[1] += x[2]
     names = {p.get("pid"): p.get("cmd") for p in (rec.get("foreign") or {}).get("processes", []) or []
              if isinstance(p, dict)}
+    reasons = []
+    if top:
+        for pid, (c_s, _) in sorted(top.items(), key=lambda kv: -kv[1][0]):
+            p_avg = 100.0 * c_s / span_s if span_s > 0 else 0.0
+            who = (" %s" % names[pid].split()[0]) if names.get(pid) else ""
+            if p_avg > th["cpu_avg_pct"]:
+                reasons.append("pid %d%s foreign CPU %.1f %% of one core on average > %g"
+                               % (pid, who, p_avg, th["cpu_avg_pct"]))
+            if row_s < 60 and c_s > th["cpu_s_short"]:
+                reasons.append("pid %d%s foreign CPU %.2f s in a row under 60 s > %g"
+                               % (pid, who, c_s, th["cpu_s_short"]))
+    else:
+        if avg > th["cpu_avg_pct"]:
+            reasons.append("foreign CPU %.1f %% of one core on average > %g" % (avg, th["cpu_avg_pct"]))
+        if row_s < 60 and cpu_s > th["cpu_s_short"]:
+            reasons.append("foreign CPU %.2f s in a row under 60 s > %g" % (cpu_s, th["cpu_s_short"]))
+    if gpu_ms > th["gpu_ms"]:
+        reasons.append("foreign GPU %.1f ms > %g" % (gpu_ms, th["gpu_ms"]))
+    if disk_mb > th["disk_mb"]:
+        reasons.append("foreign disk %.1f MB > %g" % (disk_mb, th["disk_mb"]))
+    failed = [s["t_ms"] for s in ss if s.get("probe_failures")]
+    if failed:
+        reasons.append("probe failed in %d samples" % len(failed))
     top_l = sorted(([pid, names.get(pid), round(c, 2), round(g, 1)] for pid, (c, g) in top.items()),
                    key=lambda x: (-x[2], -x[3]))[:5]
     thermal = sorted({s.get("thermal") for s in ss if isinstance(s.get("thermal"), str)})
