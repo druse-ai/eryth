@@ -2,6 +2,7 @@
 """A fake eryth that speaks PROTOCOL.md, for testing the server without a GPU.
 
     mock_engine.py serve --model <dir with tokenizer.json> --ctx N
+    mock_engine.py presets ... | drafters ... | --model DIR --ids FILE ...   the command line (mock_cli.py)
 
 It keeps the live state and the snapshots as real token lists and enforces the protocol's rules (truncate only to
 a snapshot position or n_tokens, prefill past ctx fails), so a test can check that the server's prompt cache leaves
@@ -9,6 +10,13 @@ the engine holding exactly the prompt. "Generation" replays scripted completions
 holding a list of strings (raw text after the generation prompt, e.g. "think</think>answer<|im_end|>"), used in
 order; when it runs out a default reply is made up. Timing is simulated (no sleeping): prefill 8.7 ms/token,
 decode 12.6 ms/token, about the M4 Pro's measured speeds.
+
+For structured Glimmer tests a script entry is a list of pieces at grammar choices. MOCK_JSON_BIN
+names the binary whose CPU sampler fills in forced runs and masks a higher-scoring premature stop.
+
+With --private, info says "purge": true (MOCK_NO_PURGE=1: it does not), and `purge` empties the live state
+(MOCK_PURGE_FAILS=1: it is refused). MOCK_TRACE=<path>: after every command one line is added to that file, with the
+command and everything the engine holds: {"cmd", "name", "live", "snaps"}.
 
 Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when generation started) to generate replies;
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
@@ -18,7 +26,10 @@ MOCK_DIE_AFTER=<n> exits after n commands (crash test); MOCK_NO_STREAM=1 imitate
 "protocol"/"stream" in info, generate never sends token events); MOCK_PREFILL_S=<s> sleeps per prefilled token;
 MOCK_NO_START=<path>: exits at once while that file exists (an engine that cannot come back);
 MOCK_GARBAGE=<path>: while that file exists, removes it and sends a line that is not JSON instead of a reply;
-MOCK_REFUSE_SEED=<n> refuses generate with that seed (ok:false, the state unchanged).
+MOCK_HANGUP=<path>: while that file exists, removes it, refuses the command and closes stdin without exiting;
+MOCK_REFUSE_SEED=<n> refuses generate with that seed (ok:false, the state unchanged);
+MOCK_VISION=1 takes images ("vision" in info) and checks every prefill's images against its ids; with MOCK_DEBUG the
+images of the live state, [position, width, height, hash], are generate's "images".
 
 Snapshot memory (as an engine with a snapshot budget): a snapshot costs 1000 + 10 bytes per token while the live
 state still starts with it (shared KV), 15 per token once the live state has diverged (a private copy). prefill,
@@ -27,6 +38,8 @@ snapshot held (MOCK_NO_SNAPSHOT_BYTES=1: an older engine without it). MOCK_SNAP_
 those commands the oldest snapshots are evicted until the total fits; a snapshot that cannot fit even alone fails
 with ok:false "snapshot: out of memory ...". With MOCK_DEBUG, info also reports "prefill_paths" (the "path" of
 every prefill so far).
+MOCK_REWIND=<n> (0 = off): info reports "rewind": n and truncate also goes back to any position at most n tokens
+before n_tokens (as Muse Glimmer's engine does); off, truncate needs a snapshot position, as the Qwen4 engine.
 
 Streaming (generate with "stream": true): one {"event": "token", "ids": [...]} line per chunk, chunk sizes cycling
 through MOCK_STREAM_CHUNKS (default "1"; e.g. "1,3,2" imitates accepted speculative runs), MOCK_TOKEN_S seconds per
@@ -35,11 +48,13 @@ reply comes with finish "length" and the tokens sent so far (all in the live sta
 answered {"ok": true}.
 """
 import argparse
+import base64
 import json
 import math
 import os
 import select
 import struct
+import subprocess
 import sys
 import time
 
@@ -86,6 +101,8 @@ def main():
     ap.add_argument("--ctx", default="auto")
     ap.add_argument("--kv", type=int, default=16)
     ap.add_argument("--preset", default="balanced")
+    ap.add_argument("--fast-accept", type=float)  # the relaxed acceptance margin; None: the preset's
+    ap.add_argument("--private", action="store_true")
     a, _ = ap.parse_known_args()
     a.ctx = 1048576 if a.ctx == "auto" else int(a.ctx)
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
@@ -100,7 +117,9 @@ def main():
     die_after = int(os.environ.get("MOCK_DIE_AFTER", "0"))
     no_stream = os.environ.get("MOCK_NO_STREAM") == "1"
     send_sizes = os.environ.get("MOCK_NO_SNAPSHOT_BYTES") != "1"
+    vision = os.environ.get("MOCK_VISION") == "1"
     budget = int(os.environ.get("MOCK_SNAP_BUDGET", "0"))
+    rewind = int(os.environ.get("MOCK_REWIND", "0"))
     prefill_s = float(os.environ.get("MOCK_PREFILL_S", "0"))
     if os.path.exists(os.environ.get("MOCK_NO_START") or "/nonexistent"):
         sys.exit(1)
@@ -112,6 +131,28 @@ def main():
     token_s = float(os.environ.get("MOCK_TOKEN_S", "0"))
     stdin = Lines()
     live, snaps, n_cmds, n_gen = [], {}, 0, 0   # snaps: name -> ids, oldest first
+    live_im, snap_im = [], {}                   # the images in them
+    with open(os.path.join(a.model, "config.json")) as f:
+        cfg = json.load(f)
+    image_tok, vc = cfg.get("image_token_id"), cfg.get("vision_config") or {}
+    side = vc.get("patch_size", 16) * (vc.get("spatial_merge_size") or vc.get("merge_size") or 2)  # pixels per token
+
+    def take_images(c, ids):
+        """The images of a prefill as eryth checks them: in order, whole, on image tokens."""
+        out, at = [], 0
+        for im in c.get("images") or []:
+            w, h = im["width"], im["height"]
+            if len(base64.b64decode(im["rgb"], validate=True)) != w * h * 3 or len(im["hash"]) != 64 or w % side or h % side:
+                raise ValueError("images: bad size")
+            n = w // side * (h // side)
+            if im["at"] < at or im["at"] + n > len(ids) or set(ids[im["at"]:im["at"] + n]) != {image_tok}:
+                raise ValueError("images: not on image tokens")
+            at = im["at"] + n
+            out.append([len(live) + im["at"], w, h, im["hash"]])
+        # eryth takes image tokens in a chat without images as text; in one with images the server gives every one its image
+        if (out or live_im) and sum(w // side * (h // side) for _, w, h, _ in out) != ids.count(image_tok):
+            raise ValueError("images: image tokens without an image")
+        return out
 
     def size(ids):
         return 1000 + (10 if live[:len(ids)] == ids else 15) * len(ids)
@@ -145,6 +186,12 @@ def main():
             os.unlink(os.environ["MOCK_GARBAGE"])
             print("not json", flush=True)
             continue
+        if os.path.exists(os.environ.get("MOCK_HANGUP") or "/nonexistent"):
+            os.unlink(os.environ["MOCK_HANGUP"])
+            os.close(0)
+            print(json.dumps({"ok": False, "error": "hung up"}), flush=True)
+            time.sleep(60)
+            sys.exit(4)
         cmd = None
         try:
             c = json.loads(line)
@@ -153,24 +200,44 @@ def main():
             if cmd == "info":
                 r.update(model="mock-qwen4", bits=4, vocab=tok.get_vocab_size(), ctx=a.ctx, n_tokens=len(live), kv_bits=a.kv,
                          snapshots=sorted(snaps))
+                if rewind:
+                    r["rewind"] = rewind
+                if os.environ.get("MOCK_JSON_BIN"):
+                    r["glimmer_json" if tok.token_to_id("<|eot|>") is not None else "qwen_json"] = True
                 if not no_stream:
                     r.update(protocol=1, stream=True)
                 if os.environ.get("MOCK_PRESETS", "0") != "0":
+                    acc = a.fast_accept if a.fast_accept is not None else 2 if a.preset == "fast-lossy" else 0
                     r.update(preset=a.preset, mtp=os.environ["MOCK_PRESETS"] == "1", dflash=False,
-                             settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1, "exact": a.kv == 16})
+                             settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1,
+                                       "fast_accept": acc, "lossy": acc > 0, "exact": a.kv == 16 and acc == 0})
+                r["vision"] = vision
+                if a.private and os.environ.get("MOCK_NO_PURGE") != "1":
+                    r["purge"] = True
                 if debug:
                     r["prefill_paths"] = paths
             elif cmd == "reset":
-                live = []
+                live, live_im = [], []
+                r["n_tokens"] = 0
+            elif cmd == "purge":
+                if not a.private:
+                    raise ValueError("purge needs eryth serve --private")
+                if os.environ.get("MOCK_PURGE_FAILS") == "1":
+                    raise ValueError("purge: refused")
+                live, live_im = [], []
                 r["n_tokens"] = 0
             elif cmd == "prefill":
                 ids = c["ids"]  # empty: a no-op, as in eryth
                 if len(live) + len(ids) > a.ctx:
                     raise ValueError("context full: n_tokens + ids > ctx")
+                new_im = take_images(c, ids) if vision else []
+                live_im = live_im + new_im
                 time.sleep(prefill_s * len(ids))
                 live = live + list(ids)
                 paths.append(c.get("path"))
                 r.update(n_tokens=len(live), prompt_n=len(ids), prompt_ms=round(8.7 * len(ids), 3), prompt_tps=115.0)
+                if new_im:
+                    r.update(image_n=len(new_im), image_ms=float(len(new_im)))
             elif cmd == "generate":
                 if not live:
                     raise ValueError("empty state: prefill first")
@@ -183,7 +250,20 @@ def main():
                 else:
                     text = f"The prompt has {len(live)} tokens.</think>Mock reply {n_gen + 1}.<|im_end|>"
                 n_gen += 1
-                ids = tok.encode(text, add_special_tokens=False).ids
+                if "response_format" in c:
+                    choices = [i for piece in text for i in tok.encode(piece, add_special_tokens=False).ids]
+                    req = dict(c, choices=choices, vocab=tok.get_vocab_size(), proposal=tok.token_to_id("<|eot|>"))
+                    if req["proposal"] is None:
+                        req.update(proposal=tok.token_to_id("<|im_end|>"), prompt_end=live[-1])
+                    result = subprocess.run([os.environ["MOCK_JSON_BIN"], "selftest-json", a.model],
+                                            input=json.dumps(req), text=True, capture_output=True)
+                    if result.returncode:
+                        raise ValueError("constrained sampler failed: " + result.stderr)
+                    sampled = json.loads(result.stdout)
+                    ids = sampled["ids"]
+                    r["longest_run"] = sampled["longest_run"]
+                else:
+                    ids = tok.encode(text, add_special_tokens=False).ids
                 stops = set(c.get("stop_ids") or [])
                 cut = next((i + 1 for i, t in enumerate(ids) if t in stops), None)
                 finish = "stop"
@@ -218,13 +298,14 @@ def main():
                     r.update(spec_drafted=2 * len(ids), spec_accepted=len(ids) // 2)
                 if debug:
                     r["state"] = state
+                    r["images"] = live_im
                     r["sampling"] = {k: c.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "seed")}
                     r["drafts"] = {k: c.get(k) for k in ("spec", "mtp")}
                     if "draft" in c:
                         r["drafts"]["draft"] = c["draft"]
             elif cmd == "snapshot":
                 snaps.pop(c["name"], None)
-                snaps[c["name"]] = list(live)
+                snaps[c["name"]], snap_im[c["name"]] = list(live), list(live_im)
                 evict(keep=c["name"])
                 if budget and size(live) > budget:
                     del snaps[c["name"]]
@@ -233,13 +314,15 @@ def main():
             elif cmd == "restore":
                 if c["name"] not in snaps:
                     raise ValueError(f"restore: no snapshot {c['name']!r}")
-                live = list(snaps[c["name"]])
+                live, live_im = list(snaps[c["name"]]), list(snap_im[c["name"]])
                 r["n_tokens"] = len(live)
             elif cmd == "truncate":
                 n = int(c["n"])
-                if n != len(live) and not any(len(s) == n and s == live[:n] for s in snaps.values()):
+                keep = [i for i in live_im if i[0] < n]
+                at_snap = any(len(s) == n and s == live[:n] and snap_im[k] == keep for k, s in snaps.items())
+                if n != len(live) and not at_snap and not (rewind and 0 < n < len(live) and len(live) - n <= rewind):
                     raise ValueError(f"truncate {n}: not a snapshot position")
-                live = live[:n]
+                live, live_im = live[:n], keep
                 r["n_tokens"] = n
             elif cmd == "cancel":
                 pass  # generation already over (or just cancelled): nothing to do
@@ -250,13 +333,20 @@ def main():
                 raise ValueError(f"unknown cmd {cmd!r}")
         except Exception as e:  # noqa: BLE001
             r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        if cmd in ("prefill", "generate", "restore", "truncate", "snapshot", "drop", "reset", "info"):
+        if cmd in ("prefill", "generate", "restore", "truncate", "snapshot", "drop", "reset", "info", "purge"):
             evict()
             if send_sizes:
                 r["snapshot_bytes"] = {k: size(v) for k, v in snaps.items()}
+        if os.environ.get("MOCK_TRACE"):
+            with open(os.environ["MOCK_TRACE"], "a") as f:
+                f.write(json.dumps({"cmd": cmd, "name": c.get("name"), "live": live, "snaps": snaps}) + "\n")
         sys.stdout.write(json.dumps(r) + "\n")
         sys.stdout.flush()
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] != ["serve"]:
+        import mock_cli
+        mock_cli.main(sys.argv[1:])
+    else:
+        main()

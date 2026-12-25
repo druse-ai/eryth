@@ -30,15 +30,17 @@ CALL_LS_LOOSE = ("\nLook first.\n</think>\n\n<tool_call>\n<function=list_dir>\n<
 
 
 def make_server(script=(), ctx=32768, snapshots=4, kv=None, cache_generated=False, snapshot_gb=0, max_queue=64,
-                mtp=None, mtp_weights=None, server_args=(), stderr=None, spec=0, preset=None, dflash=None, **env):
+                mtp=None, mtp_weights=None, server_args=(), stderr=None, spec=0, preset=None, dflash=None, model=None,
+                **env):
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(list(script), f)
     f.close()
     os.environ.update({"MOCK_SCRIPT": f.name, "MOCK_DEBUG": "1", "MOCK_STOP_IN_STATE": "1", "MOCK_DIE_AFTER": "0",
                        "MOCK_STREAM_CHUNKS": "1", "MOCK_TOKEN_S": "0", "MOCK_NO_STREAM": "0", "MOCK_SNAP_BUDGET": "0",
                        "MOCK_NO_SNAPSHOT_BYTES": "0", "MOCK_PREFILL_S": "0", "MOCK_NO_START": "", "MOCK_GARBAGE": "",
-                       "MOCK_REFUSE_SEED": "-1", "MOCK_PRESETS": "0", **{k: str(v) for k, v in env.items()}})
-    a = argparse.Namespace(model=str(MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
+                       "MOCK_REFUSE_SEED": "-1", "MOCK_VISION": "0", "ERYTH_TEST_IMAGE_HELPER": "", "MOCK_PRESETS": "0",
+                       **{k: str(v) for k, v in env.items()}})
+    a = argparse.Namespace(model=str(model or MODEL_DIR), engine=MOCK, engine_args="", engine_log=None, ctx=ctx,
                            model_id="mock", snapshots=snapshots, snapshot_gb=snapshot_gb, spec=spec, stats_log=None,
                            kv=kv, cache_generated=cache_generated, max_queue=max_queue, mtp=mtp,
                            mtp_weights=mtp_weights, server_args=server_args, stderr=stderr, preset=preset,
@@ -68,7 +70,7 @@ def reply_msg(resp):
 class TestCache(unittest.TestCase):
     def tearDown(self):
         self.srv.engine.stop()
-        os.unlink(self.srv.script_path)
+        Path(self.srv.script_path).unlink(missing_ok=True)
 
     def turn(self, msgs, **kw):
         resp = self.srv.complete(body(msgs, **kw))
@@ -188,9 +190,10 @@ class TestCache(unittest.TestCase):
         self.assertEqual(self.srv.info["kv_bits"], 8)
 
     def test_mtp_flags(self):
-        # --mtp-weights goes to the engine, --mtp K into every generate; the reply's timings report the drafts
+        # --mtp-weights and --mtp K go to the engine, --mtp K also into every generate; the reply's timings report the drafts
         self.srv = make_server(mtp=2, mtp_weights="/nonexistent/mtp.safetensors")
         self.assertEqual(self.srv.engine.cmd[-2:], ["--mtp-weights", "/nonexistent/mtp.safetensors"])
+        self.assertEqual(self.srv.engine.cmd[self.srv.engine.cmd.index("--mtp") + 1], "2")
         r = self.srv.complete(body([{"role": "user", "content": "Hi"}]))
         self.assertEqual(self.srv.last["gen"]["drafts"], {"spec": None, "mtp": 2})
         n = r["timings"]["predicted_n"]
@@ -214,7 +217,7 @@ class TestReviewFixes(unittest.TestCase):
 
     def tearDown(self):
         self.srv.engine.stop()
-        os.unlink(self.srv.script_path)
+        Path(self.srv.script_path).unlink(missing_ok=True)
 
     def turn(self, msgs, **kw):
         resp = self.srv.complete(body(msgs, **kw))
@@ -238,6 +241,28 @@ class TestReviewFixes(unittest.TestCase):
         # a retry of the same prompt still needs no prefill (the snapshot holds the prompt's logits)
         r3 = self.turn(msgs)
         self.assertEqual((r3["timings"]["cache_source"], r3["timings"]["prompt_n"]), ("p2", 0))
+
+    def test_shared_prefix_is_reused_by_rewinding(self):
+        # two passes over the same long text that differ only in their last instruction (a reviewer's critic and
+        # judge): the second shares all but the end of the first's snapshot
+        doc = "Review this change carefully. " + " ".join(f"line {i} of the diff" for i in range(200))
+        first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": doc + "\nPass: critic."}]
+        second = [first[0], {"role": "user", "content": doc + "\nPass: judge, decide which findings stand."}]
+        for rewind, hit in ((0, False), (4, False), (64, True)):
+            with self.subTest(rewind=rewind):
+                self.srv = srv = make_server([DONE, DONE], MOCK_REWIND=rewind)
+                # every server stops, also when an assertion below fails (tearDown stops the last one again)
+                self.addCleanup(lambda srv=srv: (srv.engine.stop(), Path(srv.script_path).unlink(missing_ok=True)))
+                r1 = self.turn(first)
+                r2 = self.turn(second)
+                t2, n1 = r2["timings"], r1["usage"]["prompt_tokens"]
+                if hit:  # restored p1, rewound to the shared prefix, prefilled the rest
+                    self.assertEqual(t2["cache_source"], "p1")
+                    self.assertTrue(n1 - rewind <= t2["cache_n"] < n1, t2)
+                    self.assertEqual(t2["prompt_n"], r2["usage"]["prompt_tokens"] - t2["cache_n"])
+                    self.assertEqual(self.srv.cache.totals["rewinds"], 1)
+                else:  # an engine that cannot rewind (or not that far): the whole prompt again
+                    self.assertEqual((t2["cache_source"], t2["cache_n"]), ("none", 0))
 
     def test_snapshot_sizes_follow_the_engine(self):
         self.srv = make_server()
@@ -382,16 +407,31 @@ class TestPresets(unittest.TestCase):
         self.assertEqual(p["default_generation_settings"]["n_ctx"], p["settings"]["ctx"])
 
     def test_named(self):
-        for name in ("exact", "fastest", "max-context"):
+        for name in ("exact", "fastest", "max-context", "fast-lossy"):
             srv = self.serve(preset=name)
             self.assertEqual(srv.engine.cmd[srv.engine.cmd.index("--preset") + 1], name)
-            self.assertEqual(srv.get("/props")["preset"], name)
-            self.assertEqual(srv.get("/v1/models")["data"][0]["meta"]["preset"], name)
+            props, meta = srv.get("/props"), srv.get("/v1/models")["data"][0]["meta"]
+            self.assertEqual((props["preset"], meta["preset"]), (name, name))
+            # the engine's settings reach apps unchanged: fast-lossy says it is lossy, the others that they are not
+            for st in (props["settings"], meta["settings"]):
+                self.assertEqual((st["lossy"], st["fast_accept"]), (True, 2) if name == "fast-lossy" else (False, 0))
+
+    def test_fast_accept(self):
+        # --fast-accept reaches the engine (CLI, serve and server take it alike); the engine's settings then say lossy
+        for preset, m, want in (("balanced", "1.5", (True, 1.5)), ("fast-lossy", "0", (False, 0))):
+            srv = self.serve(preset=preset, server_args=("--fast-accept", m))
+            self.assertEqual(srv.engine.cmd[srv.engine.cmd.index("--fast-accept") + 1], m)
+            st = srv.get("/props")["settings"]
+            self.assertEqual((st["lossy"], st["fast_accept"]), want)
+        for bad in ("inf", "-1", "nan"):
+            p = subprocess.run([*SERVER_CMD, "--model", str(MODEL_DIR), "--fast-accept", bad], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2, bad)
+            self.assertIn("argument --fast-accept: invalid value", p.stderr)
 
     def test_unknown(self):
         p = subprocess.run([*SERVER_CMD, "--model", str(MODEL_DIR), "--preset", "turbo"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
-        self.assertIn("fastest, balanced, max-context, exact, none", p.stderr)
+        self.assertIn("fastest, balanced, fast-lossy, max-context, exact, none", p.stderr)
 
     def test_flags_win(self):
         srv = self.serve(mtp=0)

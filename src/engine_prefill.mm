@@ -54,7 +54,7 @@ void Engine::qmm(const char* k, int bm, id<MTLBuffer> X, size_t xo, const QMat& 
   if (profile) pname_override = name + "." + std::to_string(q.N) + "x" + std::to_string(q.K) + "_";
   dispatch(name, MTLSizeMake((q.N + cols - 1) / cols, ty, q2.ks), MTLSizeMake(thr, 1, 1), false);
   if (q2.ks > 1) {
-    uint32_t em = !strncmp(k, "qmm_hc", 6) || !strcmp(k, "qmm_f") || !strcmp(k, "qmm_fd") ? 1 : 0;
+    uint32_t em = !strncmp(k, "qmm_hc", 6) || !strcmp(k, "qmm_f") || !strcmp(k, "qmm_fd") || !strcmp(k, "qmm_fg") ? 1 : 0;
     bind(pPart, 0, 0); bind(Y, yo, 1); bytes(&q2, sizeof(q2), 2); bytes(&em, 4, 3);
     go_threads("ksum_p", q.M * q.N, 256);
   }
@@ -138,13 +138,13 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     bind(pQkv, 0, 0); bind(pK, 0, 1); bind(pV, 0, 2); bind(pIr, 0, 3);
     setsm(l.qn, 4); setsm(l.kn, 5); setsm(l.iqn, 6); setsm(l.ikn, 7); bind(invf, 0, 8); bind(pQ, 0, 9);
     bind(Kc[ai], 0, 10); bind(Vc[ai], 0, 11); bind(pIQ, 0, 12); bind(IK[ai], 0, 13); bind(BK[ai], 0, 14); step_bytes(15);
-    go("attn_prep_0", C * (S.NQH + S.NKV + S.IH), 32);
+    go(rope_kernel("attn_prep_0", 16), C * (S.NQH + S.NKV + S.IH), 32);
     bind(pIr, 0, 0); bind(IK[ai], 0, 1); step_bytes(2);
     go("idx_keys_p", C, 32);
     int nblk = (pos0 + C) / S.CR - pos0 / S.CR;
     if (nblk > 0) {
       bind(IK[ai], 0, 0); bind(BK[ai], 0, 1); setsm(l.ikn, 2); bind(invf, 0, 3); step_bytes(4);
-      go("idx_bk_p", nblk, 32);
+      go(rope_kernel("idx_bk_p", 5), nblk, 32);
     }
     for (int s0 = 0; s0 < C; s0 += ATT_SUB) {
       int ns = std::min(ATT_SUB, C - s0);
@@ -175,9 +175,9 @@ void Engine::block_p(Layer& l, int li, int C, int pos0, uint32_t& npart) {
     QMat rd; rd.buf = rd.sbuf = rd.bbuf = l.rd_buf; rd.w = rd.s = rd.b = l.rd_off; rd.rows = S.NE; rd.K = S.HID; rd.bits = 16;
     qmm("qmm_fd", 64, pMixed, 0, rd, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
   } else {
-    qmm("qmm_f", 64, pMixed, 0, l.router_q, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
+    qmm(l.gate_alt ? "qmm_fg" : "qmm_f", 64, pMixed, 0, l.router_q, nullptr, pLog, 0, qp(C, S.NE, S.HID, S.HID, S.NE + 1));
   }
-  qmm("qmm_f", 64, pMixed, 0, l.sgate, nullptr, pLog, S.NE * 4, qp(C, 1, S.HID, S.HID, S.NE + 1));
+  qmm(l.gate_alt ? "qmm_fg" : "qmm_f", 64, pMixed, 0, l.sgate, nullptr, pLog, S.NE * 4, qp(C, 1, S.HID, S.HID, S.NE + 1));
   // expert tiles of 64 pairs once the chunk averages enough pairs per expert (fewer weight re-reads)
   int bm_e = C * S.TOPK / S.NE >= (getenv("QW_BMG64") ? atoi(getenv("QW_BMG64")) : 1 << 30) ? 64 : 32;
   uint32_t c = C, bmg = bm_e;
@@ -219,6 +219,7 @@ void Engine::encode_prefill_chunk(id<MTLCommandBuffer> cb, int C, int pos0, bool
   sp.commit_m = 0;
   setq(embed, 0); bind(pTok, 0, 3); bind(pTok, 0, 4); bind(hist, 0, 5); bind(pH, 0, 6); step_bytes(7); bind(pSsq, 0, 8);
   go_threads("embed_4096", C * S.HID, 256);
+  merge_images(C, pos0);
   uint32_t npart = S.HID / 256;
   for (int li = 0; li < S.NLAYER; ++li) layer_p(li, C, pos0, npart);
   if (want_head) {
@@ -323,6 +324,22 @@ void Engine::encode_prefill_mtp(int C, int pos0, int next_tok) {
   block_p(mtpL, -1, rows, pos0, np0);
 }
 
+void Engine::mtp_flush_batched(int tok, int pos) {
+  if (mtp_pend == 0) return;
+  ensure_pbuf();
+  id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+  pcb = cb;
+  enc = prefill_enc(cb, true);
+  [enc useResources:st.bufs.data() count:st.bufs.size() usage:MTLResourceUsageRead];
+  copy_buf(hkeep, 0, pH, 0, S.HCD * 2);
+  encode_prefill_mtp(1, pos, tok);
+  [enc endEncoding];
+  cenc = false;
+  [cb commit];
+  wait_ok(cb, "mtp");
+  mtp_pend = 0;
+}
+
 int Engine::prefill_batched(const std::vector<int>& toks, int pos0) {
   ensure_pbuf();
   int n = (int)toks.size();
@@ -369,8 +386,10 @@ int Engine::prefill_(const std::vector<int>& toks, int pos0, bool write_logits) 
     }
   } dump_out{this};
   if (toks.empty()) return 0;
-  if (has_mtp) mtp_flush_pending(toks[0], pos0 - 1);
-  if (batched && !dump_layers && probe_layer < 0) {
+  if (dump_layers || probe_layer >= 0) batched = false;
+  if (has_mtp && batched && margin_mtp) mtp_flush_batched(toks[0], pos0 - 1);
+  else if (has_mtp) mtp_flush_pending(toks[0], pos0 - 1);
+  if (batched) {
     int r = prefill_batched(toks, pos0);
     if (has_mtp) mtp_pend = 1;
     return r;

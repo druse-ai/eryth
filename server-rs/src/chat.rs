@@ -1,4 +1,4 @@
-//! Qwen4 chat formatting: prompt rendering, tokenization and output parsing.
+//! Chat formatting: prompt rendering, tokenization and output parsing, for Qwen4 and (glimmer.rs) Muse Glimmer.
 //!
 //! Rendering mirrors transformers' apply_chat_template: the model's own chat_template.jinja with
 //! trim_blocks/lstrip_blocks, loop controls, a `{% generation %}` block that just renders its body,
@@ -7,11 +7,13 @@
 //! the Python behaviour is installed here. The rendered string is tokenized with tokenizer.json and
 //! add_special_tokens=False.
 //!
-//! Output parsing follows the template's own format: `reasoning</think>content<tool_call>\n<function=NAME>\n
+//! The model's format (Dialect) comes from config.json's model_type, or from the template when there is no config.
+//! Qwen4's output parsing follows the template's own format: `reasoning</think>content<tool_call>\n<function=NAME>\n
 //! <parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`. Parameter values are strings unless the tool's
 //! schema says otherwise, as in llama.cpp's and vLLM's Qwen3-Coder XML parsers.
 
-use crate::py;
+use crate::min_tokens::MinTokens;
+use crate::{glimmer, py, vision};
 use minijinja::value::{Kwargs, Rest, ValueKind};
 use minijinja::{Environment, Error as MjError, ErrorKind, State, Value as MjValue};
 use regex::Regex;
@@ -24,10 +26,34 @@ use tokenizers::Tokenizer;
 #[derive(Debug)]
 pub struct TemplateError(pub String);
 
+/// The chat format a model speaks: how the server parses its output and maps request fields to template kwargs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    /// Qwen4: `<think>` reasoning, `<tool_call><function=..>` calls
+    Qwen,
+    /// Muse Glimmer: `to=RECIPIENT<|message|>` messages, `<atem:function_calls>` calls (glimmer.rs)
+    Glimmer,
+}
+
+impl Dialect {
+    /// config.json's model_type `muse_glimmer`; without a model_type, a template that writes `<atem:function_calls>`.
+    pub fn detect(config: Option<&Map<String, Value>>, template: &str) -> Dialect {
+        match config.and_then(|c| c.get("model_type")).and_then(|v| v.as_str()) {
+            Some("muse_glimmer") => Dialect::Glimmer,
+            Some(_) => Dialect::Qwen,
+            None if template.contains("<atem:function_calls>") => Dialect::Glimmer,
+            None => Dialect::Qwen,
+        }
+    }
+}
+
 pub struct ChatFormat {
+    pub dialect: Dialect,
     env: Environment<'static>,
     raised: Arc<Mutex<Option<String>>>,
     tok: Tokenizer,
+    /// made when the first long text comes
+    min_tokens: OnceLock<MinTokens>,
     special: Map<String, Value>,
     pub gen_config: Map<String, Value>,
     pub stop_ids: Vec<u32>,
@@ -141,14 +167,28 @@ pub fn build_env(source: &str, raised: Arc<Mutex<Option<String>>>) -> Result<Env
     Ok(env)
 }
 
+extern "C" {
+    /// Oniguruma's, for all matches of this process
+    fn onig_set_retry_limit_in_match(limit: std::ffi::c_ulong) -> std::ffi::c_int;
+}
+
 impl ChatFormat {
     pub fn load(model_dir: &Path) -> Result<ChatFormat, String> {
         let read = |f: &str| {
             std::fs::read_to_string(model_dir.join(f)).map_err(|e| format!("{}: {e}", model_dir.join(f).display()))
         };
         let raised = Arc::new(Mutex::new(None));
-        let env = build_env(&read("chat_template.jinja")?, raised.clone())?;
+        let source = read("chat_template.jinja")?;
+        let env = build_env(&source, raised.clone())?;
+        let config: Option<Map<String, Value>> = match std::fs::read_to_string(model_dir.join("config.json")) {
+            Ok(s) => Some(serde_json::from_str(&s).map_err(|e| format!("config.json: {e}"))?),
+            Err(_) => None,
+        };
+        let dialect = Dialect::detect(config.as_ref(), &source);
         let tok = Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
+        // The tokenizer's regex library gives up a match after 10 million steps back, and the crate then panics, which ends
+        // the server: 10 MB of spaces do that. The models' patterns need one step per byte of such a run: no limit (0).
+        unsafe { onig_set_retry_limit_in_match(0) };
         let cfg: Map<String, Value> =
             serde_json::from_str(&read("tokenizer_config.json")?).map_err(|e| format!("tokenizer_config.json: {e}"))?;
         // apply_chat_template passes the tokenizer's special tokens to the template as variables
@@ -173,7 +213,7 @@ impl ChatFormat {
         stop.sort();
         stop.dedup();
         let im_end = tok.token_to_id("<|im_end|>");
-        Ok(ChatFormat { env, raised, tok, special, gen_config, stop_ids: stop, im_end })
+        Ok(ChatFormat { dialect, env, raised, tok, min_tokens: OnceLock::new(), special, gen_config, stop_ids: stop, im_end })
     }
 
     /// The chat template with messages, tools, add_generation_prompt, the special tokens and the request's
@@ -215,8 +255,13 @@ impl ChatFormat {
         })
     }
 
+    /// A number of tokens that `text` has at least.
+    pub fn min_tokens(&self, text: &str) -> usize {
+        self.min_tokens.get_or_init(|| MinTokens::new(&self.tok)).of(text)
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
-        self.tok.encode(text, false).map(|e| e.get_ids().to_vec()).map_err(|e| format!("tokenizer: encode: {e}"))
+        encode_ids(&self.tok, text).map(|e| e.get_ids().to_vec()).map_err(|e| format!("tokenizer: encode: {e}"))
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
@@ -224,9 +269,18 @@ impl ChatFormat {
     }
 }
 
-/// chat_template_kwargs plus the OpenAI-style top-level reasoning_effort. OpenAI's "medium" has no template
-/// equivalent and maps to "high" (the template default); "none"/"minimal" map to "off".
-pub fn template_kwargs(body: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+/// Tokenize without adding special tokens. The tokenizer keeps the words it has seen in a cache of the calling thread,
+/// and its clear_cache leaves them in memory; so a private process tokenizes each text on a thread of its own.
+pub fn encode_ids(tok: &Tokenizer, text: &str) -> tokenizers::Result<tokenizers::Encoding> {
+    if !crate::secure::wipe::private() {
+        return tok.encode(text, false);
+    }
+    std::thread::scope(|s| s.spawn(|| tok.encode(text, false)).join().expect("the tokenizer thread"))
+}
+
+/// chat_template_kwargs plus the OpenAI-style top-level reasoning_effort. Qwen4: OpenAI's "medium" has no template
+/// equivalent and maps to "high" (the template default); "none"/"minimal" map to "off". Glimmer: glimmer.rs.
+pub fn template_kwargs(body: &Map<String, Value>, dialect: Dialect) -> Result<Map<String, Value>, String> {
     let mut kw = match body.get("chat_template_kwargs") {
         Some(Value::Object(m)) => m.clone(),
         Some(v) if py::truthy(v) => {
@@ -234,6 +288,10 @@ pub fn template_kwargs(body: &Map<String, Value>) -> Result<Map<String, Value>, 
         }
         _ => Map::new(),
     };
+    if dialect == Dialect::Glimmer {
+        glimmer::template_kwargs(&mut kw, body.get("reasoning_effort"));
+        return Ok(kw);
+    }
     if let Some(eff) = body.get("reasoning_effort") {
         if !eff.is_null() && !kw.contains_key("reasoning_effort") {
             let mapped = match eff.as_str() {
@@ -247,7 +305,11 @@ pub fn template_kwargs(body: &Map<String, Value>) -> Result<Map<String, Value>, 
     Ok(kw)
 }
 
-pub fn thinking_on(kw: &Map<String, Value>) -> bool {
+/// Whether the reply has reasoning (`reasoning_content` is sent). Glimmer: always (its `self` messages).
+pub fn thinking_on(kw: &Map<String, Value>, dialect: Dialect) -> bool {
+    if dialect == Dialect::Glimmer {
+        return true;
+    }
     if kw.get("enable_thinking") == Some(&Value::Bool(false)) {
         return false;
     }
@@ -258,9 +320,16 @@ pub fn thinking_on(kw: &Map<String, Value>) -> bool {
 }
 
 /// OpenAI request messages -> what the template expects. Tool-call arguments become dicts (the template only
-/// reads dicts); image/audio parts stay (the template renders placeholders) but the engine has no vision tower,
-/// so they are replaced by a text note.
-pub fn normalize_messages(messages: &[Value]) -> Result<Vec<Value>, TemplateError> {
+/// reads dicts). Images: with `images` (an engine with a vision tower) their data: URLs are moved there, in order, and
+/// the template renders the bare parts as image tokens; without it, and for audio and video, a text note takes the
+/// part's place. Text parts: type `text` (Glimmer also `input_text` and `output_text`).
+pub fn normalize_messages(
+    messages: &[Value],
+    dialect: Dialect,
+    mut images: Option<&mut Vec<String>>,
+) -> Result<Vec<Value>, TemplateError> {
+    let text_types: &[&str] =
+        if dialect == Dialect::Glimmer { &["text", "input_text", "output_text"] } else { &["text"] };
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         let Some(m) = m.as_object().filter(|m| m.contains_key("role")) else {
@@ -304,16 +373,27 @@ pub fn normalize_messages(messages: &[Value]) -> Result<Vec<Value>, TemplateErro
             m.insert("tool_calls".into(), Value::Array(new_calls));
         }
         if let Some(Value::Array(parts)) = m.get("content") {
-            let parts = parts
-                .iter()
-                .map(|p| match p.as_object() {
-                    Some(o) if !matches!(o.get("type"), None | Some(Value::Null)) && o.get("type") != Some(&json!("text")) => {
-                        json!({"type": "text", "text": format!("[{} omitted: this server has no vision]", py::str_of(&o["type"]))})
+            let mut new_parts = Vec::with_capacity(parts.len());
+            for p in parts {
+                new_parts.push(match p.as_object() {
+                    Some(o) if !matches!(o.get("type"), None | Some(Value::Null))
+                        && !o.get("type").and_then(|t| t.as_str()).is_some_and(|t| text_types.contains(&t)) => {
+                        match (images.as_deref_mut(), vision::part_url(o)) {
+                            (Some(images), Some(url)) => {
+                                images.push(url.map_err(TemplateError)?.to_string());
+                                json!({"type": "image"})
+                            }
+                            (with, _) => {
+                                let what = if with.is_some() { "takes text and images only" } else { "has no vision" };
+                                let t = py::str_of(&o["type"]);
+                                json!({"type": "text", "text": format!("[{t} omitted: this server {what}]")})
+                            }
+                        }
                     }
                     _ => p.clone(),
-                })
-                .collect();
-            m.insert("content".into(), Value::Array(parts));
+                });
+            }
+            m.insert("content".into(), Value::Array(new_parts));
         }
         out.push(Value::Object(m));
     }
@@ -366,7 +446,18 @@ fn patterns() -> &'static Patterns {
     })
 }
 
-type ParamTypes = std::collections::HashMap<String, Map<String, Value>>;
+pub(crate) type ParamTypes = std::collections::HashMap<String, Map<String, Value>>;
+
+/// A function's parameters -> {name: schema type (null when it has none)}
+pub(crate) fn prop_types(f: &Map<String, Value>) -> Map<String, Value> {
+    let props =
+        f.get("parameters").and_then(|p| p.as_object()).and_then(|p| p.get("properties")).and_then(|p| p.as_object());
+    let mut m = Map::new();
+    for (k, v) in props.into_iter().flatten() {
+        m.insert(k.clone(), v.as_object().and_then(|v| v.get("type")).cloned().unwrap_or(Value::Null));
+    }
+    m
+}
 
 fn param_types(tools: Option<&Value>) -> ParamTypes {
     let mut types = ParamTypes::new();
@@ -378,24 +469,15 @@ fn param_types(tools: Option<&Value>) -> ParamTypes {
             Some(_) => continue,
             None => t,
         };
-        let props = f
-            .get("parameters")
-            .and_then(|p| p.as_object())
-            .and_then(|p| p.get("properties"))
-            .and_then(|p| p.as_object());
-        let mut m = Map::new();
-        for (k, v) in props.into_iter().flatten() {
-            m.insert(k.clone(), v.as_object().and_then(|v| v.get("type")).cloned().unwrap_or(Value::Null));
-        }
         if let Some(Value::String(name)) = f.get("name") {
-            types.insert(name.clone(), m);
+            types.insert(name.clone(), prop_types(f));
         }
     }
     types
 }
 
 /// String unless the schema says otherwise (llama.cpp / vLLM qwen3coder behaviour).
-fn convert(value: &str, typ: &Value) -> Value {
+pub(crate) fn convert(value: &str, typ: &Value) -> Value {
     let is_string = match typ {
         Value::String(s) => s == "string",
         Value::Array(a) => a.iter().any(|x| x == "string"),
@@ -444,6 +526,12 @@ fn parse_call(body: &str, types: &ParamTypes) -> Option<(Value, Value)> {
     args.is_object().then_some((Value::String(name), args))
 }
 
+/// The answer without a leading `</think>`. With thinking off the prompt ends in `<think></think>`, and the model
+/// sometimes starts its answer by closing that block once more.
+fn after_second_close(text: &str) -> &str {
+    text.trim_start_matches(py::is_space).strip_prefix("</think>").unwrap_or(text)
+}
+
 pub struct Parsed {
     pub reasoning: Option<String>,
     pub content: String,
@@ -457,13 +545,17 @@ pub fn random_hex(n_bytes: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Generated text (stop token removed) -> (reasoning or None, content, tool_calls). `thinking`: the prompt ended
+/// Generated text (stop token removed) -> (reasoning or None, content, tool_calls), in the model's dialect. Glimmer:
+/// glimmer::parse_output (`thinking` is not used: its reasoning is its `self` messages). Qwen4: `thinking`: the prompt ended
 /// in an open `<think>`, so everything before `</think>` is reasoning (all of it if the model never closed the
-/// block). `tools`: the request's tools; without them (none sent, or tool_choice "none") no output is a tool call.
+/// block). Without it the prompt ended in a closed, empty block; after_second_close() applies. `tools`: the request's tools; without them (none sent, or tool_choice "none") no output is a tool call.
 /// `finished`: the reply ended on a stop token or stop string; only then may the last call lack its `</tool_call>`
 /// (its function block must still be complete). If any call is malformed, undeclared or cut off, every call stays in
 /// content as text; otherwise the text around the calls (before, between, after) is content.
-pub fn parse_output(text: &str, thinking: bool, tools: Option<&Value>, finished: bool) -> Parsed {
+pub fn parse_output(dialect: Dialect, text: &str, thinking: bool, tools: Option<&Value>, finished: bool) -> Parsed {
+    if dialect == Dialect::Glimmer {
+        return glimmer::parse_output(text, tools, finished);
+    }
     let mut reasoning = None;
     let mut text = text.to_string();
     if thinking {
@@ -475,6 +567,8 @@ pub fn parse_output(text: &str, thinking: bool, tools: Option<&Value>, finished:
             if r.trim_start_matches(py::is_space).starts_with("<think>") { r.replacen("<think>", "", 1) } else { r };
         reasoning = Some(py::strip(&r).to_string());
         text = rest;
+    } else {
+        text = after_second_close(&text).to_string();
     }
     let mut calls = Vec::new();
     let tools_on = tools.map(py::truthy).unwrap_or(false);
@@ -555,7 +649,7 @@ impl IncrementalDecoder {
 }
 
 /// Byte length of the longest suffix of text that is a proper prefix of tag (text that may still become tag).
-fn partial(text: &str, tag: &str) -> usize {
+pub(crate) fn partial(text: &str, tag: &str) -> usize {
     let ends: Vec<usize> = tag.char_indices().map(|(i, _)| i).skip(1).collect(); // proper prefixes, by end
     for &n in ends.iter().rev() {
         if text.ends_with(&tag[..n]) {
@@ -592,9 +686,10 @@ fn floor_boundary(s: &str, mut i: usize) -> usize {
 /// stream is quadratic in its length in memory traffic (a few copies of the output per token); fine at agent
 /// reply lengths, not optimized.
 pub struct StreamParser {
+    pub dialect: Dialect,
     pub thinking: bool,
-    types: ParamTypes,
-    tools_on: bool, // as parse_output: without tools no text is a tool call
+    pub(crate) types: ParamTypes,
+    pub(crate) tools_on: bool, // as parse_output: without tools no text is a tool call
     stops: Vec<String>,
     pub raw: String, // decoded text, cut at a stop string once one is seen
     pub stopped: bool,
@@ -613,10 +708,12 @@ pub struct StreamParser {
 pub type Deltas = Vec<Value>;
 
 impl StreamParser {
-    pub fn new(thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> StreamParser {
+    pub fn new(dialect: Dialect, thinking: bool, tools: Option<&Value>, stop: Option<&Value>) -> StreamParser {
+        let glimmer = dialect == Dialect::Glimmer;
         StreamParser {
-            thinking,
-            types: param_types(tools),
+            dialect,
+            thinking: thinking || glimmer,
+            types: if glimmer { glimmer::tool_types(tools) } else { param_types(tools) },
             tools_on: tools.map(py::truthy).unwrap_or(false),
             stops: stop_list(stop),
             raw: String::new(),
@@ -675,8 +772,11 @@ impl StreamParser {
             let hold = self.stops.iter().map(|s| partial(text, s)).max().unwrap_or(0);
             text = &text[..text.len() - hold];
         }
+        if self.dialect == Dialect::Glimmer {
+            return glimmer::emit(self, text, fin, finished);
+        }
         let mut out = vec![];
-        let mut rest: Option<&str> = Some(text);
+        let rest: Option<&str>;
         if self.thinking {
             if self.think_end.is_none() {
                 let start = floor_boundary(text, self.think_searched.saturating_sub(7));
@@ -705,6 +805,12 @@ impl StreamParser {
             }
             let target = py::strip(r).to_string();
             out.extend(delta("reasoning_content", &mut self.reasoning, target)?);
+        } else {
+            let start = text.trim_start_matches(py::is_space);
+            if !fin && start.len() < 8 && "</think>".starts_with(start) {
+                return Ok(out); // may still become the tag parse_output drops
+            }
+            rest = Some(after_second_close(text));
         }
         let Some(rest) = rest else { return Ok(out) };
         let Some(i) = rest.find("<tool_call>").filter(|_| self.tools_on) else {
@@ -759,7 +865,7 @@ impl StreamParser {
     }
 }
 
-fn delta(key: &str, sent: &mut String, target: String) -> Result<Option<Value>, String> {
+pub(crate) fn delta(key: &str, sent: &mut String, target: String) -> Result<Option<Value>, String> {
     if target.starts_with(sent.as_str()) {
         if target.len() <= sent.len() {
             return Ok(None);
@@ -794,13 +900,13 @@ mod tests {
     fn tool_calls_need_declared_tools_and_complete_markup() {
         let tools = json!([{"type": "function", "function": {"name": "ls", "parameters": {"properties": {}}}}]);
         let call = "<tool_call>\n<function=ls>\n</function>\n</tool_call>";
-        assert_eq!(parse_output(call, false, Some(&tools), true).calls.len(), 1);
-        assert!(parse_output(call, false, None, true).calls.is_empty()); // no tools / tool_choice none
+        assert_eq!(parse_output(Dialect::Qwen, call, false, Some(&tools), true).calls.len(), 1);
+        assert!(parse_output(Dialect::Qwen, call, false, None, true).calls.is_empty()); // no tools / tool_choice none
         let other = call.replace("=ls", "=rm");
-        assert!(parse_output(&other, false, Some(&tools), true).calls.is_empty()); // undeclared
+        assert!(parse_output(Dialect::Qwen, &other, false, Some(&tools), true).calls.is_empty()); // undeclared
         let cut = "<tool_call>\n<function=ls>\n<parameter=a>\nx";
-        assert!(parse_output(cut, false, Some(&tools), true).calls.is_empty()); // incomplete at the stop token
-        let p = parse_output(&format!("{call} after"), false, Some(&tools), true);
+        assert!(parse_output(Dialect::Qwen, cut, false, Some(&tools), true).calls.is_empty()); // incomplete at the stop token
+        let p = parse_output(Dialect::Qwen, &format!("{call} after"), false, Some(&tools), true);
         assert_eq!(p.content, "after"); // text after a call is kept
     }
 }

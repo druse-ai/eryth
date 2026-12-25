@@ -1,8 +1,11 @@
 // Presets: the rules, the files they look at, and `eryth presets` (presets.h has the types and what main and serve call).
 #include "cli.h"
+#include "engine.h"
 #include "presets.h"
+#include <cmath>
 
-static const char* const PRESETS[] = {"fastest", "balanced", "max-context", "exact"};
+static const char* const PRESETS[] = {"fastest", "balanced", "fast-lossy", "max-context", "exact"};
+static const double FAST_LOSSY_ACCEPT = 2.0;  // fast-lossy's --fast-accept (docs/presets.md "fast-lossy")
 static const int NATIVE_CTX = 1048576;
 static const double CTX_RESERVE = 4.0e9;  // as Engine::init's ctx auto: activations, snapshots, logits
 
@@ -10,6 +13,12 @@ static std::string fmt_int(long v) {
   std::string s = std::to_string(v);
   for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(i, ",");
   return s;
+}
+static std::string jnum(double v) {
+  char t[32];
+  const int n = snprintf(t, sizeof(t), "%.9g", v);
+  if (n < 0 || n >= (int)sizeof(t)) die("jnum: %g does not fit", v);
+  return t;
 }
 static std::string fmt_gb(double b) { char t[32]; snprintf(t, sizeof(t), "%.1f GB", b / 1e9); return t; }
 
@@ -21,13 +30,21 @@ static long preset_ctx_fit(const PresetWeights& w, double ws, double weights, in
   return (long)((ws - weights - CTX_RESERVE) / per);
 }
 
+// fast-lossy's measured decode speed over balanced on this kind of Mac (docs/presets.md "fast-lossy, measured")
+static std::string fast_lossy_gain(const Preset& p, bool timed, bool m5) {
+  if (p.accept != FAST_LOSSY_ACCEPT) return "not measured at this margin";
+  if (p.draft == "dflash" && p.df_adapt == 0) return "not measured with DFlash at a fixed width";
+  if (!timed) return "gain not measured with these weights, drafts, KV width and GPU kernels";
+  return m5 ? "over balanced on M5 Max: +7.6% at 2K, +14.7% at 16K; not measured beyond 16K"
+            : "over balanced on M4 Max and M4 Pro: +7.4-7.7% at 2K, +13.3-13.4% at 16K; not measured beyond 16K";
+}
 static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const PresetReq& r0) {
   Preset p;
   p.name = r0.preset;
   if (p.name.empty()) { const char* e = getenv("QW_PRESET"); p.name = e && *e ? e : "balanced"; }
   const bool none = p.name == "none";
   if (!none && std::find(std::begin(PRESETS), std::end(PRESETS), p.name) == std::end(PRESETS))
-    die("--preset %s: use fastest, balanced, max-context, exact, or none (the engine without presets)", p.name.c_str());
+    die("--preset %s: use fastest, balanced, fast-lossy, max-context, exact, or none (the engine without presets)", p.name.c_str());
   auto over = [&](const char* f) { if (!none) p.overrides.push_back(f); };
   PresetReq r = r0;
   // --exact-plain: the exact preset when none is named, else no drafter (none loaded, as without presets)
@@ -112,15 +129,52 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
       if (!maxctx || room) p.mtpw = mtpw;
     }
   }
-  if (!none && r.serve && (p.draft == "mtp" || p.draft == "dflash") && (!p.mtpw.empty() || w.mtp_builtin)) p.mtp_sampled = 1;
+  if (!none && r.serve && (p.draft == "mtp" || p.draft == "dflash") && (!p.mtpw.empty() || w.mtp_builtin))
+    p.mtp_sampled = r.mtp > 0 ? r.mtp : 1;
 
   // ---- kernels: row split and the parallel expert list (engine defaults) change no arithmetic. Every preset but
   // exact runs fast exact decoding (eryth's default since 0.2.2, --fast-exact); fastest is where a new exact lever
-  // goes first, so today it equals balanced. A lossy lever would go here too, for fastest only, with p.lossy set.
+  // goes first, so today it equals balanced. fast-lossy is balanced plus relaxed acceptance, the one lossy lever that
+  // measured faster with drafts (docs/presets.md); fast math and the approximate head were not (with drafts).
   p.fast_exact = p.name == "exact" ? false : !r.plain;
   p.why_kernels = exact ? "--exact-plain: one decode pass per token, engine defaults"
                 : p.name == "fastest" ? "fast exact decoding: every lever that keeps plain greedy output (today: balanced's)"
                 : "fast exact decoding: row split and parallel expert list, same arithmetic per token, cheaper verify passes";
+  // fast-lossy sets its margin only where it was timed: 4-bit weights, 16-bit KV and the MTP head at the chain length
+  // balanced uses on this chip, with tensor ops where the GPU has them. Elsewhere (8 bits, DFlash, prompt lookup, an M5
+  // without tensor ops, nothing that drafts) it decodes as balanced does; --fast-accept still sets a margin there.
+  const bool head = !p.mtpw.empty() || w.mtp_builtin, nax_off = h.nax_off || (h.nax && r.nonax);  // M5 without tensor ops
+  const bool timed = w.bits == 4 && p.kv == 16 && p.draft == "mtp" && head && !nax_off && p.k == (m5 ? 2 : 1);
+  p.accept = p.name == "fast-lossy" && timed ? FAST_LOSSY_ACCEPT : 0;
+  if (r.accept >= 0) { p.accept = r.accept; p.accept_any = true; over("--fast-accept"); }
+  // lossy only where a greedy pass drafts: the CLI's drafter (main() reports again once raw flags have picked one),
+  // and in serve every greedy request (a request may ask for prompt lookup, MTP or DFlash drafts itself)
+  p.lossy = p.accept > 0 && (r.serve || p.draft != "none");
+  // A margin keeps a near-miss only if it was drafted, so the drafts offered decide the output. DFlash's adaptive
+  // width picks how many from GPU timing and --draft auto picks the drafter from it (engine_gen.mm): with a margin, a
+  // temperature-0 request would give different text from run to run (M5 Max 8-bit 16K, adaptive width: 2 of 3 streams
+  // the same, repeats_same_stream in docs/bench/fast-lossy-2026-12-18.jsonl). So with a margin DFlash drafts its full
+  // width every round (QW_DFADAPT wins), and auto is refused. Snapshots keep the drafter's context (rec_layout), so
+  // a restored state drafts as the state it was taken from.
+  if (r.df_adapt >= 0) { p.df_adapt = r.df_adapt; over("QW_DFADAPT"); }
+  else if (p.accept > 0) p.df_adapt = 0;
+  if (p.accept > 0 && r.draft_auto)
+    die("--draft auto with relaxed acceptance (--fast-accept, fast-lossy): it picks the drafter by timing, so greedy "
+        "output would change from run to run; name one (--df K or --mtp K)");
+  if (p.lossy) {
+    p.why_kernels += "; LOSSY: relaxed acceptance keeps a greedy draft within " + jnum(p.accept) +
+                     " logits of the verify row's top token, so output leaves plain greedy decoding after a few tokens";
+    if (p.draft == "dflash" && p.df_adapt == 0) {
+      p.why_kernels += "; DFlash drafts its full width every round, so GPU timing does not pick the drafts";
+      p.why_draft += "; with a margin the width is fixed";
+    }
+    p.why_kernels += "; " + fast_lossy_gain(p, timed, m5);
+  }
+  if (p.name == "fast-lossy" && !timed && r.accept < 0)
+    p.why_kernels += p.draft == "none" ? "; no margin here: nothing drafts"
+                                       : "; no margin here: fast-lossy is timed only at 4 bits with 16-bit KV and the MTP "
+                                         "head at its default chain length, on M5 and later with tensor ops" +
+                                             std::string(nax_off ? ", which are off here" : "") + " (--fast-accept 2 sets one anyway)";
   if (r.rsplit >= 0) { p.rsplit = r.rsplit; over("--fast-rsplit"); }
   if (r.puniq >= 0) { p.puniq = r.puniq; over("--fast-puniq"); }
 
@@ -143,16 +197,22 @@ static Preset preset_resolve(const PresetHost& h, const PresetWeights& w, const 
 }
 
 // ------------------------------------------------------------------ this Mac and its files
+// tensor ops: the test Engine::init makes, from the GPU's generation, the macOS version (os: 26.2 or later) and QW_NAX
+static void host_nax(PresetHost& h, bool os, const char* env) {
+  const std::string& a = h.arch;
+  const size_t n = a.size();
+  const bool gpu = n >= 3 && isdigit(a[n - 3]) && isdigit(a[n - 2]) &&
+                   (a[n - 3] - '0') * 10 + (a[n - 2] - '0') >= (a[n - 1] == 'p' ? 18 : 17);
+  h.nax = env ? atoi(env) == 1 : gpu && os;
+  h.nax_off = gpu && !h.nax;
+}
 static PresetHost preset_host() {
   PresetHost h;
   const Chip c = chip_info();
   h.name = c.name; h.arch = c.arch; h.os = c.os; h.cores = c.cores;
-  if (@available(macOS 26.2, *)) {
-    const size_t n = c.arch.size();
-    if (n >= 3 && isdigit(c.arch[n - 3]) && isdigit(c.arch[n - 2]))
-      h.nax = (c.arch[n - 3] - '0') * 10 + (c.arch[n - 2] - '0') >= (c.arch[n - 1] == 'p' ? 18 : 17);
-  }
-  if (const char* e = getenv("QW_NAX")) h.nax = atoi(e) == 1;
+  bool os = false;
+  if (@available(macOS 26.2, *)) os = true;
+  host_nax(h, os, getenv("QW_NAX"));
   h.ram = (double)[NSProcessInfo processInfo].physicalMemory;
   h.ws = (double)MTLCreateSystemDefaultDevice().recommendedMaxWorkingSetSize;
   return h;
@@ -225,10 +285,28 @@ static PresetWeights preset_weights(const std::string& model, int bits = 0) {
   }
   return w;
 }
-// QW_RSPLIT / QW_PUNIQ in the environment count as explicit flags
+// --fast-accept M and QW_FASTACC: a finite number of logits >= 0, else a clear error (inf would make invalid JSON
+// in rows, info and /props; a negative or nan margin would silently mean "not given")
+double preset_accept(const char* v, const char* what) {
+  char* end = nullptr;
+  const double m = strtod(v, &end);
+  if (end == v || *end || !std::isfinite(m) || m < 0)
+    die("%s %s: the relaxed acceptance margin is a finite number of logits >= 0 (0: keep only the top token)", what, v);
+  return m;
+}
+// QW_RSPLIT / QW_PUNIQ / QW_FASTACC / QW_DFADAPT in the environment count as explicit flags
 void preset_env(PresetReq& r) {
   if (r.rsplit < 0 && getenv("QW_RSPLIT")) r.rsplit = atoi(getenv("QW_RSPLIT"));
   if (r.puniq < 0 && getenv("QW_PUNIQ")) r.puniq = atoi(getenv("QW_PUNIQ"));
+  if (const char* v = getenv("QW_FASTACC"); r.accept < 0 && v && *v) r.accept = preset_accept(v, "QW_FASTACC");
+  if (const char* v = getenv("QW_DFADAPT"); r.df_adapt < 0 && v && *v) r.df_adapt = atoi(v) != 0;
+}
+// the settings main() and serve_main() both give the engine from the preset
+void preset_apply(Engine& e, const Preset& p) {
+  e.fast_margin = p.accept;                      // greedy passes only; fast-lossy: 2 (LOSSY), every other preset 0
+  e.margin_mtp = p.accept > 0;                   // which drafters a request can use with it (Preset::margin)
+  e.margin_df = p.margin(0) > 0;
+  if (p.df_adapt >= 0) e.df_adapt = p.df_adapt;  // fixed DFlash width with a margin (preset_resolve)
 }
 Preset preset_for(const std::string& model, const PresetReq& r) {
   PresetWeights w = preset_weights(model);
@@ -247,8 +325,15 @@ static std::string base_name(std::string p) {
 static std::string preset_draft_text(const Preset& p) {
   if (p.draft == "none") return "none";
   const std::string n = std::to_string(p.k) + (p.k == 1 ? " token" : " tokens");
-  return p.draft == "mtp" ? "MTP head, " + n + " per pass" : p.draft == "dflash" ? "DFlash, up to " + n + " per pass, adaptive"
+  return p.draft == "mtp" ? "MTP head, " + n + " per pass" : p.draft == "dflash" ? (p.df_adapt == 0 ? "DFlash, " + n + " per pass (fixed)" : "DFlash, up to " + n + " per pass, adaptive")
        : p.draft == "auto" ? "DFlash or MTP, chosen by probing" : "prompt lookup, up to " + n;
+}
+// what greedy output is, against plain greedy decoding: `eryth presets`, the startup log
+std::string preset_output_text(const Preset& p) {
+  if (p.lossy)
+    return "greedy output LOSSY: may differ from plain greedy decoding (" +
+           (p.accept > 0 ? "relaxed acceptance " + jnum(p.accept) : std::string("a lossy --fast-* flag")) + ")";
+  return p.exact() ? "greedy output = plain greedy decoding" : "greedy output = plain greedy decoding with 8-bit KV";
 }
 // the resolved settings as one JSON object: result rows, serve `info`, the server's /props. ctx: the engine's real one
 std::string preset_json(const Preset& p, int ctx) {
@@ -259,6 +344,8 @@ std::string preset_json(const Preset& p, int ctx) {
          ", \"draft\": " + jstr(p.draft) + ", \"draft_max\": " + std::to_string(p.k) + ", \"draft_sampled_mtp\": " + std::to_string(p.mtp_sampled) +
          ", \"mtp_weights\": " + q(p.mtpw.empty() ? "" : base_name(p.mtpw)) + ", \"dflash\": " + q(p.dfdir.empty() ? "" : base_name(p.dfdir)) +
          ", \"rsplit\": " + std::to_string(p.rsplit) + ", \"puniq\": " + std::to_string(p.puniq) + ", \"fast_exact\": " + (p.fast_exact ? "true" : "false") +
+         ", \"fast_accept\": " + jnum(p.accept) + ", \"dflash_adaptive\": " + (p.df_adapt != 0 ? "true" : "false") +
+         ", \"lossy\": " + (p.lossy ? "true" : "false") +
          ", \"exact\": " + (p.exact() ? "true" : "false") + ", \"fits\": " + (p.fits ? "true" : "false") +
          ", \"overrides\": " + o + "], \"why\": {\"draft\": " + jstr(p.why_draft) + ", \"kv\": " + jstr(p.why_kv) + ", \"ctx\": " + jstr(p.why_ctx) +
          ", \"kernels\": " + jstr(p.why_kernels) + "}}";
@@ -267,9 +354,8 @@ void preset_log(const Preset& p, int ctx) {
   if (!p.on()) { fprintf(stderr, "[eryth] preset none: the engine's own defaults, ctx %d, kv %d-bit\n", ctx, p.kv); return; }
   std::string o;
   for (auto& x : p.overrides) o += (o.empty() ? "; overridden by " : ", ") + x;
-  fprintf(stderr, "[eryth] preset %s: drafts %s; kv %d-bit; ctx %s%s; greedy output %s%s\n", p.name.c_str(),
-          preset_draft_text(p).c_str(), p.kv, fmt_int(ctx).c_str(), p.fast_exact ? "; fast exact" : "",
-          p.exact() ? "= plain greedy" : p.lossy ? "may differ from plain greedy" : "= plain greedy with 8-bit KV", o.c_str());
+  fprintf(stderr, "[eryth] preset %s: drafts %s; kv %d-bit; ctx %s%s; %s%s\n", p.name.c_str(),
+          preset_draft_text(p).c_str(), p.kv, fmt_int(ctx).c_str(), p.fast_exact ? "; fast exact" : "", preset_output_text(p).c_str(), o.c_str());
   fprintf(stderr, "[eryth]   drafts: %s\n[eryth]   ctx: %s\n", p.why_draft.c_str(), p.why_ctx.c_str());
 }
 
@@ -306,17 +392,20 @@ int presets_main(int argc, char** argv) {
     js += std::string(js.empty() ? "" : ", ") + "{\"model\": " + jstr(base_name(w.model)) + ", \"bits\": " + std::to_string(w.bits) +
           ", \"mtp_found\": " + (w.mtp_builtin || !w.mtp.empty() ? "true" : "false") + ", \"dflash_found\": " + (w.df.empty() ? "false" : "true") +
           ", \"presets\": {";
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < std::size(PRESETS); ++i) {
       PresetReq r; r.preset = PRESETS[i];
       const Preset p = preset_resolve(h, w, r);
       js += std::string(i ? ", " : "") + jstr(p.name) + ": " + preset_json(p, p.ctx_est);
       if (json || !p.fits) continue;
-      printf("\n  %s%s%s\n", p.name.c_str(), p.name == "balanced" ? " (default)" : "", p.name == "fastest" ? " (balanced plus any new exact lever; the same today)" : "");
+      printf("\n  %s%s\n", p.name.c_str(), p.name == "balanced" ? " (default)"
+                                         : p.name == "fastest" ? " (balanced plus any new exact lever; the same today)"
+                                         : p.name == "fast-lossy" ? (p.lossy ? " (LOSSY, opt-in: balanced plus relaxed acceptance)"
+                                                                     : " (opt-in; balanced here: no relaxed acceptance, see kernels)") : "");
       printf("    drafts   %s\n             %s\n", preset_draft_text(p).c_str(), p.why_draft.c_str());
       printf("    kv       %s\n", p.why_kv.c_str());
       printf("    context  %s tokens\n             %s\n", fmt_int(p.ctx_est).c_str(), p.why_ctx.c_str());
       printf("    kernels  %s\n", p.why_kernels.c_str());
-      printf("    output   %s\n", p.exact() ? "greedy tokens equal plain greedy decoding" : "greedy tokens equal plain greedy decoding with 8-bit KV");
+      printf("    output   %s\n", preset_output_text(p).c_str());
     }
     js += "}}";
   }
@@ -333,7 +422,7 @@ int presets_main(int argc, char** argv) {
 
 // `eryth selftest-presets` (no GPU work, no model): the rules on the Macs they were measured on, and the overrides
 int selftest_presets() {
-  unsetenv("QW_PRESET");
+  unsetenv("QW_PRESET"); unsetenv("QW_FASTACC"); unsetenv("QW_DFADAPT");
   int bad = 0, n = 0;
   auto ok = [&](const char* what, bool c) { ++n; if (!c) { ++bad; printf("FAIL %s\n", what); } };
   auto host = [](bool nax, double ram, double wired_mb) { PresetHost h; h.nax = nax; h.ram = ram * (1u << 30); h.ws = wired_mb * (1 << 20); return h; };
@@ -388,6 +477,140 @@ int selftest_presets() {
   r = req("balanced"); r.serve = true; p = preset_resolve(m5, w8, r);
   ok("serve, 8-bit: DFlash for greedy, MTP for sampled requests", p.draft == "dflash" && p.mtpw == "/c/mtp8" && p.mtp_sampled == 1);
   r = req("exact"); r.serve = true; p = preset_resolve(m4, i4, r); ok("serve, exact: no drafts for sampled requests", p.mtp_sampled == 0);
+  // the lossy preset: opt-in only, balanced's drafter plus relaxed acceptance 2, reported lossy; every other preset exact
+  auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
+  for (const char* n : {"balanced", "fastest", "exact", "max-context"}) {
+    p = preset_resolve(m5, w4, req(n));
+    ok((std::string(n) + ": no relaxed acceptance, not lossy").c_str(),
+       !p.lossy && has(preset_json(p, 4096), "\"fast_accept\": 0,") && has(preset_json(p, 4096), "\"lossy\": false"));
+  }
+  ok("the default (balanced) is exact", preset_resolve(m5, w4, PresetReq()).exact());
+  for (const PresetHost& hh : {m4, m5}) for (const PresetWeights& ww : {w4, i4}) {
+    const Preset a = preset_resolve(hh, ww, req("fast-lossy")), b = preset_resolve(hh, ww, req("balanced"));
+    const std::string j = preset_json(a, 4096);
+    ok("fast-lossy: balanced's drafter, kv16, relaxed acceptance 2, lossy, not exact",
+       a.name == "fast-lossy" && a.draft == b.draft && a.k == b.k && a.kv == 16 && a.ctx_est == b.ctx_est && a.fast_exact &&
+       a.lossy && !a.exact() && has(j, "\"fast_accept\": 2,") && has(j, "\"lossy\": true") && has(j, "\"exact\": false"));
+    ok("fast-lossy: `eryth presets` and the startup log say lossy", has(preset_output_text(a), "LOSSY") && !has(preset_output_text(b), "LOSSY"));
+  }
+  // where balanced drafts with DFlash (8 bits; 4 bits on M5 without the MTP head), at 8 bits and where nothing drafts,
+  // fast-lossy is not timed: no margin, exact, no gain quoted, said in why; --fast-accept still sets one
+  const std::pair<PresetHost, PresetWeights> untimed[] = {{m4, w8}, {m5, w8}, {m4, m8}, {m5, m8}, {m5, d4}, {m4, d4}, {m4, b4}, {m5, b4}};
+  for (const auto& [hh, ww] : untimed) {
+    for (bool sv : {false, true}) {
+      PresetReq q = req("fast-lossy"); q.serve = sv;
+      PresetReq qb = req("balanced"); qb.serve = sv;
+      const Preset a = preset_resolve(hh, ww, q), b = preset_resolve(hh, ww, qb);
+      ok("fast-lossy with DFlash, at 8 bits or without a drafter: balanced, no margin, exact, said in why",
+         a.draft == b.draft && a.k == b.k && a.accept == 0 && !a.lossy && a.exact() && a.df_adapt == -1 &&
+         has(preset_json(a, 4096), "\"fast_accept\": 0,") && has(a.why_kernels, "no margin here") && !has(a.why_kernels, "%") && !has(preset_output_text(a), "LOSSY"));
+      ok("fast-lossy without a margin: why names the missing drafter only where nothing drafts",
+         has(a.why_kernels, "nothing drafts") == (a.draft == "none"));
+    }
+  }
+  // drafts, chain lengths and KV widths nobody timed, chosen by flags: no margin and no gain; with --fast-accept 2 a
+  // margin and still no gain
+  { struct Flags { const char* name; void (*set)(PresetReq&); };
+    const Flags flags[] = {{"--spec 3", [](PresetReq& q) { q.spec = 3; }}, {"--mtp 3", [](PresetReq& q) { q.mtp = 3; }},
+                           {"--kv 8", [](PresetReq& q) { q.kv = 8; }}, {"--draft auto", [](PresetReq& q) { q.draft_auto = true; }},
+                           {"--mtp 0", [](PresetReq& q) { q.mtp = 0; }}, {"--df 3", [](PresetReq& q) { q.df = 3; }}};
+    for (const PresetHost& hh : {m4, m5}) for (const Flags& f : flags) for (bool sv : {false, true}) {
+      PresetReq q = req("fast-lossy"); q.serve = sv; f.set(q);
+      p = preset_resolve(hh, w4, q);
+      ok((std::string("fast-lossy ") + f.name + ": no margin, no gain quoted").c_str(),
+         p.accept == 0 && !p.lossy && has(p.why_kernels, "no margin here") && !has(p.why_kernels, "%"));
+      if (q.draft_auto) continue;  // refused with a margin
+      q.accept = 2; p = preset_resolve(hh, w4, q);
+      ok((std::string("fast-lossy --fast-accept 2 ") + f.name + ": a margin, no gain quoted").c_str(),
+         p.accept == 2 && !has(p.why_kernels, "%") && !has(p.why_kernels, "no margin here"));
+    } }
+  // serve sets the margin per request: the preset's only for the drafts it was timed with, --fast-accept's for every one
+  { PresetReq q = req("fast-lossy"); q.serve = true;
+    const Preset a = preset_resolve(m5, w4, q), b = preset_resolve(m4, w4, q);
+    q.accept = 1.5; const Preset c = preset_resolve(m4, w4, q);
+    ok("the preset's margin: only its own MTP chain length", a.margin(2) == 2 && a.margin(1) == 0 && a.margin(3) == 0 &&
+       a.margin(0) == 0 && b.margin(1) == 2 && b.margin(2) == 0);
+    ok("--fast-accept: every request", c.margin(0) == 1.5 && c.margin(1) == 1.5 && c.margin(3) == 1.5); }
+  { PresetReq q = req("fast-lossy"); q.accept = 2; p = preset_resolve(m5, w8, q);
+    ok("--fast-accept 2 with fast-lossy at 8 bits: lossy, an override, no timed gain claimed", p.lossy && p.accept == 2 &&
+       p.overrides.size() == 1 && has(p.why_kernels, "not measured with DFlash") && !has(p.why_kernels, "no margin here")); }
+  { PresetReq q = req("fast-lossy"); q.accept = 0; p = preset_resolve(m4, w4, q);
+    ok("--fast-accept 0 wins: fast-lossy becomes exact", !p.lossy && p.exact() && p.overrides.size() == 1 && p.overrides[0] == "--fast-accept"); }
+  { PresetReq q = req("balanced"); q.accept = 1; p = preset_resolve(m4, w4, q); ok("--fast-accept 1 with balanced: lossy", p.lossy && !p.exact()); }
+  { PresetReq q = req("fast-lossy"); q.serve = true; p = preset_resolve(m5, w4, q);
+    ok("fast-lossy in serve: same drafters as balanced", p.draft == "mtp" && p.mtp_sampled == 1 && p.lossy); }
+  // repeatable greedy output: with a margin DFlash drafts its full width every round (QW_DFADAPT wins); without one the
+  // engine keeps its adaptive width. Lossy only where something drafts. The engine takes the margin and the width.
+  { PresetReq qa = req("balanced"); qa.accept = 2;
+    const Preset a = preset_resolve(m5, w8, qa), b = preset_resolve(m5, w8, req("balanced"));
+    ok("a margin with 8-bit DFlash: fixed width, said in settings and why", a.draft == "dflash" && a.df_adapt == 0 &&
+       has(preset_json(a, 4096), "\"dflash_adaptive\": false") && has(a.why_kernels, "full width") &&
+       has(a.why_kernels, "GPU timing does not pick the drafts"));
+    ok("balanced: the engine's adaptive width", b.df_adapt == -1 && has(preset_json(b, 4096), "\"dflash_adaptive\": true"));
+    Engine ea, eb; eb.df_adapt = 1; preset_apply(ea, a); preset_apply(eb, b);
+    ok("preset_apply: margin 2, fixed width; balanced margin 0, width untouched",
+       ea.fast_margin == 2 && ea.df_adapt == 0 && eb.fast_margin == 0 && eb.df_adapt == 1); }
+  // the gain the why text states is per chip and context length, measured rows only: none claimed past 16K
+  { const Preset a4 = preset_resolve(m5, w4, req("fast-lossy")), m44 = preset_resolve(m4, w4, req("fast-lossy"));
+    ok("fast-lossy why: the gain per chip and length", has(a4.why_kernels, "+14.7% at 16K") &&
+       has(a4.why_kernels, "not measured beyond 16K") && has(m44.why_kernels, "+13.3-13.4% at 16K") &&
+       !has(m44.why_kernels, "near zero")); }
+  // which Macs have tensor ops, and which M5s run without them
+  { struct { const char* arch; bool os; const char* env; bool nax, off; } hosts[] = {
+      {"applegpu_g17s", true, nullptr, true, false}, {"applegpu_g17s", true, "0", false, true}, {"applegpu_g17s", true, "1", true, false},
+      {"applegpu_g17s", false, nullptr, false, true}, {"applegpu_g17s", false, "0", false, true}, {"applegpu_g17p", true, nullptr, false, false},
+      {"applegpu_g16s", true, nullptr, false, false}, {"applegpu_g16s", false, nullptr, false, false}, {"applegpu_g16s", true, "0", false, false}};
+    for (const auto& x : hosts) {
+      PresetHost hh; hh.arch = x.arch; host_nax(hh, x.os, x.env);
+      ok("tensor ops from the GPU, macOS and QW_NAX", hh.nax == x.nax && hh.nax_off == x.off); } }
+  // an M5 without tensor ops (--no-nax, QW_NAX=0, macOS before 26.2): nobody timed that, with either chain length
+  for (int k : {-1, 1, 2}) for (int how : {0, 1, 2}) {
+    PresetHost hh = m5; PresetReq q = req("fast-lossy"); q.mtp = k;
+    if (how == 0) q.nonax = true;
+    else { hh = PresetHost(); hh.arch = "applegpu_g17s"; hh.ram = m5.ram; hh.ws = m5.ws; host_nax(hh, how == 1, how == 1 ? "0" : nullptr); }
+    p = preset_resolve(hh, w4, q);
+    ok("M5 without tensor ops: no margin, no gain quoted, said in why", p.draft == "mtp" && p.accept == 0 && !p.lossy &&
+       has(p.why_kernels, "no margin here") && has(p.why_kernels, "tensor ops, which are off here") && !has(p.why_kernels, "%"));
+    q.accept = 2; p = preset_resolve(hh, w4, q);
+    ok("M5 without tensor ops, --fast-accept 2: a margin, no gain quoted", p.lossy && has(p.why_kernels, "GPU kernels") && !has(p.why_kernels, "%")); }
+  p = preset_resolve(m4, w8, req("fast-lossy"));
+  ok("no margin on an M4: nothing about tensor ops being off", has(p.why_kernels, "no margin here") && !has(p.why_kernels, "off here"));
+  // serve --mtp K (eryth server --mtp K): the settings are those of the requests, which all draft K tokens
+  for (const PresetHost& hh : {m4, m5}) for (int k : {1, 2, 3}) for (bool acc : {false, true}) {
+    PresetReq q = req("fast-lossy"); q.serve = true; q.mtp = k; q.dfdir = "off"; if (acc) q.accept = 2;
+    p = preset_resolve(hh, w4, q);
+    ok("serve --mtp K: lossy exactly when its requests get a margin", p.draft == "mtp" && p.k == k && p.mtp_sampled == k &&
+       p.lossy == (p.margin(k) > 0) && p.lossy == (acc || k == (hh.nax ? 2 : 1))); }
+  { PresetReq q = req("fast-lossy"); q.mtp = 2; p = preset_resolve(m5, d4, q);
+    ok("--mtp 2 without an MTP head: no margin", p.accept == 0 && !p.lossy); }
+  // the engine keeps a drafter's context independent of older requests only for the drafters that can get a margin
+  { PresetReq q = req("fast-lossy"); q.serve = true; q.mtpw = "/y"; q.dfdir = "/x";
+    Engine a, b, c;
+    preset_apply(a, preset_resolve(m5, w4, q));
+    q.accept = 2; preset_apply(b, preset_resolve(m5, w4, q));
+    preset_apply(c, preset_resolve(m5, w4, req("balanced")));
+    ok("preset_apply: fast-lossy's margin is for MTP drafts, --fast-accept's for both, balanced has none",
+       a.margin_mtp && !a.margin_df && b.margin_mtp && b.margin_df && !c.margin_mtp && !c.margin_df); }
+  { PresetReq q = req("fast-lossy"); q.plain = true; p = preset_resolve(m5, w4, q);
+    ok("fast-lossy --exact-plain: nothing drafts, not lossy", p.draft == "none" && !p.lossy && p.exact() && !has(preset_output_text(p), "LOSSY"));
+    q = req("fast-lossy"); q.diag = true; p = preset_resolve(m5, w4, q); ok("fast-lossy diagnostic run: not lossy", !p.lossy);
+    q = req("fast-lossy"); q.plain = true; q.serve = true; p = preset_resolve(m5, w4, q);
+    ok("fast-lossy --exact-plain in serve: no margin for the drafts a request may ask for", p.accept == 0 && !p.lossy && p.exact());
+    q.accept = 2; p = preset_resolve(m5, w4, q);
+    ok("--exact-plain --fast-accept 2 in serve: lossy (a request may draft)", p.accept == 2 && p.lossy); }
+  { PresetReq q = req("fast-lossy"); q.df_adapt = 1; q.accept = 2; p = preset_resolve(m5, w8, q);
+    ok("QW_DFADAPT=1 wins over the fixed width", p.df_adapt == 1 && p.overrides.size() == 2 && p.overrides[1] == "QW_DFADAPT"); }
+  // QW_FASTACC counts as --fast-accept (it made CLI and serve lossy without saying so before preset_env read it)
+  setenv("QW_FASTACC", "1.5", 1); setenv("QW_DFADAPT", "1", 1);
+  { PresetReq q = req("balanced"); preset_env(q); p = preset_resolve(m5, w8, q);
+    ok("QW_FASTACC=1.5 with balanced: margin 1.5, lossy, an override", q.accept == 1.5 && p.accept == 1.5 && p.lossy && !p.exact() &&
+       has(preset_output_text(p), "LOSSY") && std::count(p.overrides.begin(), p.overrides.end(), std::string("--fast-accept")) == 1);
+    ok("QW_DFADAPT=1 read as a flag", q.df_adapt == 1 && p.df_adapt == 1);
+    q = req("fast-lossy"); q.accept = 0; preset_env(q); p = preset_resolve(m5, w8, q);
+    ok("--fast-accept 0 beats QW_FASTACC", q.accept == 0 && !p.lossy && p.exact()); }
+  unsetenv("QW_FASTACC"); unsetenv("QW_DFADAPT");
+  { PresetReq q = req("fast-lossy"); preset_env(q); ok("no QW_FASTACC: not given", q.accept == -1 && q.df_adapt == -1); }
+  ok("preset_accept reads a margin", preset_accept("2", "--fast-accept") == 2 && preset_accept("0.25", "x") == 0.25);
   r = req("none"); p = preset_resolve(m4, w4, r); ok("none: raw defaults", p.kv == 16 && p.ctx == 32768 && p.mtpw.empty() && p.dfdir.empty() && p.rsplit == 1 && p.fast_exact && !p.on());
   r.serve = true; p = preset_resolve(m4, w4, r); ok("none in serve: ctx auto", p.ctx == 0);
   setenv("QW_PRESET", "none", 1);

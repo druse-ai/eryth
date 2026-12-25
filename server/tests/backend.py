@@ -35,14 +35,15 @@ class EngineError(RuntimeError):
 
 
 class _Harness:
-    def __init__(self):
+    def __init__(self, model_dir):
+        self.model_dir = model_dir
         self.proc = None
         self.lock = threading.Lock()
 
     def __call__(self, op, **fields):
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
-                self.proc = subprocess.Popen([BIN, "server", "--harness", "--model", str(MODEL_DIR)],
+                self.proc = subprocess.Popen([BIN, "server", "--harness", "--model", str(self.model_dir)],
                                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             self.proc.stdin.write(json.dumps({"op": op, **fields}) + "\n")
             self.proc.stdin.flush()
@@ -52,32 +53,48 @@ class _Harness:
         return r
 
 
-harness = _Harness()
+_harnesses = {}
+
+
+def harness_for(model_dir):
+    """One harness process per model directory."""
+    key = str(Path(model_dir).resolve())
+    if key not in _harnesses:
+        _harnesses[key] = _Harness(model_dir)
+    return _harnesses[key]
+
+
+harness = harness_for(MODEL_DIR)
+
+
+def _dialect(dialect):
+    """The ops that depend on the chat format take an explicit dialect ("qwen" or "glimmer"); default: Qwen4."""
+    return {} if dialect is None else {"dialect": dialect}
 
 
 class ChatFormat:
     def __init__(self, model_dir):
-        assert Path(model_dir) == Path(MODEL_DIR), "the harness serves MODEL_DIR"
-        info = harness("info")
-        self.stop_ids, self.im_end = info["stop_ids"], info["im_end"]
+        self.h = harness_for(model_dir)
+        info = self.h("info")
+        self.stop_ids, self.im_end, self.dialect = info["stop_ids"], info["im_end"], info["dialect"]
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
-        return harness("render", messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                       kwargs=kwargs)["text"]
+        return self.h("render", messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                      kwargs=kwargs)["text"]
 
     def encode(self, text):
-        return harness("encode", text=text)["ids"]
+        return self.h("encode", text=text)["ids"]
 
     def decode(self, ids):
-        return harness("decode", ids=list(ids))["text"]
+        return self.h("decode", ids=list(ids))["text"]
 
 
-def normalize_messages(messages):
-    return harness("normalize", messages=messages)["messages"]
+def normalize_messages(messages, dialect=None):
+    return harness("normalize", messages=messages, **_dialect(dialect))["messages"]
 
 
-def template_kwargs(body):
-    return harness("template_kwargs", body=body)["kwargs"]
+def template_kwargs(body, dialect=None):
+    return harness("template_kwargs", body=body, **_dialect(dialect))["kwargs"]
 
 
 def thinking_on(kwargs):
@@ -88,25 +105,26 @@ def find_stop(text, stops, start=0):
     return harness("find_stop", text=text, stops=stops, start=start)["index"]
 
 
-def parse_output(text, thinking, tools=None, finished=True):
-    r = harness("parse", text=text, thinking=thinking, tools=tools, finished=finished)
+def parse_output(text, thinking, tools=None, finished=True, dialect=None):
+    r = harness("parse", text=text, thinking=thinking, tools=tools, finished=finished, **_dialect(dialect))
     return r["reasoning"], r["content"], r["calls"]
 
 
 class IncrementalDecoder:
     def __init__(self, fmt):
-        self.h = harness("dec_new")["h"]
+        self.hh = getattr(fmt, "h", harness)  # the harness of fmt's model
+        self.h = self.hh("dec_new")["h"]
 
     def add(self, ids):
-        return harness("dec_add", h=self.h, ids=list(ids))["piece"]
+        return self.hh("dec_add", h=self.h, ids=list(ids))["piece"]
 
     def flush(self):
-        return harness("dec_flush", h=self.h)["piece"]
+        return self.hh("dec_flush", h=self.h)["piece"]
 
 
 class StreamParser:
-    def __init__(self, thinking, tools=None, stop=None):
-        self.h = harness("parser_new", thinking=thinking, tools=tools, stop=stop)["h"]
+    def __init__(self, thinking, tools=None, stop=None, dialect=None):
+        self.h = harness("parser_new", thinking=thinking, tools=tools, stop=stop, **_dialect(dialect))["h"]
         self.stopped = False
 
     def _do(self, op, **kw):

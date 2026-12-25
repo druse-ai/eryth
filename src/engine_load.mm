@@ -62,11 +62,11 @@ id<MTLComputePipelineState> Engine::pso(const std::string& name) {
   return p;
 }
 
-id<MTLBuffer> Engine::mk(size_t bytes, bool shared) {
+id<MTLBuffer> Engine::raw(size_t bytes, bool shared) {
   id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(bytes, 16)
                                      options:shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
   if (!b) die("alloc %zu failed", bytes);
-  return b;
+  return watched(b);
 }
 
 void Engine::wait_ok(id<MTLCommandBuffer> cb, const char* what) {
@@ -78,6 +78,7 @@ void Engine::wait_ok(id<MTLCommandBuffer> cb, const char* what) {
 
 void Engine::init(const std::string& dir, int nsg_override, int ctx) {
   if (kvbits != 8 && kvbits != 16) die("--kv must be 8 or 16");
+  model_dir = dir;
   bk8 = kvbits == 8 && !(getenv("QW_BK8") && atoi(getenv("QW_BK8")) == 0);
   if (getenv("QW_KS")) kspl = atoi(getenv("QW_KS"));
   // tuning overrides: only geometries the kernels support (others divide by zero, skip work or overflow arrays)
@@ -225,8 +226,20 @@ void Engine::load_block(Layer& l, const std::string& p) {
     if (gw.shape != std::vector<int64_t>{S.NE, S.HID}) die("%sgate.weight: expected %dx%d", m.c_str(), S.NE, S.HID);
     l.rd_buf = st.bufs[gw.file]; l.rd_off = gw.off + st.bdelta[gw.file];
     if (l.rd_off % 2) die("misaligned tensor %sgate.weight", m.c_str());
-  } else l.router_q = mat(m + "gate", S.NE, S.HID);
-  l.sgate = mat(m + "shared_expert_gate", 1, S.HID);
+  } else l.router_q = st.q(m + "gate", S.NE, S.HID);
+  // the router and shared-expert gates may be wider than the model (mlx-lm's 4-bit conversions often keep them at 8
+  // bits); both at one width per layer, and one such width per model
+  l.sgate = st.q(m + "shared_expert_gate", 1, S.HID);
+  const int gb = l.sgate.bits;
+  if (!l.router_dense && l.router_q.bits != gb)
+    die("%s: router gate %d-bit, shared-expert gate %d-bit: one width for both is supported", m.c_str(), l.router_q.bits, gb);
+  if (gb != bits) {
+    if (gb != 4 && gb != 8) die("%sshared_expert_gate is %d-bit: 4 or 8 supported", m.c_str(), gb);
+    if (gate_bits && gate_bits != gb) die("%s: gates of two widths besides the model's (%d and %d)", m.c_str(), gate_bits, gb);
+    if (lib) die("%s: %d-bit gates found after the kernels were compiled", m.c_str(), gb);
+    gate_bits = gb;
+    l.gate_alt = true;
+  }
   l.eg = mat(m + "switch_mlp.gate_proj", S.NE * S.FFN, S.HID); l.eu = mat(m + "switch_mlp.up_proj", S.NE * S.FFN, S.HID);
   l.ed = mat(m + "switch_mlp.down_proj", S.NE * S.HID, S.FFN);
   l.sg_ = mat(m + "shared_expert.gate_proj", S.FFN, S.HID); l.su = mat(m + "shared_expert.up_proj", S.FFN, S.HID);
@@ -263,6 +276,7 @@ void Engine::build_model() {
   invf = [dev newBufferWithBytes:inv.data() length:inv.size() * 4 options:MTLResourceStorageModeShared];
   fprintf(stderr, "[eryth] %d delta layers, %d attention layers, router %s, hc_norm[0]=%.4f\n", nlin, natt,
           L[0].router_dense ? "bf16" : "quantized", smallv[L[0].hcA_norm]);
+  if (gate_bits) fprintf(stderr, "[eryth] router and shared-expert gates: %d-bit\n", gate_bits);
 }
 
 void Engine::setup_ple(const std::string& pp) {
@@ -331,6 +345,7 @@ void Engine::compile() {
                               @"GUSG" : @(gusg), @"GUR" : @(gur), @"MDSG" : @(mdsg), @"HSPLIT" : @(hsplit), @"KV8" : @(kvbits == 8 ? 1 : 0), @"KS" : @(kspl), @"BK8" : @(bk8 ? 1 : 0), @"QBK" : @(qbk)}.mutableCopy;
   shape_macros(S, macros);  // the model's shapes, as compile-time constants
   macros[@"SSQS"] = @(SSQS);
+  if (gate_bits) macros[@"GATE_BITS"] = @(gate_bits);  // router_*g_* and qmm_fg: the wider gates' kernels
   // decode kernel variants (bit mask, QW_DX overrides; see DX in kernels.metal)
   macros[@"DX"] = @(dx);
   macros[@"ERYTH_TILE"] = @(ERYTH_TILE);  // TILE mode and the certified head (compile-time, default 0)
@@ -348,6 +363,7 @@ void Engine::compile() {
   macros[@"TLB"] = @(tlb);  // TILE mode (DX & 0x1000000): 8-row blocks per simdgroup (QW_TLB)
   if (getenv("QW_TLU")) macros[@"TLU"] = @(atoi(getenv("QW_TLU")));  // TILE mode: groups in flight (QW_TLU)
   if (getenv("QW_TLT")) macros[@"TLT"] = @(atoi(getenv("QW_TLT")));  // TILE mode: MMA input type (QW_TLT)
+  kernel_macros = macros;
   std::vector<std::string> nv;
   std::vector<id<MTLLibrary>> nl;
   auto build = [&](NSDictionary* m, MTLLanguageVersion lv) {
@@ -435,6 +451,7 @@ void Engine::reset() {
   memset(dconv.contents, 0, dconv.length);
   memset(dstate.contents, 0, dstate.length);
   memset(pconv.contents, 0, pconv.length);
-  cur = 0; pending_commit = 0; mtp_pend = 0; df_n = 0;
+  cur = 0; pending_commit = 0; mtp_pend = 0; mtp_gap = false; df_n = 0;
   n_tokens = 0; live_toks.clear(); nextlog.clear();
+  live_imgs.clear(); set_positions();
 }

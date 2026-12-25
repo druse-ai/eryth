@@ -4,9 +4,15 @@
 #include "common.h"
 #include "json.h"
 #include "shape.h"
+#include "vision.h"
+#include "wipe.h"
+#include <memory>
 #include "store.h"
 
 // ------------------------------------------------------------------ engine
+class JsonConstraint;
+struct JsonSampler;
+
 struct Layer {
   bool linear;
   QMat hcA_down, hcA_inj, hcA_up, hcM_down, hcM_inj, hcM_up;
@@ -23,15 +29,18 @@ struct Layer {
   bool router_dense;
   id<MTLBuffer> rd_buf; size_t rd_off = 0;
   QMat router_q, sgate, eg, eu, ed, sg_, su, sd;
+  bool gate_alt = false;  // router and shared-expert gates at gate_bits, not the model's bits
 };
 
 struct Engine {
+  std::string model_dir;
   Shape S;  // the model's shapes (config.json), set in init before any weight is read
   id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib;
   Store st;
   bool vlm = false;  // mlx-vlm key layout
   std::string pre;   // "model." or "language_model.model."
   int bits = 4, nsg = 2, maxctx = 32768;
+  int gate_bits = 0;  // the gates' bit width where a snapshot keeps them wider than the model's (0: none do)
   std::vector<Layer> L;
   QMat embed, lmhead, mix_down, mix_up; size_t mix_norm = 0;
   // PLE
@@ -79,7 +88,11 @@ struct Engine {
   int decode_tg(const std::string& name) const;
   id<MTLComputePipelineState> make_pso(id<MTLFunction> f, const std::string& name, NSError** err);
   id<MTLComputePipelineState> pso(const std::string& name);
-  id<MTLBuffer> mk(size_t bytes, bool shared = false);
+  id<MTLBuffer> raw(size_t bytes, bool shared = false);
+  id<MTLBuffer> mk(size_t bytes, bool shared = false) { id<MTLBuffer> b = raw(bytes, shared); wiper.hold(b); return b; }
+  // Buffers from mk() are scratch and state that purge() may overwrite; what holds weights comes from raw(), and so does
+  // what is let go earlier than the engine, which is shredded then.
+  Wiper wiper;
   // Wait for a command buffer and stop the engine if the GPU did not complete it: state it was mutating (KV, delta
   // states, snapshot copies) is then unknown, so nothing may be published from it. The server restarts the engine.
   static void wait_ok(id<MTLCommandBuffer> cb, const char* what);
@@ -118,9 +131,21 @@ struct Engine {
   std::vector<id<MTLBuffer>> df_wbufs;
   id<MTLBuffer> dfRK, dfRV, dfCapP, dfH, dfXn, dfXc, dfDyn, dfQ, dfK, dfV, dfQo, dfKb, dfVb, dfOp, dfML, dfAo, dfO, dfGt, dfUp, dfAct, dfT;
   int df_n = 0;                  // context positions entered into the drafter's KV ring (positions 0..df_n-1)
+  // the KV ring (dfRK, dfRV): per layer, df_W slots of 2 KV heads x 128 bf16; position p lives in slot p % df_W
+  static const int DF_LAYERS = 5;
+  static const size_t DF_SLOT_BYTES = (size_t)2 * 128 * 2;
   int df_from = INT_MAX;         // capture: target rows at positions >= df_from go to df_dst row (pos - df_from)
   id<MTLBuffer> df_dst;
   int df_k = 0;                  // drafts per round in live generation (0: off)
+  // A margin (fast_margin) keeps a near-miss because it was drafted, so the drafter's context decides the output. When
+  // DFlash requests can have one (margin_df), the loops that do not draft with DFlash enter the rows they generate into
+  // its KV ring too: those slots would otherwise hold what an older request left there. Without a margin DFlash drafts
+  // cannot change the output, and these loops capture nothing. live_generate starts it (df_from); df_gen_pass goes
+  // before each pass of rows at position p, and enters the captured rows when the pass would not fit next to them;
+  // df_gen_end enters the rest, up to end_pos.
+  static const int DF_PEND = 64;  // captured rows waiting for entry, at most (the smallest window df_config takes)
+  void df_gen_pass(id<MTLCommandBuffer> cb, int p, int rows);
+  void df_gen_end(int end_pos);
   struct DFP { uint32_t rows, pos0, nctx, W; float eps; uint32_t side, src_ld, dst_ld, cols; int32_t mask_tok; };
 
   // quantize a BF16 [rows, K] tensor of the drafter file to the model's affine format (groups of 64)
@@ -167,8 +192,11 @@ struct Engine {
     int n = 0, s = 0;          // tokens; positions [0, s) shared with live, [s, n) in kv
     std::vector<int> toks;
     std::vector<float> nextlog;
-    id<MTLBuffer> rec, kv;      // rec: delta states + delta conv + PLE conv; kv: private KV for [s, n)
+    id<MTLBuffer> rec, kv;      // rec: rec_layout(df_slots); kv: private KV for [s, n)
+    std::vector<ImgSpan> imgs;  // the images in toks
     uint64_t used = 0;          // last created/restored (eviction order: least recently used first)
+    int df_n = 0, df_slots = 0; // the DFlash drafter's context end, and the KV ring slots [0, df_slots) in rec
+    bool mtp_gap = false;
   };
   std::vector<Snap> snaps;
   uint64_t snap_tick = 0;
@@ -183,8 +211,17 @@ struct Engine {
   bool fits(size_t need) const { return (size_t)dev.currentAllocatedSize + need <= snap_budget(); }
   // evict the least recently used snapshot other than keep; false if there is none
   bool evict_lru(const Snap* keep);
-  // delta states, delta conv states, PLE conv state and, with an MTP head, the pending MTP row (hkeep row 0)
-  size_t rec_bytes() const;
+  // What a snapshot's rec buffer holds, in order: the delta states (slot cur), delta conv states, PLE conv state,
+  // with an MTP head the pending MTP row (hkeep row 0), and with a DFlash drafter slots [0, df_slots) of each layer
+  // of its KV ring, so a restored state drafts as the state it was taken from (not from slots a later generation
+  // wrote, read back as older positions); with a margin the drafts decide the output. Pure: selftest-snap.
+  enum RecBuf { REC_DSTATE, REC_DCONV, REC_PCONV, REC_HKEEP, REC_DFRK, REC_DFRV };
+  struct RecPart { RecBuf buf; size_t live, rec, size; };  // live buffer offset, rec offset, bytes
+  std::vector<RecPart> rec_layout(int df_slots) const;
+  size_t rec_bytes(int df_slots) const;
+  // the ring slots a snapshot keeps: every slot a position below max(df_n, n_tokens) maps to (the drafter reads
+  // positions up to df_n, and a later prefill enters only positions from n_tokens on)
+  int df_snap_slots() const { return has_df ? std::min(df_W, std::max(df_n, n_tokens)) : 0; }
   size_t state_bytes() const { return (size_t)S.NVH * S.DV * S.DK * 4; }  // one delta layer's recurrent state
   size_t pconv_bytes() const { return (size_t)(S.PLE_CONVK - 1) * S.NGRAM * S.HCD * 2; }  // the PLE conv state
   // a snapshot's KV segment per attention layer: K and V rows of each KV head, indexer keys, block keys
@@ -203,14 +240,46 @@ struct Engine {
   // fold the conv rows of the last pass into the conv states, so the live recurrent state is self-contained
   void flush_commit();
   // copy the recurrent state between the live buffers and a snapshot's rec buffer
-  void rec_copy(id<MTLBlitCommandEncoder> bl, id<MTLBuffer> rec, bool to_snap);
+  void rec_copy(id<MTLBlitCommandEncoder> bl, id<MTLBuffer> rec, bool to_snap, int df_slots);
+  // the CPU side of take_snapshot / restore_snapshot: tokens, images, logits, positions, drafter context end
+  Snap snap_meta(const std::string& name);
+  void restore_meta(const Snap& x);
   Snap* find_snap(const std::string& name);
   void drop_snap(const std::string& name) {
-    for (size_t i = 0; i < snaps.size(); ++i) if (snaps[i].name == name) { snaps.erase(snaps.begin() + i); return; }
+    for (size_t i = 0; i < snaps.size(); ++i) if (snaps[i].name == name) { erase_snap(i); return; }
   }
+  void erase_snap(size_t i) {
+    Wiper::shred(queue, {snaps[i].rec, snaps[i].kv});
+    snaps.erase(snaps.begin() + i);
+  }
+  void purge();  // reset(), and in a private process overwrite what the live state was; snapshots stay
   // the snapshot's size in bytes, or 0 if it does not fit in the memory budget even after evicting all others
   size_t take_snapshot(const std::string& name);
   void restore_snapshot(Snap& x0);
+
+  // ------------------------------------------------------------ images (vision.mm, docs/vision.md)
+  std::shared_ptr<Vision> vis;  // the tower; its kernels are compiled for the first image
+  std::string vis_err; bool vis_checked = false;
+  NSDictionary* kernel_macros = nil;  // what compile() built the kernels with
+  std::map<std::string, id<MTLComputePipelineState>> P3;  // the kernels that use positions, with 3 axes
+  std::vector<ImgSpan> live_imgs;     // the images in the live state
+  id<MTLBuffer> rope_tab = nil;       // positions of its first rope_nd[0] tokens; nil: no images, text kernels
+  int rope_nd[2] = {0, 0};            // later tokens: index + rope_nd[1]
+  id<MTLBuffer> img_feat = nil, img_rows = nil;  // features for the prefill in progress, and a chunk's rows in them
+  std::vector<int> img_at;            // feature row of token img_pos0 + i of that prefill, -1: text
+  int img_pos0 = 0;
+  const std::string& vision_error();  // "": this model takes images, else why not
+  int image_token();
+  int image_tokens(const ImageIn& im);
+  void vision_compile();
+  void vision_run(const ImageIn& im, id<MTLBuffer> out, int out_row);
+  // Before a batched prefill of ids at n_tokens: run its images through the tower and add them to the live state.
+  // Returns "" or why they were refused (the state is then unchanged). drop_features() after the prefill.
+  std::string add_images(const std::vector<int>& ids, const std::vector<ImageIn>& imgs, double* ms);
+  void drop_features();
+  void set_positions();  // rope_tab from live_imgs
+  std::string rope_kernel(const std::string& k, int i);
+  void merge_images(int C, int pos0);
 
   // ------------------------------------------------------------ encoding helpers
   id<MTLComputeCommandEncoder> enc;
@@ -319,6 +388,9 @@ struct Engine {
   // fed position waits for the next token: hkeep row 0 keeps that state (mtp_pend = 1 between calls).
   id<MTLBuffer> mtpE, mtpHn, hkeep, mtp_tok, mtp_logits;
   int mtp_pend = 0;
+  // The live state holds a DFlash reply, whose positions have no MTP entries (dflash_loop keeps them only while --draft
+  // auto probes): there the MTP head reads what an older request left, so its drafts are kept without a margin.
+  bool mtp_gap = false;
   void begin(id<MTLCommandBuffer> cb);
   void end() { [enc endEncoding]; }
   void copy_buf(id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, size_t nbytes);
@@ -390,10 +462,12 @@ struct Engine {
   int fvk_tg = getenv("QW_FVKTG") ? atoi(getenv("QW_FVKTG")) : 512;   // fast verify: split-K threadgroup goal
   int fvk_min = getenv("QW_FVKMIN") ? atoi(getenv("QW_FVKMIN")) : 128;  // fast verify: smallest K slice
   void encode_verify_p(id<MTLCommandBuffer> cb, int C, int pos0, int out_slot);
-  // relaxed acceptance (QW_FASTACC = margin in logits, 0 = exact argmax): draft d at verify row r is kept when the
-  // target's logit for d is within the margin of the row's maximum (the same normalizer, so a log-prob margin)
+  // relaxed acceptance (margin in logits, 0 = exact argmax; --fast-accept / QW_FASTACC through preset_apply): draft d
+  // at verify row r is kept when the target's logit for d is within the margin of the row's maximum (the same
+  // normalizer, so a log-prob margin)
   int fast_vp = getenv("QW_FASTVP") ? atoi(getenv("QW_FASTVP")) : 0;
-  double fast_margin = getenv("QW_FASTACC") ? atof(getenv("QW_FASTACC")) : 0.0;
+  double fast_margin = 0.0;
+  bool margin_mtp = false, margin_df = false;  // a request may draft with MTP / DFlash and a margin (preset_apply)
   int fast_relaxed = 0;  // drafts kept that were not the verify row's argmax
   double fast_slope = getenv("QW_FASTSLOPE") ? atof(getenv("QW_FASTSLOPE")) : 0.12;
   // near-tie guard (QW_FASTGUARD = tau in logits, 0 = off): a fast-verified row whose top-2 logit gap is below tau may
@@ -409,11 +483,16 @@ struct Engine {
   int pld_rounds = 0, pld_drafted = 0, pld_accepted = 0;
   // max - second max of a logits row (0 when the maximum is tied); 16 lanes of (max, second), ~30 us per row on M5
   static float top2_gap(const float* L, int vocab);
-  bool draft_ok(const int* va, const int* ti, const float* lg, int r) const;
+  bool draft_ok(const int* va, const int* ti, const float* lg, int r, double margin) const;
 
   // MTP entries of a prefill chunk, batched like the chunk: row t pairs the target state at pos0+t (pH) with token
   // pos0+t+1. The prompt's last row waits in hkeep for the token after it.
   void encode_prefill_mtp(int C, int pos0, int next_tok);
+  // The entry of the last token before a batched prefill (hkeep row 0, position pos), whose next token, tok, starts it.
+  // mtp_flush_pending writes it with the decode kernels, which do not give the batched ones' bits. That cannot change
+  // exact output, but with a margin the drafts would depend on where a cached prefix ends. So when requests can draft
+  // with MTP and a margin, the batched kernels write it, as in one prefill of the whole prompt.
+  void mtp_flush_batched(int tok, int pos);
   int prefill_batched(const std::vector<int>& toks, int pos0);
 
   // ------------------------------------------------------------ prefill: batched, or chunks of 8 (then 4,2,1), one CB
@@ -443,6 +522,9 @@ struct Engine {
   // probability min(1, p(d) / q(d)); otherwise draw the replacement from max(0, p - q), renormalised. The emitted token
   // is then distributed exactly as p. qv is q as a dense probability vector.
   static bool spec_accept(const Dist& p, const std::vector<double>& qv, int d, std::mt19937_64& rng, int* repl);
+  // spec_accept with q given sparsely: nq (token, probability) pairs, zero elsewhere (Muse Glimmer's drafter)
+  static bool spec_accept_sparse(const Dist& p, const int* qidx, const float* qp, int nq, int d, std::mt19937_64& rng,
+                                 int* repl);
   static std::vector<double> dense(const Dist& d, int vocab);
 
   // serve-mode streaming (docs/protocol.md, generate "stream"): when set, live_generate hands over tokens as they become
@@ -463,18 +545,19 @@ struct Engine {
   int mtp_wrong = getenv("QW_MTP_WRONG") ? atoi(getenv("QW_MTP_WRONG")) : 0;  // test: 1 every draft wrong, 2 some
 
   // Generate up to maxn tokens. Every emitted token is fed (feed_final: the last one too, so the live state holds it
-  // and nextlog the logits after it). Plain greedy keeps two passes in flight, chained on the GPU argmax. spec: up to
-  // spec prompt-lookup drafts per pass (greedy only); mtp: up to mtp MTP drafts per pass (greedy or sampled).
+  // and nextlog the logits after it). Unconstrained plain greedy chains two passes on the GPU argmax.
+  // Prompt lookup (spec) works for greedy and JSON requests. MTP also supports ordinary sampling.
+  // With a grammar, JsonSampler decides every emitted token from the target row, even during verification.
   std::vector<int> live_generate(int maxn, const SampleP& sp_, const std::vector<int>& stop_ids, bool& hit_stop,
-                                 int spec = 0, int mtp = 0, bool feed_final = true);
-  // DFlash 2 speculative decoding (greedy). Each round: enter the rows the last verify kept into the drafter's KV
+                                 int spec = 0, int mtp = 0, bool feed_final = true, JsonConstraint* grammar = nullptr);
+  // DFlash 2 speculative decoding (greedy or constrained). Each round: enter the rows the last verify kept into the drafter's KV
   // ring, draft up to df_k tokens after the anchor (the last emitted token) in one drafter pass, then verify anchor +
   // drafts in one target pass (smode 0, delta state per row) that also captures the rows' tapped features. The
   // longest agreeing prefix plus the target's next token is kept. The verify pass runs the decode kernels, whose
   // per-row arithmetic does not depend on the pass width (MTLMathModeSafe), so the output equals plain greedy
   // decode token for token. Invariant at the top of the loop: every emitted token but the last is fed.
   template <typename StopF>
-  void dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool feed_final, StopF is_stop);
+  void dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool feed_final, StopF is_stop, JsonSampler* json);
   int df_wrong = getenv("QW_DF_WRONG") ? atoi(getenv("QW_DF_WRONG")) : 0;  // test: 1 every draft wrong, 2 some
   const bool df_trace = getenv("QW_DFTRACE") != nullptr;  // print every DFlash round's width and time
   int df_adapt = getenv("QW_DFADAPT") ? atoi(getenv("QW_DFADAPT")) : 1;  // 0: always draft df_k
@@ -498,7 +581,7 @@ struct Engine {
   // Invariant at the top of the loop: every emitted token but the last is fed, none of them is a stop.
   template <typename StopF>
   void spec_loop(std::vector<int>& out, int& stop_at, int maxn, const SampleP& sp_, std::mt19937_64& rng, int K,
-                 bool use_mtp, bool feed_final, StopF is_stop, int fed0 = 0, const std::vector<int>* ptok0 = nullptr);
+                 bool use_mtp, bool feed_final, StopF is_stop, JsonSampler* json, int fed0 = 0, const std::vector<int>* ptok0 = nullptr);
 
 
   // One pass with an encoder per dispatch and GPU timestamps; prints time per kernel family.

@@ -1121,19 +1121,20 @@ struct Route {
   device bfloat* hout [[buffer(17)]], \
   uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], \
   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
-template <int BITS, int NT, int DENSE>
+// GBITS: the router and shared-expert gates' bit width (MODEL_BITS, or GATE_BITS when a snapshot keeps them wider)
+template <int GBITS, int NT, int DENSE>
 inline void router_rows(device const bfloat* X, device const bfloat* DWd, device const uint* RW, device const bfloat* RS,
                         device const bfloat* RB, device const uint* GW, device const bfloat* GS, device const bfloat* GB,
                         device float* logits, uint row, uint lane) {
   if (row > NE) return;
-  const uint wpr = HID * BITS / 32, G = HID / 64;
+  const uint wpr = HID * GBITS / 32, G = HID / 64;
   XPlain xl{X, HID};
   float acc[4][NT];
   zero(acc);
   uint nvalid = 4;
   if (row == NE) {
     nvalid = 1;
-    mv<BITS, NT, 4>(GW, GS, GB, wpr, G, HID, 1, xl, acc, lane, 32);
+    mv<GBITS, NT, 4>(GW, GS, GB, wpr, G, HID, 1, xl, acc, lane, 32);
   } else if (DENSE) {
     for (uint c = lane; c < HID / 16; c += 32) {
       for (int t = 0; t < NT; ++t) {
@@ -1148,7 +1149,7 @@ inline void router_rows(device const bfloat* X, device const bfloat* DWd, device
       }
     }
   } else {
-    mv<BITS, NT, 4>(RW + row * wpr, RS + row * G, RB + row * G, wpr, G, HID, 4, xl, acc, lane, 32);
+    mv<GBITS, NT, 4>(RW + row * wpr, RS + row * G, RB + row * G, wpr, G, HID, 4, xl, acc, lane, 32);
   }
   ssum(acc);
   if (lane == 0)
@@ -1326,7 +1327,7 @@ inline void route1(device const float* logits, device Route* route, threadgroup 
 // the router dispatch, after the RTG router threadgroups, so it overlaps the routing tail; moe_gate_up then reads
 // only the routed experts. Same mv_gu per row, so the same values.
 #define RTG ((NE / 4 + 1 + NSG - 1) / NSG)
-template <int BITS, int NT, int DENSE> kernel void router(ROUTER_ARGS) {
+template <int BITS, int NT, int DENSE, int GBITS> kernel void router(ROUTER_ARGS) {
   if ((DX & 256) && tg >= RTG) {
     const uint wpr = HID * BITS / 32, G = HID / 64;
     XPlain xl{X, HID};
@@ -1366,7 +1367,7 @@ template <int BITS, int NT, int DENSE> kernel void router(ROUTER_ARGS) {
   const uint row = (tg * NSG + sg) * 4;
   threadgroup Route R;
   threadgroup uint last;
-  router_rows<BITS, NT, DENSE>(X, DWd, RW, RS, RB, GW, GS, GB, logits, row, lane);
+  router_rows<GBITS, NT, DENSE>(X, DWd, RW, RS, RB, GW, GS, GB, logits, row, lane);
   // the last threadgroup to finish computes the routing (softmax, top-8, unique experts) for moe_gate_up/down
   // (barrier, then fence: see delta_stepg)
   threadgroup_barrier(mem_flags::mem_device);
@@ -1660,8 +1661,17 @@ template <int NJ> inline void q8_store(device uchar* row, thread const float* x,
   device const float* qn [[buffer(4)]], device const float* kn [[buffer(5)]], device const float* iqn [[buffer(6)]], \
   device const float* ikn [[buffer(7)]], device const float* invf [[buffer(8)]], device bfloat* Q [[buffer(9)]], \
   device kvt* Kc [[buffer(10)]], device kvt* Vc [[buffer(11)]], device bfloat* IQ [[buffer(12)]], \
-  device bfloat* IK [[buffer(13)]], device bkt* BK [[buffer(14)]], constant StepP& P [[buffer(15)]], \
+  device bfloat* IK [[buffer(13)]], device bkt* BK [[buffer(14)]], constant StepP& P [[buffer(15)]] ROPE_ARGS(16, 17), \
   uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+// Rotary positions: the token's index or, with images in the context (MROPE, a library of its own: src/vision.mm), its
+// time, row and column, where frequency i takes the i % 3rd: tab has them for n tokens, later ones are index + delta.
+#if MROPE
+#define ROPE_ARGS(A, B) , device const int* rope_tab [[buffer(A)]], constant int2& rope_nd [[buffer(B)]]
+#define ROPE_POS(p) ((int)(p) < rope_nd.x ? rope_tab[(int)(p) * 3 + lane % 3] : (int)(p) + rope_nd.y)
+#else
+#define ROPE_ARGS(A, B)
+#define ROPE_POS(p) p
+#endif
 // x holds elements lane + 32*j; norm then rotate pairs (lane, lane+32) (half-split, rotary dim 64)
 template <int NJ> inline void norm_rope(thread float* x, device const float* m, int pos, device const float* invf, uint lane) {
   float a = 0.f;
@@ -1685,7 +1695,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
     uint t = task / NQH, h = task % NQH;
     float x[8];
     for (int j = 0; j < 8; ++j) x[j] = float(qraw[t * QPD + h * (2 * HD) + lane + 32 * j]);
-    norm_rope<8>(x, qn, P.pos0 + t, invf, lane);
+    norm_rope<8>(x, qn, ROPE_POS(P.pos0 + t), invf, lane);
     for (int j = 0; j < 8; ++j) Q[(t * NQH + h) * HD + lane + 32 * j] = bfloat(x[j]);
     return;
   }
@@ -1695,7 +1705,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
     int pos = P.pos0 + t;
     float x[8];
     for (int j = 0; j < 8; ++j) x[j] = float(kraw[t * (NKV * HD) + h * HD + lane + 32 * j]);
-    norm_rope<8>(x, kn, pos, invf, lane);
+    norm_rope<8>(x, kn, ROPE_POS(pos), invf, lane);
 #if KV8
     float v[8];
     _Pragma("unroll") for (int j = 0; j < 8; ++j) v[j] = float(vraw[t * (NKV * HD) + h * HD + lane + 32 * j]);
@@ -1714,7 +1724,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
     uint t = task / IH, h = task % IH;
     float x[4];
     for (int j = 0; j < 4; ++j) x[j] = float(iraw[t * ((IH + 1) * IHD) + h * IHD + lane + 32 * j]);
-    norm_rope<4>(x, iqn, P.pos0 + t, invf, lane);
+    norm_rope<4>(x, iqn, ROPE_POS(P.pos0 + t), invf, lane);
     for (int j = 0; j < 4; ++j) IQ[(t * IH + h) * IHD + lane + 32 * j] = bfloat(x[j]);
     return;
   }
@@ -1732,7 +1742,7 @@ template <int NT_> kernel void attn_prep(PREP_ARGS) {
         for (int i = 0; i < CR; ++i) a += float(IK[(ulong)(b * CR + i) * IHD + lane + 32 * j]);
         x[j] = rb(a / float(CR));
       }
-      norm_rope<4>(x, ikn, b * CR, invf, lane);
+      norm_rope<4>(x, ikn, ROPE_POS(b * CR), invf, lane);
 #if BK8
       q8_store<4>(BK + (ulong)b * BKROW, x, lane, q8tmp);
 #else
@@ -3184,33 +3194,6 @@ kernel void ple_b_p(device const bfloat* vraw [[buffer(0)]], device bfloat* H [[
   if (c0 % HID == 0) ssq[(t * NHC + s) * SSQS] = a2;
 }
 
-// indexer keys of the chunk: raw keys, then the block summaries completed in it
-kernel void idx_keys_p(device const bfloat* iraw [[buffer(0)]], device bfloat* IK [[buffer(1)]], constant StepP& P [[buffer(2)]],
-                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  const int pos = P.pos0 + (int)t;
-  for (int j = 0; j < 4; ++j) IK[(ulong)pos * IHD + lane + 32 * j] = iraw[t * ((IH + 1) * IHD) + IH * IHD + lane + 32 * j];
-}
-kernel void idx_bk_p(device const bfloat* IK [[buffer(0)]], device bkt* BK [[buffer(1)]], device const float* ikn [[buffer(2)]],
-                     device const float* invf [[buffer(3)]], constant StepP& P [[buffer(4)]],
-                     uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  const int b = P.pos0 / CR + (int)tg;
-#if BK8
-  threadgroup float q8tmp[128];
-#endif
-  float x[4];
-  for (int j = 0; j < 4; ++j) {
-    float a = 0.f;
-    for (int i = 0; i < CR; ++i) a += float(IK[(ulong)(b * CR + i) * IHD + lane + 32 * j]);
-    x[j] = rb(a / float(CR));
-  }
-  norm_rope<4>(x, ikn, b * CR, invf, lane);
-#if BK8
-  q8_store<4>(BK + (ulong)b * BKROW, x, lane, q8tmp);
-#else
-  for (int j = 0; j < 4; ++j) BK[(ulong)b * IHD + lane + 32 * j] = bfloat(x[j]);
-#endif
-}
-
 // ---------------------------------------------------------------- MTP head input (Qwen4 multi-token prediction)
 // The MTP block at position p takes the target's final hyper-connection state at p (before the output mixer) and
 // the embedding of token p+1. Per token t (one threadgroup of 1024 threads):
@@ -3532,7 +3515,8 @@ kernel void df_walk(device const bfloat* A [[buffer(0)]], device const bfloat* B
 }
 #endif
 
-#if NAXONLY  // the Metal 4 library: tensor-op matmuls only
+#if MROPE  // the position variants of two kernels, see kernels_rope.metal
+#elif NAXONLY  // the Metal 4 library: tensor-op matmuls only
 #define IQN(NAME, XM, EM, GR, DENSE, BM) template [[host_name(#NAME "_n")]] kernel void qmmn<QBITS, XM, EM, GR, DENSE, BM>(QMM_ARGS);
 IQN(qmm_x, 0, 0, 0, 0, 64)
 IQN(qmm_x32, 0, 0, 0, 0, 32)
@@ -3540,6 +3524,9 @@ IQN(qmm_hc, 1, 1, 0, 0, 64)
 IQN(qmm_mix, 2, 0, 0, 0, 64)
 IQN(qmm_f, 0, 1, 0, 0, 64)
 IQN(qmm_fd, 0, 1, 0, 1, 64)
+#ifdef GATE_BITS  // router and shared-expert gate logits from GATE_BITS-bit gates
+template [[host_name("qmm_fg_n")]] kernel void qmmn<GATE_BITS, 0, 1, 0, 0, 64>(QMM_ARGS);
+#endif
 IQN(qmm_gu, 0, 2, 0, 0, 64)
 IQN(qmm_gug, 0, 2, 1, 0, 32)
 IQN(qmm_dng, 0, 0, 1, 0, 32)
@@ -3589,8 +3576,18 @@ IQH(1) IQH(2) IQH(3) IQH(4) IQH(5) IQH(6) IQH(7) IQH(8)
 ALLNT2(mtp_fuse, MTPFUSE_ARGS)
 ALLNT3(out_inject, 0, OUT_ARGS)
 ALLNT3(out_inject, 1, OUT_ARGS)
-ALLNT3(router, 0, ROUTER_ARGS)
-ALLNT3(router, 1, ROUTER_ARGS)
+// router_<dense>_<NT>: gates at the model's bits; router_<dense>g_<NT>: gates at GATE_BITS (mlx-lm keeps the router
+// and shared-expert gates at 8 bits in many 4-bit conversions)
+#define IR(X, NT) template [[host_name("router_" #X "_" #NT)]] kernel void router<QBITS, NT, X, QBITS>(ROUTER_ARGS);
+#define ALLIR(X) IR(X, 1) IR(X, 2) IR(X, 3) IR(X, 4) IR(X, 5) IR(X, 6) IR(X, 7) IR(X, 8)
+ALLIR(0)
+ALLIR(1)
+#ifdef GATE_BITS
+#define IRG(X, NT) template [[host_name("router_" #X "g_" #NT)]] kernel void router<QBITS, NT, X, GATE_BITS>(ROUTER_ARGS);
+#define ALLIRG(X) IRG(X, 1) IRG(X, 2) IRG(X, 3) IRG(X, 4) IRG(X, 5) IRG(X, 6) IRG(X, 7) IRG(X, 8)
+ALLIRG(0)
+ALLIRG(1)
+#endif
 // prefill: NT 0 = runtime token count (P.nt); a large NT where NT only bounds the token index
 I1(delta_step, 0, DSTEP_ARGS)
 I1(attn_prep, 0, PREP_ARGS)
@@ -3604,6 +3601,9 @@ IQ(qmm_hc, 1, 1, 0, 0, 64)
 IQ(qmm_mix, 2, 0, 0, 0, 64)
 IQ(qmm_f, 0, 1, 0, 0, 64)
 IQ(qmm_fd, 0, 1, 0, 1, 64)
+#ifdef GATE_BITS  // router and shared-expert gate logits from GATE_BITS-bit gates
+template [[host_name("qmm_fg")]] kernel void qmm<GATE_BITS, 0, 1, 0, 0, 64>(QMM_ARGS);
+#endif
 IQ(qmm_gu, 0, 2, 0, 0, 64)
 IQ(qmm_gug, 0, 2, 1, 0, 32)
 IQ(qmm_dng, 0, 0, 1, 0, 32)

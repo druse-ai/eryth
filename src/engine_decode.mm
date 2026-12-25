@@ -6,11 +6,11 @@ void Engine::fhead_build() {
   const int PB = bits >= 8 ? 4 : 2, SB = lmhead.bits ? lmhead.bits : bits;
   const size_t G = S.HID / 64, wps = (size_t)S.HID * SB / 32, wpd = (size_t)S.HID * PB / 32;
   if (fh_delta < 0) fh_delta = PB == 4 ? 4.0 : 12.0;
-  fhW = mk((size_t)S.VOCAB * wpd * 4, true); fhS = mk((size_t)S.VOCAB * G * 2, true); fhB = mk((size_t)S.VOCAB * G * 2, true);
+  fhW = raw((size_t)S.VOCAB * wpd * 4, true); fhS = raw((size_t)S.VOCAB * G * 2, true); fhB = raw((size_t)S.VOCAB * G * 2, true);
   fhAlog = mk((size_t)NTMAX * S.VOCAB * 4); fhStats = mk(64, true);
   float* cerr = nullptr;
   if (fhead == 2) {
-    fhCerr = mk((size_t)S.VOCAB * 4, true); fhCand = mk((size_t)NTMAX * S.VOCAB * 4); fhCval = mk((size_t)NTMAX * S.VOCAB * 4);
+    fhCerr = raw((size_t)S.VOCAB * 4, true); fhCand = mk((size_t)NTMAX * S.VOCAB * 4); fhCval = mk((size_t)NTMAX * S.VOCAB * 4);
     cerr = (float*)fhCerr.contents;
   }
   memset(fhStats.contents, 0, 64);
@@ -244,7 +244,7 @@ void Engine::block(Layer& l, int li) {
     bind(invf, 0, 8); bind(Qb, 0, 9);
     bind(Kc[ai], 0, 10); bind(Vc[ai], 0, 11); bind(IQ, 0, 12);
     bind(IK[ai], 0, 13); bind(BK[ai], 0, 14); step_bytes(15);
-    go("attn_prep" + sfx(), nt * (S.NQH + S.NKV + S.IH) + 1, 32);
+    go(rope_kernel("attn_prep" + sfx(), 16), nt * (S.NQH + S.NKV + S.IH) + 1, 32);
     int nb_last = (sp.pos0 + nt) / S.CR;
     if (nb_last > S.BTOPK) {
       uint32_t tpt = (nb_last + 255) / 256;
@@ -273,7 +273,7 @@ void Engine::block(Layer& l, int li) {
   setq(l.sgate, 5); bind(logits_r, 0, 8); bind(route, ro, 9); bind(rdone, 0, 10);
   // dx & 256: the shared expert's gate/up runs as FFN/4/nsg extra threadgroups of the router dispatch
   setq(l.sg_, 11); setq(l.su, 14); bind(hout, 0, 17);
-  go(std::string("router_") + (l.router_dense ? "1" : "0") + sfx(),
+  go(std::string("router_") + (l.router_dense ? "1" : "0") + (l.gate_alt ? "g" : "") + sfx(),
      (S.NE / 4 + 1 + nsg - 1) / nsg + ((dx & 256) ? S.FFN / ((dx & 0x1000000) ? 8 : 4) / nsg : 0), 32 * nsg);
   // gate/up (routing was computed by the router's last threadgroup)
   bind(mixed, 0, 0); bind(route, ro, 1);

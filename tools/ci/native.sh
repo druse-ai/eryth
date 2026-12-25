@@ -3,8 +3,8 @@
 # library). This script then
 #   - checks that build/eryth reports the package version and stops with its usage before any GPU work;
 #   - builds the engine again with -Wall -Wextra -Werror, AddressSanitizer and UndefinedBehaviorSanitizer
-#     (build/eryth-asan), and runs its CPU-only paths: selftest-spec (speculative sampling against plain sampling)
-#     and argument errors;
+#     (build/eryth-asan), and runs its CPU-only paths: selftest-spec (speculative sampling against plain sampling),
+#     selftest-vision (image messages) and argument errors;
 #   - runs the server tests (server/tests, every test_*.py) against build/eryth-asan with server/mock_engine.py as
 #     the engine: no GPU, no weights. server/setup.sh fetches the tokenizer and template files (~13 MB);
 #   - runs tools/test_tokenizers.py: the tools that use the Python `tokenizers` package, under 0.x and 1.x (each
@@ -44,6 +44,8 @@ bin=$PWD/build/eryth-asan
 
 step "sanitized engine: CPU-only paths"
 "$bin" selftest-spec
+"$bin" selftest-breeze
+"$bin" selftest-vision
 expect_exit 1 '^usage: eryth --model' "$bin" --gen 1
 expect_exit 1 'missing value for --model' "$bin" --model
 expect_exit 1 '^usage: eryth drafters' "$bin" drafters

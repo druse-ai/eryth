@@ -18,12 +18,29 @@ bool Engine::evict_lru(const Snap* keep) {
   if (vi < 0) return false;
   fprintf(stderr, "[eryth] evicting snapshot %s (%zu bytes): GPU memory budget\n", snaps[vi].name.c_str(), snap_bytes(snaps[vi]));
   evicted.push_back(snaps[vi].name);
-  snaps.erase(snaps.begin() + vi);
+  erase_snap(vi);
   return true;
 }
 
-size_t Engine::rec_bytes() const {
-  return (size_t)nlin * state_bytes() + (size_t)nlin * (S.CONVK - 1) * S.CONVD * 2 + pconv_bytes() + (has_mtp ? S.HCD * 2 : 0);
+std::vector<Engine::RecPart> Engine::rec_layout(int df_slots) const {
+  std::vector<RecPart> v;
+  size_t o = 0;
+  auto add = [&](RecBuf b, size_t live, size_t n) { v.push_back({b, live, o, n}); o += n; };
+  const size_t SL = state_bytes();
+  for (int l = 0; l < nlin; ++l) add(REC_DSTATE, ((size_t)l * NSLOT + cur) * SL, SL);
+  add(REC_DCONV, 0, (size_t)nlin * (S.CONVK - 1) * S.CONVD * 2);
+  add(REC_PCONV, 0, pconv_bytes());
+  if (has_mtp) add(REC_HKEEP, 0, (size_t)S.HCD * 2);
+  if (has_df && df_slots > 0)
+    for (int li = 0; li < DF_LAYERS; ++li)
+      for (RecBuf b : {REC_DFRK, REC_DFRV}) add(b, (size_t)li * df_W * DF_SLOT_BYTES, (size_t)df_slots * DF_SLOT_BYTES);
+  return v;
+}
+
+size_t Engine::rec_bytes(int df_slots) const {
+  size_t n = 0;
+  for (auto& p : rec_layout(df_slots)) n += p.size;
+  return n;
 }
 
 void Engine::kv_loc(const KVV& v, int a, int kind, int h, int idx, __strong id<MTLBuffer>& b, size_t& off) {
@@ -80,7 +97,7 @@ void Engine::kv_release(int q, const Snap* except) {
     if (&y == except || y.s <= f) continue;
     if (!cb) { cb = [queue commandBuffer]; bl = [cb blitCommandEncoder]; }
     int L = y.n - f, B = y.n / S.CR - f / S.CR;
-    id<MTLBuffer> nb = mk((size_t)natt * kv_layer_bytes(L, B));
+    id<MTLBuffer> nb = raw((size_t)natt * kv_layer_bytes(L, B));
     KVV live{nil, 0, 0}, old{y.kv, y.s, y.n}, nw{nb, f, y.n};
     kv_copy(bl, live, nw, f, y.s, f / S.CR, y.s / S.CR);
     if (y.kv) kv_copy(bl, old, nw, y.s, y.n, y.s / S.CR, y.n / S.CR);
@@ -89,7 +106,19 @@ void Engine::kv_release(int q, const Snap* except) {
   if (!cb) return;
   [bl endEncoding]; [cb commit];
   wait_ok(cb, "snapshot copy-on-write");
-  for (auto& u : upd) { u.y->kv = u.kv; u.y->s = u.s; }
+  std::vector<id<MTLBuffer>> old;
+  for (auto& u : upd) { old.push_back(u.y->kv); u.y->kv = u.kv; u.y->s = u.s; }
+  Wiper::shred(queue, old);
+}
+
+void Engine::purge() {
+  kv_release(0);  // snapshots that share the live KV get their own copy of it first
+  wiper.wipe(queue);
+  reset();
+  std::vector<int>().swap(live_toks);  // freed, not only empty: overwritten (wipe.h)
+  std::vector<float>().swap(nextlog);
+  std::vector<ImgSpan>().swap(live_imgs);
+  std::vector<uint8_t>().swap(arena);
 }
 
 void Engine::flush_commit() {
@@ -105,23 +134,28 @@ void Engine::flush_commit() {
   pending_commit = 0;
 }
 
-void Engine::rec_copy(id<MTLBlitCommandEncoder> bl, id<MTLBuffer> rec, bool to_snap) {
-  size_t SL = state_bytes(), o = 0;
-  for (int l = 0; l < nlin; ++l, o += SL) {
-    size_t lo = ((size_t)l * NSLOT + cur) * SL;
-    if (to_snap) [bl copyFromBuffer:dstate sourceOffset:lo toBuffer:rec destinationOffset:o size:SL];
-    else [bl copyFromBuffer:rec sourceOffset:o toBuffer:dstate destinationOffset:lo size:SL];
+void Engine::rec_copy(id<MTLBlitCommandEncoder> bl, id<MTLBuffer> rec, bool to_snap, int df_slots) {
+  for (auto& p : rec_layout(df_slots)) {
+    if (!p.size) continue;
+    id<MTLBuffer> b = p.buf == REC_DSTATE ? dstate : p.buf == REC_DCONV ? dconv : p.buf == REC_PCONV ? pconv
+                    : p.buf == REC_HKEEP ? hkeep : p.buf == REC_DFRK ? dfRK : dfRV;
+    if (to_snap) [bl copyFromBuffer:b sourceOffset:p.live toBuffer:rec destinationOffset:p.rec size:p.size];
+    else [bl copyFromBuffer:rec sourceOffset:p.rec toBuffer:b destinationOffset:p.live size:p.size];
   }
-  size_t cb = (size_t)nlin * (S.CONVK - 1) * S.CONVD * 2, pb = pconv_bytes();
-  if (to_snap) {
-    [bl copyFromBuffer:dconv sourceOffset:0 toBuffer:rec destinationOffset:o size:cb];
-    [bl copyFromBuffer:pconv sourceOffset:0 toBuffer:rec destinationOffset:o + cb size:pb];
-    if (has_mtp) [bl copyFromBuffer:hkeep sourceOffset:0 toBuffer:rec destinationOffset:o + cb + pb size:S.HCD * 2];
-  } else {
-    [bl copyFromBuffer:rec sourceOffset:o toBuffer:dconv destinationOffset:0 size:cb];
-    [bl copyFromBuffer:rec sourceOffset:o + cb toBuffer:pconv destinationOffset:0 size:pb];
-    if (has_mtp) [bl copyFromBuffer:rec sourceOffset:o + cb + pb toBuffer:hkeep destinationOffset:0 size:S.HCD * 2];
-  }
+}
+
+Engine::Snap Engine::snap_meta(const std::string& name) {
+  Snap s;
+  s.name = name; s.n = s.s = n_tokens; s.toks = live_toks; s.imgs = live_imgs; s.nextlog = nextlog; s.used = ++snap_tick;
+  s.df_n = df_n; s.df_slots = df_snap_slots(); s.mtp_gap = mtp_gap;
+  return s;
+}
+
+void Engine::restore_meta(const Snap& x) {
+  pending_commit = 0;
+  mtp_pend = has_mtp && x.n > 0 ? 1 : 0;
+  n_tokens = x.n; live_toks = x.toks; nextlog = x.nextlog; live_imgs = x.imgs;
+  df_n = x.df_n; mtp_gap = x.mtp_gap;
 }
 
 Engine::Snap* Engine::find_snap(const std::string& name) {
@@ -132,14 +166,14 @@ Engine::Snap* Engine::find_snap(const std::string& name) {
 size_t Engine::take_snapshot(const std::string& name) {
   drop_snap(name);
   flush_commit();
-  const size_t need = rec_bytes() + nextlog.size() * 4 + live_toks.size() * 4;
+  const int dfs = df_snap_slots();
+  const size_t need = rec_bytes(dfs) + nextlog.size() * 4 + live_toks.size() * 4;
   while (!fits(need)) if (!evict_lru(nullptr)) return 0;
-  Snap s;
-  s.name = name; s.n = s.s = n_tokens; s.toks = live_toks; s.nextlog = nextlog; s.used = ++snap_tick;
-  s.rec = mk(rec_bytes());
+  Snap s = snap_meta(name);
+  s.rec = raw(rec_bytes(s.df_slots));
   id<MTLCommandBuffer> cb = [queue commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-  rec_copy(bl, s.rec, true);
+  rec_copy(bl, s.rec, true, s.df_slots);
   [bl endEncoding]; [cb commit];
   wait_ok(cb, "snapshot");
   snaps.push_back(s);
@@ -153,14 +187,14 @@ void Engine::restore_snapshot(Snap& x0) {
   x.used = ++snap_tick;
   id<MTLCommandBuffer> cb = [queue commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-  rec_copy(bl, x.rec, false);
+  rec_copy(bl, x.rec, false, x.df_slots);
   if (x.kv) kv_copy(bl, KVV{x.kv, x.s, x.n}, KVV{nil, 0, 0}, x.s, x.n, x.s / S.CR, x.n / S.CR);
   [bl endEncoding]; [cb commit];
   wait_ok(cb, "restore");
+  Wiper::shred(queue, {x.kv});
   x.kv = nil; x.s = x.n;  // live now holds all of it
-  pending_commit = 0;
-  mtp_pend = has_mtp && x.n > 0 ? 1 : 0;
-  n_tokens = x.n; live_toks = x.toks; nextlog = x.nextlog;
+  restore_meta(x);
+  set_positions();
   if (!live_toks.empty()) memcpy(hist.contents, live_toks.data(), live_toks.size() * 4);
 }
 

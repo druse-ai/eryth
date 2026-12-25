@@ -127,7 +127,7 @@ else
 fi
 PROMPTS=$(cd "$PROMPTS" && pwd)
 [ -x build/eryth ] || ./build.sh
-log "eryth src sha1: engine $(cat src/*.h src/*.mm src/*.inc | shasum | cut -c1-12) kernels $(cat src/kernels.metal src/kernels_sg.metal | shasum | cut -c1-12) binary $(shasum build/eryth | cut -c1-12)"
+log "eryth src sha1: engine $(cat src/*.h src/*.mm src/*.inc | shasum | cut -c1-12) kernels $(cat src/kernels*.metal | shasum | cut -c1-12) binary $(shasum build/eryth | cut -c1-12)"
 log "model $MLX ($BITS-bit); gguf ${GGUF:-none}; depths $DEPTHS; gen $GEN; kv $KV; nsg ${NSG:-default}; what $WHAT"
 "$PY" -c 'import mlx.core as mx, mlx_vlm; print("mlx", mx.__version__, "mlx-vlm", mlx_vlm.__version__)' | tee -a "$OUT/driver.log" || true
 [ -z "${GGUF:-}" ] || git -C "$LLAMA_BIN/../.." rev-parse --short HEAD 2>/dev/null | sed 's/^/llama.cpp /' | tee -a "$OUT/driver.log" || true

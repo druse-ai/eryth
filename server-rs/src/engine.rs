@@ -23,8 +23,11 @@
 //! engine without the field is taken at its `snapshot` reply's "bytes"). A `snapshot` that fails for memory leaves
 //! the prompt uncached; the request goes on.
 
+use crate::secure::wipe::private;
+use crate::vision::Prompt;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -59,6 +62,19 @@ pub struct Engine {
 
 pub type Reply = Map<String, Value>;
 
+/// The pipe is out of step. A private server does not quote the line: it may be a chat.
+fn not_json(line: &str) -> EngineErr {
+    let head: String = line.chars().take(200).collect();
+    let head = if private() { String::new() } else { format!(": {head:?}") };
+    EngineErr::Died(format!("engine sent a non-JSON line{head}"))
+}
+
+/// Writing to a child that closed this pipe or exited gives an error; without this, SIGPIPE ends a program that has not
+/// turned the signal off (`eryth report`; the binary's main is C++, so Rust has not).
+pub fn no_sigpipe(pipe: &ChildStdin) {
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+}
+
 impl Engine {
     pub fn new(cmd: Vec<String>, model_dir: &str, ctx: &str, log: Option<PathBuf>, extra: Vec<String>) -> Engine {
         let mut full = cmd;
@@ -82,6 +98,7 @@ impl Engine {
         }
         let mut child = c.spawn().map_err(|e| EngineErr::Died(format!("cannot start {}: {e}", self.cmd[0])))?;
         self.stdin = child.stdin.take();
+        self.stdin.iter().for_each(no_sigpipe);
         self.stdout = child.stdout.take().map(|s| BufReader::with_capacity(1 << 20, s));
         self.child = Some(child);
         Ok(())
@@ -156,11 +173,7 @@ impl Engine {
             }
             let r: Reply = match serde_json::from_str::<Value>(&reply) {
                 Ok(Value::Object(r)) => r,
-                _ => {
-                    let head: String = reply.chars().take(200).collect();
-                    // the pipe is out of step
-                    return Err(EngineErr::Died(format!("engine sent a non-JSON line: {head:?}")));
-                }
+                _ => return Err(not_json(&reply)),
             };
             if !r.contains_key("ok") {
                 if let Some(f) = on_line.as_mut() {
@@ -213,11 +226,7 @@ impl Engine {
             }
             let r: Reply = match serde_json::from_str::<Value>(&buf) {
                 Ok(Value::Object(r)) => r,
-                _ => {
-                    let head: String = buf.chars().take(200).collect();
-                    return Err(EngineErr::Died(format!("engine sent a non-JSON line: {head:?}")));
-                    // pipe out of step
-                }
+                _ => return Err(not_json(&buf)),
             };
             if r.contains_key("ok") {
                 reply = Some(r);
@@ -252,6 +261,23 @@ impl Engine {
         Ok(r)
     }
 
+    /// Replace the buffer replies are read through: the old one, which holds the ids of earlier replies, is freed (and
+    /// overwritten in a private process).
+    pub fn fresh_buffer(&mut self) {
+        if let Some(r) = self.stdout.take() {
+            self.stdout = Some(if r.buffer().is_empty() { BufReader::with_capacity(1 << 20, r.into_inner()) } else { r });
+        }
+    }
+
+    /// Kill the engine now, without asking it.
+    pub fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            unsafe { libc::killpg(c.id() as i32, libc::SIGKILL) };
+            let _ = c.wait();
+        }
+        (self.stdin, self.stdout, self.sizes) = (None, None, None);
+    }
+
     /// Close stdin and wait; SIGTERM then SIGKILL the process group if it does not exit.
     pub fn stop(&mut self) {
         self.stdin = None; // EOF: the engine exits after the command in flight
@@ -283,11 +309,27 @@ impl Drop for Engine {
 /// engine's own chunk sizes, so the passes are the ones a single command would make.
 const PREFILL_PIECE: usize = 8192;
 
+/// The same in secure mode: one chunk of the engine's (4096 with tensor ops, else 2048), because a purge, a revoke and
+/// the end of the server wait for the piece that is running.
+fn private_piece(info: &Reply) -> usize {
+    if info.get("nax") == Some(&Value::Bool(true)) { 4096 } else { 2048 }
+}
+
+/// A reply's "n_tokens", when it has one, must be `want`.
+fn check_n(r: &Reply, want: usize, what: &str) -> Result<(), EngineErr> {
+    match r.get("n_tokens").map(|v| v.as_u64()) {
+        None => Ok(()),
+        Some(Some(nt)) if nt as usize == want => Ok(()),
+        Some(v) => Err(EngineErr::Error(format!("{what}: engine has {v:?} tokens, expected {want}"))),
+    }
+}
+
 fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 pub struct Snap {
+    /// vision::Prompt::keys: token ids, and for image tokens bits of the image's hash
     pub ids: Vec<u32>,
     pub bytes: u64,
 }
@@ -305,6 +347,8 @@ pub struct Totals {
     pub evicted: u64,
     /// snapshots the engine could not take (out of memory): those prompts stayed uncached
     pub snapshot_failed: u64,
+    /// loads that rewound a cached state to the prefix it shares with the prompt
+    pub rewinds: u64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -313,6 +357,9 @@ pub struct Load {
     pub cache_n: usize,
     pub prompt_n: i64,
     pub prompt_ms: f64,
+    /// images run through the vision tower for this request, and the time that took (part of prompt_ms)
+    pub image_n: i64,
+    pub image_ms: f64,
     pub cache_ms: f64,
     pub snapshot: Option<String>,
     pub snapshot_bytes: u64,
@@ -324,13 +371,20 @@ pub struct PromptCache {
     pub max_bytes: u64,
     /// reuse a live state holding generated tokens (not exact, see the module doc)
     pub cache_generated: bool,
-    /// token ids of the engine's live state
+    /// token ids of the engine's live state (as Snap::ids)
     pub live: Vec<u32>,
     /// the live state may be reused (false: it holds generated tokens, exact mode)
     pub live_ok: bool,
     /// oldest first
     pub snaps: Vec<(String, Snap)>,
+    /// how far back the engine's `truncate` goes from any state (its info "rewind"; 0: only to a snapshot's end), so a
+    /// prompt that leaves a cached one a few tokens before its end still reuses the shared part
+    pub rewind: usize,
+    /// tokens per `prefill` command
+    piece: usize,
     seq: u64,
+    /// goes before the snapshots' names, so that several caches can share an engine
+    tag: String,
     pub totals: Totals,
 }
 
@@ -347,14 +401,29 @@ impl PromptCache {
             live: vec![],
             live_ok: true,
             snaps: vec![],
+            rewind: 0,
+            piece: PREFILL_PIECE,
             seq: 0,
+            tag: String::new(),
             totals: Totals::default(),
         }
     }
 
+    /// An empty cache for another client of the same engine, with the same limits.
+    pub fn sibling(&self, tag: String) -> PromptCache {
+        let mut c = PromptCache::new(self.keep, self.max_bytes, self.cache_generated);
+        (c.rewind, c.piece, c.tag) = (self.rewind, self.piece, tag);
+        c
+    }
+
     /// Apply the engine's latest "snapshot_bytes": refresh sizes, forget snapshots it no longer holds.
     pub fn sync(&mut self, e: &mut Engine) {
-        let Some(sb) = e.sizes.take() else { return };
+        if let Some(sb) = e.sizes.take() {
+            self.apply_sizes(&sb);
+        }
+    }
+
+    pub fn apply_sizes(&mut self, sb: &Map<String, Value>) {
         let before = self.snaps.len();
         self.snaps.retain(|(name, _)| sb.contains_key(name));
         self.totals.evicted += (before - self.snaps.len()) as u64;
@@ -365,7 +434,7 @@ impl PromptCache {
         }
     }
 
-    fn drop_snap(e: &mut Engine, name: &str) -> Result<(), EngineErr> {
+    pub fn drop_snap(e: &mut Engine, name: &str) -> Result<(), EngineErr> {
         match e.call("drop", obj(json!({"name": name}))) {
             Err(EngineErr::Error(m)) if m.contains("no such snapshot") => Ok(()), // evicted by the engine: fine
             r => r.map(|_| ()),
@@ -377,12 +446,16 @@ impl PromptCache {
         while self.snaps.len() > self.keep
             || (self.max_bytes > 0 && self.snaps.len() > 1 && self.snapshot_bytes() > self.max_bytes)
         {
-            let (old, _) = self.snaps.remove(0);
-            let r = Self::drop_snap(e, &old);
-            self.sync(e);
-            r?;
+            self.drop_oldest(e)?;
         }
         Ok(())
+    }
+
+    pub fn drop_oldest(&mut self, e: &mut Engine) -> Result<(), EngineErr> {
+        let (old, _) = self.snaps.remove(0);
+        let r = Self::drop_snap(e, &old);
+        self.sync(e);
+        r
     }
 
     /// Forget the cache. drop=true also frees the engine's snapshots (after an engine error; a restarted engine
@@ -399,23 +472,45 @@ impl PromptCache {
         self.snaps.clear();
     }
 
-    /// -> (source, n): source is "live", a snapshot name, or None (reset); n = cached tokens.
+    /// The engine's live state is empty.
+    pub fn forget_live(&mut self) {
+        self.live = vec![];
+        self.live_ok = true;
+    }
+
+    /// -> (source, n): source is "live", a snapshot name, or None (reset); n = cached tokens. n is less than the
+    /// source's length when the engine can rewind (`rewind` > 0) and the prompt leaves the source at most that many
+    /// tokens before its end; then at least one prompt token is left to prefill, which brings back the next-token
+    /// logits a rewind drops.
     pub fn plan(&self, prompt: &[u32]) -> (Option<String>, usize) {
         let (mut best, mut n_best) = (None, 0);
         let limit = prompt.len();
-        if self.live_ok
-            && !self.live.is_empty()
-            && self.live.len() <= limit
-            && lcp(&self.live, prompt) == self.live.len()
-        {
-            best = Some("live".to_string());
-            n_best = self.live.len();
+        // whole: the source is a prefix of the prompt; else the prefix it shares, if rewinding to it is allowed
+        let usable = |ids: &[u32]| -> usize {
+            let k = ids.len();
+            let m = lcp(ids, prompt);
+            if m == k && k <= limit {
+                return k;
+            }
+            let m = m.min(limit.saturating_sub(1));
+            if self.rewind > 0 && m > 0 && k - m <= self.rewind {
+                m
+            } else {
+                0
+            }
+        };
+        if self.live_ok && !self.live.is_empty() {
+            let n = usable(&self.live);
+            if n > 0 {
+                best = Some("live".to_string());
+                n_best = n;
+            }
         }
         for (name, s) in &self.snaps {
-            let k = s.ids.len();
-            if n_best < k && k <= limit && lcp(&s.ids, prompt) == k {
+            let n = usable(&s.ids);
+            if n > n_best {
                 best = Some(name.clone());
-                n_best = k;
+                n_best = n;
             }
         }
         (best, n_best)
@@ -433,11 +528,27 @@ impl PromptCache {
     pub fn load(
         &mut self,
         e: &mut Engine,
-        prompt: &[u32],
+        input: &Prompt,
         gone: &dyn Fn() -> bool,
     ) -> Result<Option<Load>, EngineErr> {
-        let (source, n) = self.plan(prompt);
+        let prompt = &input.keys[..];
+        let (mut source, mut n) = self.plan(prompt);
         let t0 = Instant::now();
+        if let Some(name) = source.as_deref() {
+            if name != "live" || n < self.live.len() {
+                if let Err(err) = self.to_shared(e, name, n) {
+                    match err {
+                        // the engine would not rewind this state (e.g. draft rows written past it): start over
+                        EngineErr::Error(m) if m.starts_with("truncate:") => {
+                            let m = if private() { String::new() } else { format!(": {m}") };
+                            note!("[eryth] prompt cache{m}; prefilling the whole prompt");
+                            (source, n) = (None, 0);
+                        }
+                        err => return Err(err),
+                    }
+                }
+            }
+        }
         match source.as_deref() {
             None => {
                 let r = e.call("reset", Map::new());
@@ -446,34 +557,20 @@ impl PromptCache {
                 self.live.clear();
                 self.live_ok = true;
             }
-            Some("live") => {}
-            Some(name) => {
-                let r = e.call("restore", obj(json!({"name": name})));
-                let ids = self.snaps.iter().find(|(n, _)| n == name).map(|(_, s)| s.ids.clone()).unwrap_or_default();
-                self.sync(e);
-                let r = r?;
-                self.move_to_end(name);
-                self.live = ids;
-                self.live_ok = true;
-                if let Some(nt) = r.get("n_tokens").and_then(|v| v.as_u64()) {
-                    if nt as usize != self.live.len() {
-                        return Err(EngineErr::Error(format!(
-                            "restore {name}: engine has {nt} tokens, expected {}",
-                            self.live.len()
-                        )));
-                    }
-                }
-            }
+            Some(_) => {} // to_shared put the shared prefix in the live state
         }
         let cache_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // n == prompt.len(): fully cached, the state already has the next-token logits
         let (mut prompt_n, mut prompt_ms) = (0, 0.0);
-        for piece in prompt[n..].chunks(PREFILL_PIECE) {
+        let (mut image_n, mut image_ms) = (0, 0.0);
+        let mut at = n;
+        while at < prompt.len() {
             if gone() {
                 return Ok(None);
             }
-            // always the batched path: split-invariant, so a cached prefix plus this prefill == a fresh prefill
-            let r = e.call("prefill", obj(json!({"ids": piece, "path": "batched"})));
+            let end = input.piece_end(at, self.piece);
+            let piece = &prompt[at..end];
+            let r = e.call("prefill", input.prefill_fields(at, end));
             self.sync(e);
             let r = r?;
             self.live.extend_from_slice(piece);
@@ -484,6 +581,9 @@ impl PromptCache {
             }
             prompt_n += r.get("prompt_n").and_then(|v| v.as_i64()).unwrap_or(piece.len() as i64);
             prompt_ms += num(&r, "prompt_ms").unwrap_or(0.0);
+            image_n += r.get("image_n").and_then(|v| v.as_i64()).unwrap_or(0);
+            image_ms += num(&r, "image_ms").unwrap_or(0.0);
+            at = end;
         }
         let (snapshot, snapshot_bytes) = self.snapshot(e, prompt)?;
         let t = &mut self.totals;
@@ -501,10 +601,51 @@ impl PromptCache {
             cache_n: n,
             prompt_n,
             prompt_ms,
+            image_n,
+            image_ms,
             cache_ms,
             snapshot,
             snapshot_bytes,
         }))
+    }
+
+    /// A fresh engine answered `info`: forget every cached state and read its "rewind" (absent: an engine that
+    /// truncates only to a snapshot's end).
+    pub fn restarted(&mut self, info: &Reply) -> Result<(), EngineErr> {
+        self.clear(None);
+        self.piece = if crate::secure::wipe::private() { private_piece(info) } else { PREFILL_PIECE };
+        self.rewind = match info.get("rewind") {
+            None => 0,
+            Some(v) => {
+                v.as_u64().ok_or_else(|| EngineErr::Error(format!("info: rewind must be a non-negative integer, got {v}")))?
+                    as usize
+            }
+        };
+        Ok(())
+    }
+
+    /// Make the live state the first `n` tokens of `source` ("live" or a snapshot): restore the snapshot, then
+    /// truncate when n is short of its end.
+    fn to_shared(&mut self, e: &mut Engine, source: &str, n: usize) -> Result<(), EngineErr> {
+        if source != "live" {
+            let r = e.call("restore", obj(json!({"name": source})));
+            let ids = self.snaps.iter().find(|(s, _)| s == source).map(|(_, s)| s.ids.clone()).unwrap_or_default();
+            self.sync(e);
+            let r = r?;
+            self.move_to_end(source);
+            self.live = ids;
+            self.live_ok = true;
+            check_n(&r, self.live.len(), &format!("restore {source}"))?;
+        }
+        if n < self.live.len() {
+            let r = e.call("truncate", obj(json!({"n": n})));
+            self.sync(e);
+            let r = r?;
+            self.live.truncate(n);
+            self.totals.rewinds += 1;
+            check_n(&r, n, "truncate")?;
+        }
+        Ok(())
     }
 
     fn snapshot(&mut self, e: &mut Engine, prompt: &[u32]) -> Result<(Option<String>, u64), EngineErr> {
@@ -515,7 +656,7 @@ impl PromptCache {
             return Ok((Some(out.0), out.1));
         }
         self.seq += 1;
-        let name = format!("p{}", self.seq);
+        let name = format!("{}p{}", self.tag, self.seq);
         let r = e.call("snapshot", obj(json!({"name": name})));
         let sizes = e.sizes.clone();
         self.sync(e);
@@ -565,5 +706,15 @@ pub fn obj(v: Value) -> Map<String, Value> {
     match v {
         Value::Object(m) => m,
         _ => Map::new(),
+    }
+}
+
+/// " · LOSSY (relaxed acceptance M)" for the server's ready line when the engine's `info` settings say greedy output
+/// may differ from plain greedy decoding (fast-lossy, or another preset with --fast-accept / QW_FASTACC), else ""
+pub fn ready_lossy(info: &Map<String, Value>) -> String {
+    let st = info.get("settings");
+    match st.and_then(|s| s.get("lossy")).and_then(|v| v.as_bool()) {
+        Some(true) => format!(" · LOSSY (relaxed acceptance {})", st.and_then(|s| s.get("fast_accept")).unwrap_or(&Value::Null)),
+        _ => String::new(),
     }
 }

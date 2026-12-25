@@ -1,7 +1,7 @@
 # Design
 
-eryth runs Qwen4-35B-A3B with Metal kernels written for its layers (hyper-connections, gated delta net, QSA sparse
-attention, PLE n-gram embedding, MoE): host code in `src/*.mm`, kernels in `src/kernels.metal`. What "exact"
+The Qwen4-35B-A3B engine: kernels for hyper-connections, gated delta net, QSA sparse attention, PLE n-gram
+embedding and MoE (`src/*.mm`, `src/kernels.metal`). Muse Glimmer: [muse-glimmer.md](muse-glimmer.md). What "exact"
 means and how it is checked: [correctness](correctness.md).
 
 ## Decode pass
@@ -10,9 +10,9 @@ means and how it is checked: [correctness](correctness.md).
   each pass reads its input token from the previous pass's GPU argmax. A pass has about 460 dispatches below 2K keys
   and about 480 with sparse attention.
 - **Waiting.** The CPU polls the command buffer's status, yielding between polls (`QW_SPIN`, default 1), instead of
-  sleeping in `waitUntilCompleted`. With the CPU asleep the same kernels run slower (likely lower fabric and memory
-  clocks): on an M4 Max a 2K decode pass took 6.70 ms of GPU time asleep, 6.01 ms polling. It costs one CPU core. `QW_SPIN=0` sleeps; waits over 50 ms (prefill chunks) sleep after the
-  first 50 ms; `QW_SPIN=2` spins without that cap.
+  sleeping in `waitUntilCompleted`. With the CPU asleep the same kernels run slower: on an M4 Max a 2K decode pass
+  took 6.70 ms of GPU time asleep, 6.01 ms polling. It costs one CPU core. `QW_SPIN=0` sleeps; waits over 50 ms
+  (prefill chunks) sleep after the first 50 ms; `QW_SPIN=2` spins without that cap.
 - **GPU errors.** A failed command buffer stops the engine (exit 1) before any state built from it is published.
 - **Model check at load.** Shapes and EOS ids come from `config.json`; a value the kernels don't support stops the
   load before weights are read, as does a tensor of a layer past the last.
@@ -52,9 +52,9 @@ with `--draft-test FILE:wrong`).
 
 ## Speculative decoding
 
-Each round verifies the next token plus K drafts in one pass of K+1 tokens. Conv rows and the delta slot advance
-only for kept tokens; KV is overwritten by position. Since verify reproduces sequential decode, drafted greedy
-output is the plain greedy output, whatever the drafts are.
+Each round verifies the next token plus K drafts in one pass. Conv rows and the delta slot advance only for kept
+tokens; KV is overwritten by position. So drafted greedy output is the plain greedy output, whatever the drafts are,
+except with a margin ([presets](presets.md)).
 
 - `--spec K`: prompt lookup (3-gram, then 2-gram), greedy only, K at most 3.
 - `--mtp K`: drafts from the model's multi-token-prediction head, greedy or sampled, K at most 3.
@@ -88,11 +88,11 @@ with 8-bit main weights), so it runs on the decode matvec kernels.
 
 - **A round** enters the kept rows into the drafter's KV ring, drafts, and verifies in one target pass that also
   captures the tapped features, all in one command buffer.
-- **Adaptive width** (default; `QW_DFADAPT=0` drafts K every round). Each round picks the number of drafts, 0 to K,
-  that maximizes expected tokens per millisecond, from running acceptance rates per draft position (`QW_DFALPHA`,
-  0.03) and the measured time of each width's rounds after the first, which pays a first-use cost. Drafting
-  continues while its estimate is within `QW_DFHYST` (0.9) of plain decode's; otherwise plain decode runs pipelined,
-  with probe rounds after a gap that doubles.
+- **Adaptive width** (default; `QW_DFADAPT=0`, or a [relaxed-acceptance margin](presets.md#rules), drafts K every
+  round). Each round picks the number of drafts, 0 to K, that maximizes expected tokens per millisecond, from
+  running acceptance rates per draft position (`QW_DFALPHA`, 0.03) and the measured time of each width's rounds
+  after the first, which pays a first-use cost. Drafting continues while its estimate is within `QW_DFHYST` (0.9) of
+  plain decode's; otherwise plain decode runs pipelined, with probe rounds after a gap that doubles.
 - **Lazy context.** Rounds without drafts leave their captured rows pending; the next drafting round enters them all
   at once (8 rows per matmul instead of 1).
 - **Vocabulary and taps.** The drafter scores only token ids below 65,536 (`QW_DFVOCAB`), which costs acceptance,
@@ -100,26 +100,25 @@ with 8-bit main weights), so it runs on the decode matvec kernels.
 
 ### Default drafting (fast exact mode)
 
-By default eryth drafts whenever it has drafter weights; `--exact-plain` turns drafting off. `--preset` (default
-`balanced`) applies the rule below and also sets the KV width and context ([presets](presets.md)).
+eryth drafts whenever it has drafter weights, unless `--exact-plain` is given. `--preset` (default `balanced`) applies the rule below and also sets the KV width and context ([presets](presets.md)).
 
 - **Lookup.** `--mtp-weights FILE` and `--dflash DIR`, else the model dir, then `~/.cache/eryth` (`$ERYTH_CACHE`).
   Only what the rule uses is loaded. `eryth drafters --model DIR --list` prints what the lookup finds.
 - **`eryth drafters --model DIR [--with-dflash]`** builds them with no Python: the MTP tensors of
   `Qwen/Qwen4-35B-A3B` (revision c93e56b8) quantized like `tools/mtp_extract.py`, and the DFlash 2 files at revision
   162f0a55, each checked by SHA-256 before it gets its final name. It fetches over https from huggingface.co and its
-  CDN only, caps every reply, and checks each header first (`eryth selftest-drafters` tests this).
+  CDN only, caps every reply and checks each header (`eryth selftest-drafters`).
 - **The rule** (no `--mtp K`, `--df K` or `--draft auto`) is the `balanced` table in [presets](presets.md#rules):
   DFlash at 8 bits; at 4 bits MTP, a chain of 2 on GPUs with tensor ops (M5 and later), else 1 (verify rows cost
-  more there); a found DFlash drafter alone with a 4-bit model on a GPU without tensor ops decodes plainly.
-  `--draft auto` instead probes both for 24 rounds and keeps the faster; the probe costs a few percent. CLI rows
+  more there); a DFlash drafter alone at 4 bits on a GPU without tensor ops decodes plainly.
+  `--draft auto` probes both for 24 rounds and keeps the faster (the probe costs a few percent). CLI rows
   record `draft_choice`.
 - **Serve mode** drafts in every `generate` that names no drafter: greedy ones with the preset's drafter
   (`info.mtp_default` or `dflash_default`), sampled ones with the MTP head. `"draft": "none"` or `"mtp": 0` decodes
   plainly.
 - **Diagnostic runs** (`--dump-logits`, `--profile`, `--verify-bench`, `--tf` and the like) look up no drafters.
-  `--dump-logits` decodes plainly even with drafter weights given; it refuses `--mtp K`, `--df K`, `--draft auto`,
-  `--profile`, `--verify-bench` and `--tf`.
+  `--dump-logits` decodes plainly even with drafter weights given. It refuses `--mtp K`, `--df K`, `--draft auto`,
+  `--profile`, `--verify-bench` and `--tf`; `--spec N` (prompt lookup) and `--dump-layers` run with it.
 
 Two levers change no arithmetic and are on in every mode: **row split** (`QW_RSPLIT`) runs `hc_pre`, `hc_post` and
 `out_inject` of an nt-row pass as nt threadgroup rows of the 1-row kernel, which makes verify passes 5-10% cheaper;
@@ -134,9 +133,9 @@ Two levers change no arithmetic and are on in every mode: **row split** (`QW_RSP
   at 3-4 rows, and drafters accept 2-2.7 tokens per round; the certified head's bound made every vocabulary row a
   candidate.
 - `QW_MAXTG=1`: slightly faster on an M4 Max only with pipelines built on first use, which the first request pays.
-- Decode kernel variants that were slower or gained nothing: listed at `DX` in `src/kernels.metal`.
-- Not exact, opt-in and in no preset: `--fast-accept M`, `--fast-head 1`, `--fast-ecap`, `--fast-verify`,
-  `--fast-mvh`. `--fast-pld N` (prompt lookup in DFlash rounds) is exact but wins only on prose.
+- Decode kernel variants that were slower or no faster: at `DX` in `src/kernels.metal`.
+- Not exact and opt-in: `--fast-accept M` (`fast-lossy`), `--fast-head 1`, `--fast-ecap`,
+  `--fast-verify`, `--fast-mvh`. `--fast-pld N` (prompt lookup in DFlash rounds) is exact but wins only on prose.
 
 ## Batched prefill
 
