@@ -1,5 +1,6 @@
 {
-  "_doc": "The fields of `eryth report` and the server's GET /report (docs/report.md). A node is a type (str, int, num, bool, null; alternatives joined by |), an object with exactly these keys, a one-item list (an array of that node), {\"map\": node} (an object with any keys), or {\"any_of\": [node, ...]}. Changing it changes the report's version.",
+  "_doc": "The fields of `eryth report` and the server's GET /report (docs/report.md). A node is a type (str, int, num, bool, null; alternatives joined by |), an object with exactly these keys, a one-item list (an array of that node), {\"map\": node} (an object with any keys), or {\"any_of\": [node, ...]}. `error` is the body of GET /report's 503 and 504, not part of the report. Changing the report's fields changes its version.",
+  "error": {"error": {"code": "int", "message": "str", "type": "str"}},
   "common": {
     "report": "str",
     "eryth": {"version": "str", "commit": "str|null", "install": "str"},

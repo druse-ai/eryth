@@ -65,7 +65,8 @@ STRUCTURED = {"report", "eryth.version", "eryth.commit", "eryth.install", "machi
               "model.dflash.sha256", "sweep.prompt", "sweep.prompt_sha256", "sweep.rule", "sweep.rows.*.mode",
               "sweep.rows.*.args.*", "sweep.rows.*.tokens_sha256"}
 KEEP = ("keep: tok/s 1/2 ~2/3 ~1/2 ~10/s (~3/4) draft/verify accepted/drafted v0.1/0.2 eryth/0.4.1 application/json "
-        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth")
+        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth "
+        "url=https://github.com/druse-ai/eryth")
 
 
 def check(node, v, where="$"):
@@ -319,6 +320,39 @@ class Report(unittest.TestCase):
         self.assertIn("<tmp>/<path> <model>/<path> ~/<path> http:<path> smb:<path> then afp:<path> and vnc:<path> end",
                       err, "a path never takes the words after it")
         self.assertIn("as <user>;", err)
+        for url in ("https://github.com/<path>", "https://huggingface.co/<path>"):
+            self.assertIn(url, err)
+
+    def fake_scutil(self, message):
+        """env: a PATH whose scutil prints message (the shell expands $2, the name asked for) and exits 1"""
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "scutil").write_text(f'#!/bin/sh\necho "{message}" >&2\nexit 1\n')
+        (bin_dir / "scutil").chmod(0o755)
+        return {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    def test_a_failed_name_lookup_withholds_free_text(self):
+        # a name that cannot be looked up cannot be taken out, so no free text is shown
+        r = self.run_report("--quick", env=self.fake_scutil("scutil: cannot reach configd"))
+        rep = json.loads(r.stdout)
+        check({**SCHEMA["common"], **SCHEMA["cli"]}, rep)
+        said = [f"names: {k} failed, so free text is withheld" for k in ("ComputerName", "LocalHostName")]
+        self.assertEqual(rep["machine"]["probe_errors"][-2:], said)
+        free = {s for at, s in strings(rep) if at not in STRUCTURED}
+        self.assertEqual(free - set(said), {"<withheld>"})
+        self.assertEqual(rep["model"]["hf_repo"], "mlx-community/Qwen4-35B-A3B-4bit", "eryth's own fields stay")
+
+    def test_an_unset_name_is_not_a_failed_lookup(self):
+        rep = json.loads(self.run_report("--quick", env=self.fake_scutil("$2: not set")).stdout)
+        self.assertEqual([e for e in rep["machine"]["probe_errors"] if e.startswith("names:")], [])
+        self.assertEqual(rep["model"]["mtp"]["file"], "qwen4-35b-a3b-mtp-4bit.safetensors")
+
+    def test_the_errors_of_get_report_are_documented(self):
+        self.assertEqual(SCHEMA["error"], {"error": {"code": "int", "message": "str", "type": "str"}})
+        doc = (SERVER.parent / "docs" / "server.md").read_text()
+        bullet = doc[doc.index("`GET /report`:"):doc.index("`GET /health`")]
+        for said in ("503", "unavailable_error", "504", "timeout_error"):
+            self.assertIn(said, bullet)
 
     def test_a_relative_model_dir_is_not_named(self):
         # --model ../<dir named for MARKER>/hub/models--.../snapshots/<rev>, from another dir
@@ -579,6 +613,7 @@ class Report(unittest.TestCase):
             t.join()
         self.assertEqual(sorted(c for c, _ in got), [200, 503], [b[:200] for _, b in got])
         busy = json.loads(next(b for c, b in got if c == 503))
+        check(SCHEMA["error"], busy)
         self.assertEqual(busy["error"]["type"], "unavailable_error")
         self.assertEqual(get("/report")[0], 200, "free again once the first is done")
 

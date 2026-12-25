@@ -43,7 +43,8 @@ import sys
 PRESETS = ("balanced", "fastest", "exact", "max-context")
 # text with a slash or a tilde that names no path
 KEEP = ("keep: tok/s 1/2 ~2/3 ~1/2 ~10/s (~3/4) draft/verify accepted/drafted v0.1/0.2 eryth/0.4.1 application/json "
-        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth")
+        "mlx-community/Qwen4 https://huggingface.co/mlx-community https://github.com/druse-ai/eryth "
+        "url=https://github.com/druse-ai/eryth")
 
 
 def scutil(key):
@@ -56,7 +57,14 @@ def leak_forms(model):
     w, env = os.environ.get("MOCK_SECRET", "secret"), os.environ.get
     paths = (f"x/tmp/{w}/y 2/tmp/{w} dir/opt/{w}/x %2FUsers%2F{w} \\u002fUsers\\u002f{w} Users/{w}/x ../../{w}/models/x "
              f"./{w}/x ~{w} {env('TMPDIR')}/x/Users/{w} {model}/../../../../Users/{w}/x {env('HOME')}/work/{w}/secret.txt "
-             f"http://{w}-nas.local:8080/models smb://{w}/x then afp://{w}/y and vnc://{w}/z end")
+             f"http://{w}-nas.local:8080/models smb://{w}/x then afp://{w}/y and vnc://{w}/z end "
+             f"https://github.com/x,/Volumes/{w}/AcmeCorp (https://github.com/x)/Volumes/{w} "
+             f"https://huggingface.co/A/p?dir=/Volumes/{w} {w}@nas.local:/v/m {w}-nas.local:8080/m {w}/1.2 "
+             f"{w}.project/1.0 %252FUsers%252F{w} &#47;Users&#47;{w} \u2215Users\u2215{w} ~_{w} ~.{w} "
+             f"/Volumes/B/O'{w}-contract.pdf {env('HOME')}/Kim\u2019s-{w}.pdf /Volumes/X/client\xab{w}\xbb "
+             f"/Volumes/X/a`{w}`.pdf "
+             f"&#047;Users&#047;{w} &#x002F;{w} %u002FUsers%u002F{w} =2FUsers=2F{w} {w}\u29f5x {w}\u2216x {w}\ufe68x "
+             f"{w},Inc/contracts/x.pdf Client({w})/x bob@{w}.local host={w}-nas.local")
     names = (f"on {socket.gethostname()} ({scutil('ComputerName')}, {scutil('LocalHostName')}) as "
              f"{pwd.getpwuid(os.getuid()).pw_name};")
     return paths, f"{names} {KEEP}"

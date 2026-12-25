@@ -18,7 +18,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - `GET /props`: `preset`, `settings` ([fields](protocol.md#presets)), `default_generation_settings.n_ctx` and
     `draft_default` (`"preset"`, or the `--spec` / `--mtp` values).
   - `GET /report`: [`eryth report`](report.md) without the sweep, plus the preset and settings this server runs.
-    One at a time: a request while a report is being made gets 503.
+    One at a time: concurrent calls get 503 (`unavailable_error`); past 120 s gets 504 (`timeout_error`).
   - `GET /health` answers 503 until the engine's first `info` reply, then 200 with the cache totals.
   - Generation requests run one at a time, in arrival order, on one worker thread that owns the engine.
 - **Prompt.** The model's own `chat_template.jinja` is rendered the way transformers' `apply_chat_template` does it:
@@ -59,8 +59,8 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   greedy. A request the engine still refuses fails alone: the prompt cache stays.
 - **Limits.** Plain HTTP has no encryption and no authentication: `--host` other than the default 127.0.0.1 lets
   everyone who reaches the port use the model, and the network read the chats (the server warns). `--unix` and `--tls`
-  close both ([secure channel](secure-channel.md)). Requests are answered one at a time, in the order they came: a
-  client with many or long ones makes the others wait. These limits keep a stalled or broken client from doing so:
+  close both ([secure channel](secure-channel.md)). Requests run one at a time in arrival order, so a heavy client
+  delays others. These limits bound stalled or broken clients:
   - Bodies over 64 MB get 413. All bodies being read, waiting or worked on share 256 MB; beyond that, and with more
     than `--max-queue` (64) requests waiting, the answer is 503. More than `--max-connections` (256) are refused, or
     than the system's limit of open files has room for, which the server raises as needed and logs if it cannot.

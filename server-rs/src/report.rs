@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 pub const REPORT: &str = "eryth-report-v1";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// how long run() still reads a child's output after it exits (a process it left behind may hold the pipe open)
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// GET /report's limit: a probe or a hash that hangs (a stuck volume) gives an error, not a report that never ends
@@ -446,23 +446,26 @@ fn hf_name(model: &Path) -> (Option<String>, Option<String>) {
 }
 
 /// `f`'s result for `key`, kept in `cache` only when `f` added no error to `errs` (a failure is computed again
-/// next time). The lock is held while `f` runs, so callers that race for the first result compute it once.
+/// next time). The lock is not held while `f` runs: a hash that hangs (a stuck volume) holds up no other caller.
+/// Callers that race for the first result each compute it (server_report makes one report at a time), and the first
+/// result kept stays: a late one, from a report given up on, does not replace it.
 fn cached<K: PartialEq, T: Clone>(
     cache: &Mutex<Option<(K, T)>>,
     key: K,
     errs: &mut Vec<String>,
     f: impl FnOnce(&mut Vec<String>) -> T,
 ) -> T {
-    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((k, v)) = c.as_ref() {
-        if *k == key {
-            return v.clone();
-        }
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, v)) = lock().as_ref().filter(|(k, _)| *k == key) {
+        return v.clone();
     }
     let n = errs.len();
     let v = f(errs);
     if errs.len() == n {
-        *c = Some((key, v.clone()));
+        let mut c = lock();
+        if !c.as_ref().is_some_and(|(k, _)| *k == key) {
+            *c = Some((key, v.clone()));
+        }
     }
     v
 }
@@ -866,11 +869,21 @@ mod tests {
         let t0 = Instant::now();
         let (code, v) = one_at_a_time(&lock, Duration::from_secs(3), server_job(&engine, &d, Value::Null));
         let took = t0.elapsed();
-        drop(std::fs::OpenOptions::new().write(true).open(&fifo)); // lets the stuck hash end
+        // the hash is still stuck. The FIFO moves aside, a readable file takes its place, and a second report of the
+        // same model dir (as the server's is) is made
+        let stuck = d.join("stuck");
+        std::fs::rename(&fifo, &stuck).unwrap();
+        std::fs::write(&fifo, "mtp head").unwrap();
+        let (code2, v2) = one_at_a_time(&lock, Duration::from_secs(30), server_job(&engine, &d, Value::Null));
+        // lets the stuck hash end (O_NONBLOCK: an error, not a wait, when nothing reads the FIFO)
+        let mut w = std::fs::OpenOptions::new();
+        drop(std::os::unix::fs::OpenOptionsExt::custom_flags(w.write(true), libc::O_NONBLOCK).open(&stuck));
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(code, 504, "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains("not done after 3 s"), "{v}");
         assert!(took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(code2, 200, "the stuck report blocks the next: {v2}");
+        assert_eq!(v2["model"]["mtp"]["sha256"], sha256_hex(&b"mtp head"[..]).unwrap());
         // the next report goes ahead; one that panics gives 500 and frees the lock too
         assert_eq!(one_at_a_time(&lock, Duration::from_secs(5), || json!({"ok": 1})), (200, json!({"ok": 1})));
         assert_eq!(one_at_a_time(&lock, Duration::from_secs(5), || panic!("a report that fails")).0, 500);
@@ -908,7 +921,28 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_keeps_only_a_success_and_computes_it_once() {
+    fn a_computation_that_hangs_does_not_hold_the_cache() {
+        static CACHE: Mutex<Option<(u8, u32)>> = Mutex::new(None);
+        let ((entered, entry), (release, stuck)) = (mpsc::channel(), mpsc::channel::<()>());
+        let first = std::thread::spawn(move || {
+            cached(&CACHE, 1, &mut Vec::new(), |_| {
+                entered.send(()).unwrap();
+                let _ = stuck.recv();
+                1
+            })
+        });
+        entry.recv().unwrap();
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || done.send(cached(&CACHE, 1, &mut Vec::new(), |_| 2)));
+        let second = result.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert_eq!(second, Ok(2), "the second caller waited for the stuck one");
+        assert_eq!(first.join().unwrap(), 1);
+        assert_eq!(cached(&CACHE, 1, &mut Vec::new(), |_| 3), 2, "the late result does not replace the kept one");
+    }
+
+    #[test]
+    fn the_cache_keeps_only_a_success() {
         let cache: Mutex<Option<(u8, u32)>> = Mutex::new(None);
         let calls = std::sync::atomic::AtomicU32::new(0);
         let fail = |e: &mut Vec<String>| {
@@ -921,17 +955,8 @@ mod tests {
         cached(&cache, 1, &mut e2, fail);
         let n = || calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!((e1.len(), e2.len(), n()), (1, 1, 2), "a failure is not kept");
-        // two first requests at once: one computes, the other waits for its result
-        let ok = |_: &mut Vec<String>| {
-            std::thread::sleep(Duration::from_millis(200));
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 7
-        };
-        let got: Vec<u32> = std::thread::scope(|sc| {
-            let h: Vec<_> = (0..2).map(|_| sc.spawn(|| cached(&cache, 1, &mut Vec::new(), ok))).collect();
-            h.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert_eq!((got, n()), (vec![9, 9], 3), "computed once");
-        assert_eq!(cached(&cache, 1, &mut e1, fail), 9, "kept: not computed again");
+        assert_eq!(cached(&cache, 1, &mut Vec::new(), |_| 9), 9);
+        assert_eq!((cached(&cache, 1, &mut e1, fail), n()), (9, 2), "kept: not computed again");
         assert_eq!(cached(&cache, 2, &mut Vec::new(), |_| 5), 5, "another model dir is computed");
     }
 
