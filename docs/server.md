@@ -18,7 +18,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - `GET /props`: `preset`, `settings` ([fields](protocol.md#presets)), `default_generation_settings.n_ctx` and
     `draft_default` (`"preset"`, or the `--spec` / `--mtp` values).
   - `GET /report`: [`eryth report`](report.md) without the sweep, plus the preset and settings this server runs.
-    One at a time: a request that comes while a report is being made gets 503.
+    One at a time: a request while a report is being made gets 503.
   - `GET /health` answers 503 until the engine's first `info` reply, then 200 with the cache totals.
   - Generation requests run one at a time, in arrival order, on one worker thread that owns the engine.
 - **Prompt.** The model's own `chat_template.jinja` is rendered the way transformers' `apply_chat_template` does it:
@@ -95,24 +95,24 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
 - **Prompt cache.**
   - The server keeps the token ids of the engine's live state and of the newest K snapshots (`--snapshots`,
     default 4).
-  - For each request it uses the longest of those that is a prefix of the new prompt, restoring a snapshot if
-    that is the one, and prefills only the rest. Then it snapshots the end of the prompt.
+  - Each request uses the longest of those that is a prefix of its prompt (a snapshot is restored) and prefills only
+    the rest. Then the server snapshots the end of the prompt.
   - An engine whose `info` has `rewind` > 0 (Muse Glimmer) also reuses one that the prompt leaves at most that many
     tokens before its end: restore, `truncate` to the shared prefix, prefill the rest (at least one token).
   - Exact by default: a cached state gives the same logits as a fresh engine prefilling the whole prompt. Every
     prefill uses the engine's batched path (`"path": "batched"`, which gives the same result however the prompt is
     split; the short-prompt 8-token path does not), and a state holding generated tokens is never reused, because
     decoding and prefilling the same tokens use different arithmetic. So the next turn restores the snapshot of the
-    previous prompt and prefills the reply along with the new messages.
+    previous prompt and prefills the reply with the new messages.
   - `--cache-generated` reuses the live state with the reply's generated tokens when the next prompt extends it
-    (Qwen4 writes its replies in the template's own layout, so it usually does): fewer tokens to prefill per agent
-    turn, but not exact; answers can differ from a fresh engine's.
-  - Snapshot memory: an engine that manages a snapshot budget reports every snapshot's current size
-    (`snapshot_bytes`) in its replies and may evict snapshots; the server follows those sizes (`--snapshot-gb`
-    uses them) and forgets evicted snapshots. A snapshot the engine cannot fit leaves that prompt uncached and the
-    request goes on. The bundled engine reports sizes and evicts by its GPU memory budget (docs/protocol.md); with an
-    engine that does not, the size at snapshot time is used. In secure mode `--snapshot-gb` is for all clients together:
-    the one just served gives up its own older snapshots first, then the longest idle one does.
+    (Qwen4 writes its replies in the template's layout, so it usually does): less to prefill per agent turn, but not
+    exact; answers can differ from a fresh engine's.
+  - Snapshot memory: an engine with a snapshot budget reports every snapshot's current size (`snapshot_bytes`) in its
+    replies and may evict some; the server follows those sizes (`--snapshot-gb` uses them) and forgets evicted ones.
+    A snapshot the engine cannot fit leaves that prompt uncached and the request goes on. The bundled engine reports
+    sizes and evicts by its GPU memory budget (docs/protocol.md); with an engine that does not, the size at snapshot
+    time is used. In secure mode `--snapshot-gb` is for all clients together: the one just served gives up its older
+    snapshots first, then the longest idle one does.
 - **Images.** `image_url` content parts with `data:` URLs (PNG, JPEG, WebP, GIF); the server never fetches a URL.
   Limits, resizing and the timing fields: [vision](vision.md), [Muse Glimmer](glimmer-vision.md).
 - **Speculative decoding, by default.** The engine's preset (`--preset fastest|balanced|fast-lossy|max-context|exact|none`,
@@ -121,10 +121,11 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   both with DFlash 2 and prompt lookup ([Glimmer drafting](muse-glimmer-dflash.md)). Greedy replies are the plain
   greedy replies (Glimmer's default on M5 checks them against the reference instead), except with a relaxed acceptance
   margin: `fast-lossy` where it sets one ([rules](presets.md#rules)), or `--fast-accept M` (finite, >= 0) above 0
-  where something drafts. Those are lossy (`settings.lossy` in `/props`, LOSSY in the engine ready line), but depend on
-  neither timing nor cache history. Sampled replies follow the model's distribution (a `seed` gives other tokens than
-  without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says what drafted a reply,
-  and `draft_n` / `draft_n_accepted` how many draft tokens there were and how many were kept.
+  where something drafts. Those are lossy (`settings.lossy` in `/props`, LOSSY in the engine ready line). They depend on
+  neither timing nor cache history, except with `--cache-generated` or `QW_DFADAPT=1`
+  ([correctness](correctness.md#what-exact-means)). Sampled replies follow the model's distribution (a `seed` gives
+  other tokens than without drafts). `--exact-plain` (or `--preset exact`) turns drafting off. `timings.draft` says
+  what drafted a reply, `draft_n` / `draft_n_accepted` how many tokens were drafted and kept.
 - **Draft flags** replace the preset's choice for every request: `--mtp K` (1-3; the preset finds the head, or
   `--mtp-weights FILE` names it), `--spec N` (prompt lookup, greedy requests only), or 0 for either to decode plainly
   (Qwen4; Muse Glimmer's prompt lookup is part of its DFlash drafting, and it refuses both). The two are exclusive.
@@ -137,7 +138,7 @@ eryth server --model <snapshot dir> [--preset balanced] [--port 8104] [--ctx aut
   - `prompt_n` (the tokens actually prefilled), `prompt_ms`, `predicted_n`, `predicted_ms` and `cache_n`;
   - plus `cache_source`, `cache_ms`, `render_ms`, `tokenize_ms` and `wall_ms`.
   - `--stats-log` writes one row per request.
-- **Status lines.** For a person watching, the server writes one short line per event to stderr: the engine ready
+- **Status lines.** For a person watching, the server writes one line per event to stderr: the engine ready
   (load time, model, preset, bits, context, KV bits, the default drafter, LOSSY and the margin if lossy), each
   request done (a counter, prompt tokens and how many came from the cache, prefill and decode speed, the drafter's
   acceptance rate, the finish reason or `client gone` / `client not reading`, wall time), a client that leaves while
