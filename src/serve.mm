@@ -1,6 +1,7 @@
 // `eryth serve`: the engine behind JSON lines on stdin/stdout (docs/protocol.md).
 #include "cli.h"
 #include "presets.h"
+#include "json_constraint.h"
 
 // serve's `logits` command writes its raw row only into the directory given with --dump-dir, under a plain file name:
 // no path separators, no symbolic links, regular files with one name only. Returns an error text, empty if written.
@@ -67,7 +68,13 @@ std::string info_json(const ServeInfo& i) {
          n(i.gpu_alloc) + ", \"snapshot_budget_bytes\": " + n(i.snap_budget) + ", \"snapshots\": " + sn + "]" +
          ", \"dflash\": " + (i.dflash ? "true" : "false") + ", \"dflash_default\": " + n(i.dflash_default) +
          ", \"mtp_default_sampled\": " + n(i.mtp_default_sampled) + ", \"preset\": " + jstr(i.preset) +
-         ", \"settings\": " + i.settings + ", \"vision\": " + (i.vision ? "true" : "false") + ", \"rewind\": " + n(i.rewind) + "}";
+         ", \"settings\": " + i.settings + ", \"vision\": " + (i.vision ? "true" : "false") + ", \"rewind\": " + n(i.rewind) + (i.purge ? ", \"purge\": true}" : "}");
+}
+
+void serve_private(int dump_dir) {
+  const std::string why = dump_dir >= 0 ? "--private: --dump-dir writes what the engine computes" : private_refused();
+  if (!why.empty()) die("%s", why.c_str());
+  make_private();
 }
 
 int serve_main(int argc, char** argv) {
@@ -76,7 +83,7 @@ int serve_main(int argc, char** argv) {
   rq.serve = true;
   int dump_dir = -1;
   int nsg = 0, logreq = -1;
-  bool nonax = false, plain = false, quiet = false;
+  bool nonax = false, plain = false, quiet = false, priv = false;
   const double t_load = now_s();
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -86,6 +93,11 @@ int serve_main(int argc, char** argv) {
     else if (a == "--ctx") { std::string v = nx(); rq.ctx = v == "auto" ? 0 : atoi(v.c_str()); }
     else if (a == "--nsg") nsg = atoi(nx().c_str());
     else if (a == "--kv") rq.kv = atoi(nx().c_str());
+    else if (a == "--fast-accept") rq.accept = preset_accept(nx().c_str(), "--fast-accept");
+    else if (a == "--mtp") {
+      rq.mtp = atoi(nx().c_str());
+      if (rq.mtp < 0 || rq.mtp > 3) die("--mtp K: 0 (no drafts) to 3");
+    }
     else if (a == "--mtp-weights") rq.mtpw = nx();
     else if (a == "--dflash") rq.dfdir = nx();
     else if (a == "--no-nax") nonax = true;
@@ -96,17 +108,24 @@ int serve_main(int argc, char** argv) {
     else if (a == "--log-requests") logreq = 1;
     else if (a == "--no-log-requests") logreq = 0;
     else if (a == "--dump-dir") dump_dir = open_dump_dir(nx());
+    else if (a == "--private") priv = true;
     else die("unknown arg %s", a.c_str());
   }
-  if (model.empty()) die("usage: eryth serve --model DIR [--preset fastest|balanced|max-context|exact|none] [--ctx N|auto] [--nsg N] [--kv 8|16]\n"
-                           "  [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests]\n"
-                           "  [--no-nax] [--tune FILE|off] [--dump-dir DIR]");
+  if (priv) serve_private(dump_dir);
+  if (model.empty()) die("usage: eryth serve --model DIR [--preset fastest|balanced|fast-lossy|max-context|exact|none] [--ctx N|auto] [--nsg N]\n"
+                         "  [--kv 8|16] [--fast-accept M] (fast-lossy: relaxed acceptance of greedy drafts, M = 2, LOSSY, at 4 bits with\n"
+                         "  the MTP head; elsewhere it is balanced. M above 0 is LOSSY wherever a request drafts)\n"
+                           "  [--mtp K] [--mtp-weights FILE|off] [--dflash DIR|off] [--exact-plain] [--quiet] [--log-requests|--no-log-requests]\n"
+                           "  [--no-nax] [--tune FILE|off] [--dump-dir DIR | --private]");
   g_status = status_wanted(logreq >= 0 ? logreq : quiet ? 0 : -1, getenv("ERYTH_LOG"), isatty(2));
   rq.nonax = nonax; rq.plain = plain;
   preset_env(rq);
   const Preset ps = preset_for(model, rq);
-  if (ps.on()) status("loading %s (preset %s, ctx %s, kv %d)", model.c_str(), ps.name.c_str(), ps.ctx ? std::to_string(ps.ctx).c_str() : "auto", ps.kv);
-  else status("loading %s (ctx %s, kv %d)", model.c_str(), ps.ctx ? std::to_string(ps.ctx).c_str() : "auto", ps.kv);
+  char marg[32];  // the margin, finite (preset_accept)
+  if (const int n = snprintf(marg, sizeof marg, "%g", ps.accept); n < 0 || n >= (int)sizeof marg) die("margin %g", ps.accept);
+  const std::string lossy = ps.lossy ? std::string(", LOSSY: relaxed acceptance ") + marg : "";
+  if (ps.on()) status("loading %s (preset %s, ctx %s, kv %d%s)", model.c_str(), ps.name.c_str(), ps.ctx ? std::to_string(ps.ctx).c_str() : "auto", ps.kv, lossy.c_str());
+  else status("loading %s (ctx %s, kv %d%s)", model.c_str(), ps.ctx ? std::to_string(ps.ctx).c_str() : "auto", ps.kv, lossy.c_str());
   // without presets (--preset none), fast exact decoding as the engine does it: the MTP head find_drafters
   // (src/drafters.mm) finds, unless given, off or --exact-plain
   std::string mtpw = ps.mtpw;
@@ -117,13 +136,14 @@ int serve_main(int argc, char** argv) {
   e.mtp_path = mtpw;
   e.df_path = ps.dfdir;
   e.rsplit = ps.rsplit; e.puniq = ps.puniq;
+  preset_apply(e, ps);  // greedy requests: the relaxed acceptance margin (per request below) and the DFlash width
   if (nonax) e.nax_req = 0;
   e.init(model, nsg, ps.ctx);
   // the drafts of a generate that names no drafter (no spec > 0, mtp or dflash): the preset's (greedy: its drafter;
-  // sampled: MTP); without presets, MTP for both, 2 per pass at 4 bits on M5, else 1 (docs/design.md, fast exact)
+  // sampled: MTP unless JSON uses DFlash). Without presets, MTP for both, 2 per pass at 4 bits on M5, else 1.
   int mtp_g = 0, df_g = 0, mtp_s = 0;
   if (ps.on()) { mtp_g = ps.draft == "mtp" ? ps.k : 0; df_g = ps.draft == "dflash" ? ps.k : 0; mtp_s = ps.mtp_sampled; }
-  else mtp_g = mtp_s = plain ? 0 : e.bits < 8 && e.nax ? 2 : 1;
+  else mtp_g = mtp_s = rq.mtp >= 0 ? rq.mtp : plain ? 0 : e.bits < 8 && e.nax ? 2 : 1;
   if (!e.has_mtp) mtp_g = mtp_s = 0;
   if (!e.has_df) df_g = 0;
   preset_log(ps, e.maxctx);
@@ -138,8 +158,8 @@ int serve_main(int argc, char** argv) {
     if (df_g) snprintf(dr, sizeof dr, "dflash%d", df_g);
     else if (mtp_g) snprintf(dr, sizeof dr, "mtp%d", mtp_g);
     else snprintf(dr, sizeof dr, "no drafter");
-    status("ready in %.1f s: %s%s%d-bit · ctx %d · kv %d · %s", now_s() - t_load, ps.on() ? ps.name.c_str() : "",
-           ps.on() ? " · " : "", e.bits, e.maxctx, e.kvbits, dr);
+    status("ready in %.1f s: %s%s%d-bit · ctx %d · kv %d · %s%s", now_s() - t_load, ps.on() ? ps.name.c_str() : "",
+           ps.on() ? " · " : "", e.bits, e.maxctx, e.kvbits, dr, ps.lossy ? " · LOSSY" : "");
   }
   std::string mname = model;
   while (!mname.empty() && mname.back() == '/') mname.pop_back();
@@ -156,6 +176,7 @@ int serve_main(int argc, char** argv) {
   double pf_ms = 0;
   int n_gen = 0;
   bool stopped = false;  // a streaming generate was stopped by a line on stdin (the server's cancel)
+  WipedStdio io;
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
@@ -180,14 +201,26 @@ int serve_main(int argc, char** argv) {
         in.mtp_default = mtp_g; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize; in.snap_budget = e.snap_budget();
         for (auto& sn : e.snaps) in.snaps.push_back(sn.name);
         in.dflash = e.has_df; in.dflash_default = df_g; in.mtp_default_sampled = mtp_s;
-        in.vision = e.vision_error().empty();
+        in.vision = e.vision_error().empty(); in.purge = is_private();
         in.preset = ps.name; in.settings = preset_json(ps, e.maxctx);
         reply = info_json(in);
+#ifndef ERYTH_NO_SERVER
+        reply.insert(1, "\"qwen_json\": true, ");
+#endif
       } else if (cmd == "reset") {
         e.flush_commit();
         e.reset();
         pf_n = 0, pf_ms = 0;
         reply = "{\"ok\": true, \"n_tokens\": 0}";
+      } else if (cmd == "purge") {
+        if (!is_private()) reply = "{\"ok\": false, \"error\": \"purge needs eryth serve --private\"}";
+        else {
+          e.purge();
+          std::string().swap(line);  // it has held longer lines
+          io.wipe();
+          pf_n = 0, pf_ms = 0;
+          reply = "{\"ok\": true, \"n_tokens\": 0}";
+        }
       } else if (cmd == "prefill") {
         std::vector<int> ids = ints("ids");
         std::vector<ImageIn> imgs;
@@ -224,6 +257,10 @@ int serve_main(int argc, char** argv) {
         if (e.n_tokens == 0) reply = "{\"ok\": false, \"error\": \"empty state: prefill first\"}";
         else {
           GenReq gr = gen_req(q, NTMAX - 1);
+          JsonConstraint grammar;
+          const bool constrained = q.field("response_format") != nullptr;
+          if (bad.empty() && constrained && !grammar.init(model, e.S.VOCAB, line, e.live_toks.back()))
+            q.fail("Qwen JSON requires response_format support, valid format, tokenizer, stop_ids and a prompt ending in <think> or </think>");
           Engine::SampleP p = gr.p;
           // "stream": true -> one {"event": "token", "ids": [...]} line per batch of decoded tokens (docs/protocol.md). A line
           // arriving on stdin meanwhile (the server's cancel) stops generation at the next token; it is then read and
@@ -248,11 +285,12 @@ int serve_main(int argc, char** argv) {
           // a request that names no drafter (spec > 0, mtp or dflash) gets the default drafts above; "draft": "none"
           // decodes plainly, "draft": "preset" is the default
           if (!(spec > 0 || mtp >= 0 || df >= 0) && gr.draft != "none") {
-            if (p.temperature > 0.f) mtp = mtp_s;
+            if (p.temperature > 0.f && !(constrained && df_g)) mtp = mtp_s;
             else { mtp = mtp_g; df = df_g; }
           }
           mtp = std::max(mtp, 0); df = std::max(df, 0);
           e.df_k = e.has_df ? std::min(df, e.df_B - 1) : 0;
+          e.fast_margin = ps.margin(mtp);
           if (!bad.empty()) {
             e.on_tokens = nullptr;
             reply = "{\"ok\": false, \"error\": " + jstr(bad) + "}";
@@ -262,7 +300,7 @@ int serve_main(int argc, char** argv) {
             reply = "{\"ok\": false, \"error\": \"dflash needs the DFlash drafter: start the engine with --dflash DIR\"}";
           } else {
             const int n0 = e.n_tokens;
-            std::vector<int> out = e.live_generate(maxn, p, stop_ids, hit, spec, mtp);
+            std::vector<int> out = e.live_generate(maxn, p, stop_ids, hit, spec, mtp, true, constrained ? &grammar : nullptr);
             double ms = (now_s() - t0) * 1e3;
             const Engine::GenStats& g = e.gs;
             if (g_status) {
@@ -281,7 +319,7 @@ int serve_main(int argc, char** argv) {
             std::vector<int> dat(g.drafted_at, g.drafted_at + 3), aat(g.accepted_at, g.accepted_at + 3);
             reply = "{\"ok\": true, \"ids\": " + jints(out) + buf + ", \"drafted_at\": " + jints(dat) +
                     ", \"accepted_at\": " + jints(aat) +
-                    ", \"draft\": \"" + (mtp > 0 ? "mtp" : df > 0 && p.temperature <= 0.f ? "dflash" : spec > 0 ? "lookup" : "none") + "\"}";
+                    ", \"draft\": \"" + (mtp > 0 ? "mtp" : df > 0 && (constrained || p.temperature <= 0.f) ? "dflash" : spec > 0 ? "lookup" : "none") + "\"}";
           }
         }
       } else if (cmd == "snapshot") {
@@ -369,7 +407,7 @@ int serve_main(int argc, char** argv) {
     }
     // every command that can create, grow or evict snapshots reports their current sizes (a name missing here was
     // evicted to stay inside the GPU memory budget)
-    static const char* SNAPCMDS[] = {"info", "reset", "prefill", "generate", "snapshot", "restore", "truncate", "drop"};
+    static const char* SNAPCMDS[] = {"info", "reset", "prefill", "generate", "snapshot", "restore", "truncate", "drop", "purge"};
     bool snapcmd = false;
     for (const char* c : SNAPCMDS) if (cmd_done == c) snapcmd = true;
     if (snapcmd && !reply.empty() && reply.back() == '}') {
@@ -385,6 +423,10 @@ int serve_main(int argc, char** argv) {
     }
     fprintf(stdout, "%s\n", reply.c_str());
     fflush(stdout);
+  }
+  if (is_private()) {  // the server is gone
+    while (!e.snaps.empty()) e.erase_snap(0);
+    e.purge();
   }
   return 0;
 }

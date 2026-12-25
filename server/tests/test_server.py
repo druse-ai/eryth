@@ -190,9 +190,10 @@ class TestCache(unittest.TestCase):
         self.assertEqual(self.srv.info["kv_bits"], 8)
 
     def test_mtp_flags(self):
-        # --mtp-weights goes to the engine, --mtp K into every generate; the reply's timings report the drafts
+        # --mtp-weights and --mtp K go to the engine, --mtp K also into every generate; the reply's timings report the drafts
         self.srv = make_server(mtp=2, mtp_weights="/nonexistent/mtp.safetensors")
         self.assertEqual(self.srv.engine.cmd[-2:], ["--mtp-weights", "/nonexistent/mtp.safetensors"])
+        self.assertEqual(self.srv.engine.cmd[self.srv.engine.cmd.index("--mtp") + 1], "2")
         r = self.srv.complete(body([{"role": "user", "content": "Hi"}]))
         self.assertEqual(self.srv.last["gen"]["drafts"], {"spec": None, "mtp": 2})
         n = r["timings"]["predicted_n"]
@@ -406,16 +407,31 @@ class TestPresets(unittest.TestCase):
         self.assertEqual(p["default_generation_settings"]["n_ctx"], p["settings"]["ctx"])
 
     def test_named(self):
-        for name in ("exact", "fastest", "max-context"):
+        for name in ("exact", "fastest", "max-context", "fast-lossy"):
             srv = self.serve(preset=name)
             self.assertEqual(srv.engine.cmd[srv.engine.cmd.index("--preset") + 1], name)
-            self.assertEqual(srv.get("/props")["preset"], name)
-            self.assertEqual(srv.get("/v1/models")["data"][0]["meta"]["preset"], name)
+            props, meta = srv.get("/props"), srv.get("/v1/models")["data"][0]["meta"]
+            self.assertEqual((props["preset"], meta["preset"]), (name, name))
+            # the engine's settings reach apps unchanged: fast-lossy says it is lossy, the others that they are not
+            for st in (props["settings"], meta["settings"]):
+                self.assertEqual((st["lossy"], st["fast_accept"]), (True, 2) if name == "fast-lossy" else (False, 0))
+
+    def test_fast_accept(self):
+        # --fast-accept reaches the engine (CLI, serve and server take it alike); the engine's settings then say lossy
+        for preset, m, want in (("balanced", "1.5", (True, 1.5)), ("fast-lossy", "0", (False, 0))):
+            srv = self.serve(preset=preset, server_args=("--fast-accept", m))
+            self.assertEqual(srv.engine.cmd[srv.engine.cmd.index("--fast-accept") + 1], m)
+            st = srv.get("/props")["settings"]
+            self.assertEqual((st["lossy"], st["fast_accept"]), want)
+        for bad in ("inf", "-1", "nan"):
+            p = subprocess.run([*SERVER_CMD, "--model", str(MODEL_DIR), "--fast-accept", bad], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2, bad)
+            self.assertIn("argument --fast-accept: invalid value", p.stderr)
 
     def test_unknown(self):
         p = subprocess.run([*SERVER_CMD, "--model", str(MODEL_DIR), "--preset", "turbo"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
-        self.assertIn("fastest, balanced, max-context, exact, none", p.stderr)
+        self.assertIn("fastest, balanced, fast-lossy, max-context, exact, none", p.stderr)
 
     def test_flags_win(self):
         srv = self.serve(mtp=0)

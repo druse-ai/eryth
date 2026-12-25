@@ -25,6 +25,12 @@ weights and prompt.
   wrong) is the plain greedy output, because verify equals sequential decode. Sampled MTP uses speculative sampling
   (accept a draft with probability min(1, p/q), otherwise draw from max(0, p - q) renormalized), so its output is
   distributed as the model's own; a seed can give different tokens than plain sampling with that seed.
+- **The exception: a relaxed acceptance margin.** With `--fast-accept M` above 0, or `--preset fast-lossy` where it
+  sets one (4 bits with the MTP head and, on M5 and later, tensor ops: [presets](presets.md#rules)), a greedy verify
+  pass also keeps a draft whose logit is within M of the top token's. Greedy output then leaves plain greedy decoding
+  after a few tokens (`settings.lossy` true). It is still the same on every run, and does not depend on older requests or on where a
+  cached prompt prefix ends (`tools/lossy_repeat.py`), unless `QW_DFADAPT=1` lets GPU timing pick DFlash's width.
+  Sampled output is not affected.
 - **Chunk invariance.** The batched prefill gives the same result however the prompt is split: A+B in one prefill and
   A then B give logprob diff 0.0. Skinny matmuls split K by shape only, never by chunk length.
 - **Prefill paths.** The batched path is not bit-identical to the 8-token path, and no faster path can be: any change
@@ -97,9 +103,11 @@ diverges early when the first token is a near-tie, but stays on topic.
 | default drafting, `--exact-plain`, the drafter lookup | `tools/default_check.sh MODEL IDS MTP_FILE [DFLASH_DIR]` |
 | serve mode: restore, split prefill, copy-on-write, sampling, stops, streaming, MTP, field types | `tools/serve_test.py --model M --ids F --mtp-weights FILE` |
 | prompt cache | `tools/cache_exact_test.py --model M --ids F` |
-| CLI limits, logit dumps, `--tf`, presets, `selftest-bk8`, `-spec`, `-dist`, `-nan`, `-presets` | `tools/cli_check.sh MODEL IDS` |
+| temperature 0 gives the same tokens on every run, after any older request and any prefill split, with a margin too | `tools/lossy_repeat.py --model M --ids F [--preset P]` |
+| CLI limits, logit dumps, `--tf`, presets, `selftest-bk8`, `-spec`, `-dist`, `-snap`, `-nan`, `-presets` | `tools/cli_check.sh MODEL IDS` |
 | server on the real engine | `tools/stream_check.py`, `server/smoke.py`, `server/chat_check.py --stream` |
 | server on a mock engine, no GPU | `server/setup.sh` |
+| nothing of a chat left in memory after a purge (random weights) | `tools/purge_check.sh` |
 | images: pixels, tower, positions, caching, drafters | [vision](vision.md#checks) |
 | tokens vs mlx-vlm, teacher-forced | `tools/check.sh LABEL MODEL IDS GEN` |
 | full-vocabulary KL vs a reference | `build/eryth --tf IDS --tf-out FILE`, then `tools/fvk_kl.py` |

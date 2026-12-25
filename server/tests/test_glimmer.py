@@ -78,7 +78,7 @@ class TestGlimmerTemplate(unittest.TestCase):
                    "choices": [i for piece in ("=user", "p", "]") for i in self.fmt.encode(piece)]}
 
         def sampler(**overrides):
-            return subprocess.run([BIN, "selftest-glimmer-json", GLIMMER_MODEL_DIR],
+            return subprocess.run([BIN, "selftest-json", GLIMMER_MODEL_DIR],
                                   input=json.dumps({**request, **overrides}), text=True, capture_output=True)
 
         result = sampler()

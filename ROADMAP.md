@@ -16,13 +16,15 @@ comes with the commands and prompts to reproduce it.
 - 0.3.0: Muse Glimmer 1.5 (30B dense, Meta's INT4 checkpoint) as a second model, picked by `config.json`, with its own
   Metal kernels, in the CLI, `eryth serve` and `eryth server`. Greedy and sampled requests draft with DFlash 2 and
   prompt lookup by default (sampled ones by speculative sampling); on M5 Macs verify passes run as tensor ops. `eryth
-  drafters --model` fetches Glimmer's drafter. `eryth report` writes one JSON for bug and speed reports (the Mac,
-  the build, the model and a sweep of its drafting modes), with no path or name of the user's.
+  drafters --model` fetches Glimmer's drafter. Images in the prompt for Qwen4 and Glimmer. Breeze TTS 2, a speech
+  model, with a streaming speech server. `response_format` (`json_schema`, `json_object`) holds while tokens are
+  sampled and drafts verified. `eryth report` writes one JSON for bug and speed reports (the Mac, the build, the model
+  and a sweep of its drafting modes), with no path or name of the user's.
 
 ## Serving
 
 - Several users at once: continuous batching, with long prompts prefilled in chunks between other users' tokens.
-- Structured output: JSON schema and grammar-constrained decoding, including tool calls.
+- Structured output: constrained tool calls, and grammars other than JSON schema.
 - API completeness: logprobs, penalties, `n`, `/v1/completions`, and an Anthropic Messages-compatible endpoint.
 - `eryth pull`: download and verify a model, and pick a weight width that fits the machine.
 - 1M-token context on 48 GB Macs.

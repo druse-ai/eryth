@@ -380,12 +380,145 @@ class TestOptions(unittest.TestCase):
         r = run("selftest-dist")
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def test_snapshot_keeps_the_drafter_ring(self):
+        # a restore gives back the DFlash KV ring and df_n, so a request run twice from one snapshot drafts the same
+        r = run("selftest-snap")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("control without the ring fails", r.stdout)
+
     @unittest.skipIf(os.environ.get("CI"), "runs small kernels on the GPU")
     def test_ids_from_nan_activations_stay_in_range(self):
         r = run("selftest-nan")
         if "no Metal device" in r.stderr:
             self.skipTest("no Metal device")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class TestPresets(unittest.TestCase):
+    """The preset rules (selftest-presets, no GPU work), and what `eryth presets` reports for a made-up model dir (a
+    config.json and a tiny safetensors file) with made-up drafters in ERYTH_CACHE: one lossy preset, fast-lossy,
+    opt-in and labelled lossy where it was timed (4 bits, MTP); the default and every other preset exact."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.cache = root / "cache"
+        (self.cache / "mtp").mkdir(parents=True)
+        (self.cache / "dflash").mkdir()
+        self.models = {}
+        for bits in (4, 8):
+            (self.cache / "mtp" / f"head{bits}.safetensors").write_bytes(safetensors({}, b"\0\0", header=json.dumps(
+                {"__metadata__": {"bits": str(bits)},
+                 "mtp.fc_embedding.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}).encode()))
+            m = root / f"model{bits}"
+            m.mkdir()
+            (m / "config.json").write_text(json.dumps({"quantization": {"bits": bits, "group_size": 64}}))
+            (m / "model.safetensors").write_bytes(safetensors({"w": ("F16", [1], 0, 2)}, b"\0\0"))
+            self.models[bits] = m
+        (self.cache / "dflash" / "config.json").write_text(json.dumps({"dflash_config": {}}))
+        (self.cache / "dflash" / "model.safetensors").write_bytes(safetensors({"w": ("F16", [1], 0, 2)}, b"\0\0"))
+        self.env = {"ERYTH_CACHE": str(self.cache), "QW_PRESET": "", "QW_FASTACC": "", "QW_DFADAPT": ""}
+
+    def presets(self, bits, *args):
+        r = run("presets", "--model", self.models[bits], *args, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_rules(self):
+        r = run("selftest-presets")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_presets_json(self):
+        for bits in (4, 8):
+            out = json.loads(self.presets(bits, "--json"))
+            self.assertEqual(out["default"], "balanced")
+            (m,) = out["models"]
+            self.assertEqual((m["bits"], m["mtp_found"], m["dflash_found"]), (bits, True, True))
+            ps = m["presets"]
+            self.assertEqual(set(ps), {"fastest", "balanced", "fast-lossy", "max-context", "exact"})
+            for k in ("draft", "draft_max", "kv_bits", "ctx"):  # fast-lossy drafts as balanced does
+                self.assertEqual(ps["fast-lossy"][k], ps["balanced"][k], k)
+            self.assertEqual((ps["balanced"]["fast_accept"], ps["balanced"]["exact"]), (0, True))
+            self.assertEqual(ps["balanced"]["dflash_adaptive"], True)
+            if bits == 8:
+                # DFlash at 8 bits: with a margin it would draft a fixed width nobody timed, so fast-lossy sets none
+                self.assertEqual({n for n, s in ps.items() if s["lossy"]}, set())
+                self.assertEqual(ps["fast-lossy"]["draft"], "dflash")
+                self.assertEqual((ps["fast-lossy"]["fast_accept"], ps["fast-lossy"]["exact"]), (0, True))
+                self.assertEqual(ps["fast-lossy"]["dflash_adaptive"], True)
+                self.assertIn("no margin here", ps["fast-lossy"]["why"]["kernels"])
+            else:
+                self.assertEqual({n for n, s in ps.items() if s["lossy"]}, {"fast-lossy"})
+                self.assertEqual((ps["fast-lossy"]["fast_accept"], ps["fast-lossy"]["exact"]), (2, False))
+                self.assertIn("LOSSY", ps["fast-lossy"]["why"]["kernels"])
+                self.assertIn("not measured beyond 16K", ps["fast-lossy"]["why"]["kernels"])
+
+    def test_no_drafter_no_margin(self):
+        # nothing drafts, so fast-lossy sets no margin, is not lossy and quotes no gain
+        with tempfile.TemporaryDirectory() as empty:
+            self.env["ERYTH_CACHE"] = empty
+            ps = json.loads(self.presets(4, "--json"))["models"][0]["presets"]
+        self.assertEqual({n for n, s in ps.items() if s["lossy"]}, set())
+        s = ps["fast-lossy"]
+        self.assertEqual((s["draft"], s["fast_accept"], s["exact"]), ("none", 0, True))
+        self.assertIn("no margin here: nothing drafts", s["why"]["kernels"])
+        self.assertNotIn("%", s["why"]["kernels"])
+
+    def test_presets_text_says_lossy(self):
+        if not json.loads(self.presets(4, "--json"))["models"][0]["presets"]["balanced"]["fits"]:
+            self.skipTest("this Mac's GPU working set holds no model, not even a made-up tiny one")
+        out = self.presets(4)
+        names = ["fastest", "balanced", "fast-lossy", "max-context", "exact"]
+        heads = [l.strip() for l in out.splitlines() if l.startswith("  ") and not l.startswith("   ")]
+        heads = [h for h in heads if h.split()[0] in names]  # not the "MTP head:" and "DFlash drafter:" lines
+        self.assertEqual([h.split()[0] for h in heads], names)
+        self.assertTrue(any(h.startswith("fast-lossy (LOSSY") for h in heads), heads)
+        lossy = [l for l in out.splitlines() if "LOSSY" in l]
+        self.assertTrue(lossy and all("fast-lossy" in l or "output" in l or "kernels" in l for l in lossy), lossy)
+        self.assertEqual(len([l for l in out.splitlines() if "greedy output LOSSY" in l]), 1)
+
+    def test_unknown_preset_names_every_preset(self):
+        r = run("--model", "/nonexistent", "--ids", "/nonexistent", "--preset", "turbo")
+        self.assertEqual(r.returncode, 1, r)
+        self.assertIn("fastest, balanced, fast-lossy, max-context, exact, or none", r.stderr)
+
+    def test_margin_must_be_finite_and_not_negative(self):
+        # inf made invalid JSON in rows, info and /props; -1 and nan silently meant "not given"
+        for v in ("inf", "-inf", "nan", "-1", "x", "1x", ""):
+            for args, env in ((("--model", "/nonexistent", "--ids", "/nonexistent", "--fast-accept", v), None),
+                              (("serve", "--model", "/nonexistent", "--fast-accept", v), None),
+                              (("--model", "/nonexistent", "--ids", "/nonexistent"), {"QW_FASTACC": v}),
+                              (("serve", "--model", "/nonexistent"), {"QW_FASTACC": v})):
+                if env and v == "":
+                    continue  # an empty QW_FASTACC is unset
+                r = run(*args, env=env)
+                self.assertEqual(r.returncode, 1, (args, env, r))
+                self.assertIn("the relaxed acceptance margin is a finite number of logits >= 0", r.stderr, (args, env))
+
+    def test_serve_takes_the_margin(self):
+        # serve parses --fast-accept and QW_FASTACC into the preset (preset_apply gives it to the engine:
+        # selftest-presets) and says LOSSY before it loads the model
+        # fast-lossy's own margin needs the 4-bit MTP head (self.models[4]); a missing model has none
+        m4, none = self.models[4], "/nonexistent"
+        for model, args, env, want in ((none, ("--fast-accept", "1.5"), {}, ", LOSSY: relaxed acceptance 1.5)"),
+                                       (m4, ("--preset", "fast-lossy"), {}, ", LOSSY: relaxed acceptance 2)"),
+                                       (m4, ("--preset", "fast-lossy", "--fast-accept", "0"), {}, "kv 16)"),
+                                       (m4, ("--preset", "fast-lossy", "--mtp-weights", "off"), {}, "kv 16)"),
+                                       (m4, ("--preset", "fast-lossy", "--mtp", "3"), {}, "kv 16)"),
+                                       (none, ("--preset", "fast-lossy"), {}, "kv 16)"),
+                                       (none, (), {"QW_FASTACC": "0.5"}, ", LOSSY: relaxed acceptance 0.5)")):
+            r = run("serve", "--model", model, *args, env={**self.env, "ERYTH_LOG": "1", **env})
+            self.assertNotEqual(r.returncode, 0, r)
+            line = next(l for l in r.stderr.splitlines() if f"] loading {model}" in l)
+            self.assertTrue(line.endswith(want), (args, env, line))
+        r = run("serve", "--model", m4, "--mtp", "4", env=self.env)
+        self.assertEqual(r.returncode, 1, r)
+        self.assertIn("--mtp K: 0 (no drafts) to 3", r.stderr)
+        r = run("--model", "/nonexistent", "--ids", "/nonexistent", "--preset", "fast-lossy", "--fast-accept", "2",
+                "--draft", "auto")
+        self.assertEqual(r.returncode, 1, r)
+        self.assertIn("--draft auto with relaxed acceptance", r.stderr)
 
 
 class TestServeStatusLines(unittest.TestCase):
@@ -431,3 +564,17 @@ class TestGlimmerOptions(unittest.TestCase):
         r = run("--model", self.model, "--ids", self.ids, "--dflash", self.tmp.name, "--prefill-at", "3000")
         self.assertEqual(r.returncode, 1, r)
         self.assertIn("drafting refuses", r.stderr)
+
+
+class TestPrivate(unittest.TestCase):
+    """serve --private refuses to run with what writes down or prints its computations."""
+
+    def test_refusals(self):
+        with tempfile.TemporaryDirectory() as d:
+            for args, env, what in ((["--dump-dir", d], {}, "--dump-dir"), ([], {"QW_DUMP2": f"{d}/x"}, "QW_DUMP2"),
+                                    ([], {"QW_DFTRACE": "1"}, "QW_DFTRACE")):
+                for config in ({}, glimmer_config()):  # each engine reads the flags itself
+                    (Path(d) / "config.json").write_text(json.dumps(config))
+                    r = run("serve", "--model", d, "--private", *args, env=env)
+                    self.assertEqual((r.returncode, r.stdout), (1, ""))
+                    self.assertIn(what, r.stderr)

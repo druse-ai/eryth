@@ -1,5 +1,6 @@
 // Generation: sampling, speculative drafting (prompt lookup, MTP, DFlash) and exact verify.
 #include "engine.h"
+#include "json_constraint.h"
 
 float Engine::top2_gap(const float* L, int vocab) {
   simd_float16 a = -INFINITY, b = -INFINITY;
@@ -16,11 +17,11 @@ float Engine::top2_gap(const float* L, int vocab) {
   return na > 1 ? 0.f : A - S;
 }
 
-bool Engine::draft_ok(const int* va, const int* ti, const float* lg, int r) const {
+bool Engine::draft_ok(const int* va, const int* ti, const float* lg, int r, double margin) const {
   if (va[r] == ti[1 + r]) return true;
-  if (fast_margin <= 0) return false;
+  if (margin <= 0) return false;
   const float* L = lg + (size_t)r * S.VOCAB;
-  return L[ti[1 + r]] >= L[va[r]] - (float)fast_margin;
+  return L[ti[1 + r]] >= L[va[r]] - (float)margin;
 }
 
 int Engine::argmax_first(const float* lg, int vocab) {
@@ -124,7 +125,7 @@ bool Engine::stream_out(const std::vector<int>& out, int stop_at) {
 }
 
 std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::vector<int>& stop_ids, bool& hit_stop,
-                                       int spec, int mtp, bool feed_final) {
+                                       int spec, int mtp, bool feed_final, JsonConstraint* grammar) {
   hit_stop = false;
   gs = GenStats();
   std::vector<int> out;
@@ -134,18 +135,22 @@ std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::
   kv_release(n_tokens);
   std::mt19937_64 rng(sp_.seed);
   auto is_stop = [&](int t) { return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
-  out.push_back(sample(nextlog.data(), S.VOCAB, sp_, rng));
+  JsonSampler sampler{grammar, S.VOCAB, sp_, rng};
+  JsonSampler* json = grammar ? &sampler : nullptr;
+  out.push_back(json ? json->choose(nextlog.data()) : sample(nextlog.data(), S.VOCAB, sp_, rng));
   if (stream_out(out, -1)) maxn = 1;
   int stop_at = is_stop(out[0]) ? 0 : -1;   // index of the first stop token, -1 if none yet
   const int pos = n_tokens;
   const int RING = 500;
   const bool greedy = sp_.temperature <= 0.f;
   if (!has_mtp) mtp = 0;
-  if (has_df && df_k > 0 && greedy && mtp == 0) {
-    dflash_loop(out, stop_at, maxn, feed_final, is_stop);
-  } else if (mtp > 0 || (spec > 0 && greedy)) {
-    spec_loop(out, stop_at, maxn, sp_, rng, mtp > 0 ? mtp : spec, mtp > 0, feed_final, is_stop);
-  } else if (greedy) {
+  const bool dfl = has_df && df_k > 0 && (greedy || json) && mtp == 0;
+  if (has_df && margin_df && !dfl) { df_from = pos; df_dst = dfCapP; }
+  if (dfl) {
+    dflash_loop(out, stop_at, maxn, feed_final, is_stop, json);
+  } else if (mtp > 0 || (spec > 0 && (greedy || json))) {
+    spec_loop(out, stop_at, maxn, sp_, rng, mtp > 0 ? mtp : spec, mtp > 0, feed_final, is_stop, json);
+  } else if (greedy && !json) {
     // pass i feeds out[i]; it may run once out[0..i-1] are known to contain no stop and i < maxn
     std::vector<id<MTLCommandBuffer>> inflight;
     int issued = 0, done = 0;
@@ -161,6 +166,7 @@ std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::
             else encode_mtp(1, pos + issued - 1, hkeep, 0, amax, (size_t)(issued % RING) * 32);
             end();
           }
+          df_gen_pass(cb, pos + issued, 1);
           if (issued == 0) encode_pass(cb, 1, pos, 1, false, 0, 1 % RING, true, true);
           else encode_pass(cb, 1, pos + issued, 1, true, issued % RING, (issued + 1) % RING, true, true);
           if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); }
@@ -193,6 +199,7 @@ std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::
       @autoreleasepool {
         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
         if (has_mtp && (i > 0 || mtp_pend)) { begin(cb); encode_mtp(1, pos + i - 1, hkeep, 0, tok_in, 0); end(); }
+        df_gen_pass(cb, pos + i, 1);
         encode_pass(cb, 1, pos + i, 1, false, 0, 1, true, true);
         if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); }
         [cb commit];
@@ -200,7 +207,7 @@ std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::
       }
       ++gs.passes;
       if (stop_at >= 0 || i + 1 >= maxn) break;
-      out.push_back(sample((const float*)logits.contents, S.VOCAB, sp_, rng));
+      out.push_back(json ? json->choose((float*)logits.contents) : sample((const float*)logits.contents, S.VOCAB, sp_, rng));
       gs.tok_t.push_back(now_s());
       if (is_stop(out.back())) stop_at = i + 1;
       if (stream_out(out, stop_at)) maxn = (int)out.size();
@@ -210,6 +217,7 @@ std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::
     if (has_mtp) mtp_pend = 1;
   }
   if (stop_at >= 0) { out.resize(stop_at + 1); hit_stop = true; }
+  if (df_from != INT_MAX) df_gen_end(pos + (int)out.size() - (feed_final ? 0 : 1));
   stream_out(out, stop_at);
   live_toks.insert(live_toks.end(), out.begin(), out.end());
   n_tokens += (int)out.size();
@@ -217,7 +225,7 @@ std::vector<int> Engine::live_generate(int maxn, const SampleP& sp_, const std::
 }
 
 template <typename StopF>
-void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool feed_final, StopF is_stop) {
+void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool feed_final, StopF is_stop, JsonSampler* json) {
   const int pos = n_tokens;
   if (df_n != pos) fprintf(stderr, "[eryth] dflash: drafter context ends at %d, generation starts at %d\n", df_n, pos);
   int fed = 0, inj_n = 0, inj_pos = 0;
@@ -358,7 +366,7 @@ void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool fee
         mtp_pend = pend;
         SampleP g;
         std::mt19937_64 rng0(0);
-        spec_loop(out, stop_at, maxn, g, rng0, 1, true, feed_final, is_stop, fed, &ptok);
+        spec_loop(out, stop_at, maxn, g, rng0, 1, true, feed_final, is_stop, json, fed, &ptok);
         return;
       }
       mk = false; pend = 0; mtp_pend = 0;  // DFlash: MTP state is now stale
@@ -370,7 +378,7 @@ void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool fee
     const bool pl = pl_nd > 0;
     if (pl) use_m = false;
     const int nd = pl ? pl_nd : std::min(pick(), maxn - (int)out.size());
-    if (nd == 0 && df_adapt && !df_wrong && !df_split) {
+    if (!json && nd == 0 && df_adapt && !df_wrong && !df_split) {
       // No drafts: run plain decode steps (smode 1, two in flight, each chained on the previous step's GPU argmax,
       // as live_generate's greedy loop) until the next probe is due, capturing their tapped rows as pending drafter
       // context. Step i feeds out[base + i]; as in the plain loop, a step may feed a stop token (the final feed).
@@ -464,7 +472,7 @@ void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool fee
     if (!inj_n) inj_pos = pos + fed;
     df_from = inj_pos; df_dst = dfCapP;  // verify rows land after the pending ones
     // fast mode: drafting rounds verify through the batched kernels (lossy); MTP probe rounds (auto) stay exact
-    if (fast_vp && nd > 0 && !mk) encode_verify_p(cb, 1 + nd, pos + fed, 1);
+    if (!json && fast_vp && nd > 0 && !mk) encode_verify_p(cb, 1 + nd, pos + fed, 1);
     else encode_pass(cb, 1 + nd, pos + fed, 0, false, 0, 1, true, true);
     df_from = INT_MAX;
     if (mk) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * S.HCD * 2); end(); }
@@ -477,8 +485,13 @@ void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool fee
     gs.gpu_verify_s += gv; gs.gpu_verify_at[1 + nd] += gv; gs.verify_n[1 + nd]++;
     ++gs.passes;
     const int* va = (const int*)amax.contents + 8;  // the verify pass's argmax per row
-    int n = 0;
-    while (n < nd && draft_ok(va, ti, lg, n)) { fast_relaxed += va[n] != ti[1 + n]; ++n; }
+    int n = 0, next = -1;
+    if (json) {
+      n = json->verify((float*)logits.contents, ti + 1, nd, maxn - (int)out.size(), is_stop, next);
+    } else {
+      while (n < nd && draft_ok(va, ti, lg, n, fast_margin)) { fast_relaxed += va[n] != ti[1 + n]; ++n; }
+      next = va[n];
+    }
     ++rnd;
     if (cbm) {
       wait(cbm, "mtp");
@@ -503,13 +516,12 @@ void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool fee
       if (k < nd && k <= n) q[k] += df_alpha * ((k < n ? 1.0 : 0.0) - q[k]);  // offered after k accepted drafts
       else q[k] += 0.02 * (qprior[k] - q[k]);
     }
-    const int next = va[n];
     gs.drafted += nd;
     for (int i = 0; i < nd; ++i) gs.drafted_at[i]++;
     for (int i = 0; i < n; ++i) gs.accepted_at[i]++;
     // fast mode near-tie guard: the first used row (0..n) whose top-2 gap is under tau ends the round before its token
     int g = -1;
-    if (fast_guard > 0 && (fast_vp || ecap > 0) && nd > 0 && !mk && df_adapt)
+    if (!json && fast_guard > 0 && (fast_vp || ecap > 0) && nd > 0 && !mk && df_adapt)
       for (int r = 0; r <= n; ++r) if (top2_gap(lg + (size_t)r * S.VOCAB, S.VOCAB) < (float)fast_guard) { g = r; break; }
     int keep = g >= 0 ? g : n;
     bool stopped = false;
@@ -542,6 +554,7 @@ void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool fee
     if (stream_out(out, stop_at)) maxn = (int)out.size();
   }
   if (mk) mtp_pend = feed_final ? mtp_settle(pend, ptok, pos + fed) : 0;  // not fed to the end: no state to continue
+  else if (has_mtp) mtp_gap = true;
   if (inj_n) {  // keep the drafter's context complete for a later request
     id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
     begin(cb); encode_df_inject(inj_n, inj_pos, dfCapP, 0); end();
@@ -552,9 +565,10 @@ void Engine::dflash_loop(std::vector<int>& out, int& stop_at, int maxn, bool fee
 
 template <typename StopF>
 void Engine::spec_loop(std::vector<int>& out, int& stop_at, int maxn, const SampleP& sp_, std::mt19937_64& rng, int K,
-                       bool use_mtp, bool feed_final, StopF is_stop, int fed0, const std::vector<int>* ptok0) {
+                       bool use_mtp, bool feed_final, StopF is_stop, JsonSampler* json, int fed0, const std::vector<int>* ptok0) {
   const bool greedy = sp_.temperature <= 0.f;
   const int pos = n_tokens;  // fed0 > 0: a continued dflash_loop (auto mode) has fed out[0..fed0) already
+  const double margin = use_mtp && mtp_gap ? 0 : fast_margin;
   K = std::min(K, NSLOT - 2);  // smode 0 writes slot (cur+1+t)%NSLOT: a pass may hold at most NSLOT-1 tokens
   std::vector<int> h;          // token history for prompt lookup
   if (!use_mtp) { h = live_toks; h.insert(h.end(), out.begin(), out.end()); }
@@ -586,6 +600,7 @@ void Engine::spec_loop(std::vector<int>& out, int& stop_at, int maxn, const Samp
       ti[0] = out.back();
       id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
       if (pend) { begin(cb); encode_mtp(pend, pos + fed - pend, hkeep, 0, mtp_tok, 0); end(); }
+      df_gen_pass(cb, pos + fed, 1);
       encode_pass(cb, 1, pos + fed, 1, false, 0, 1, true, true);
       if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, S.HCD * 2); end(); }
       [cb commit];
@@ -601,7 +616,7 @@ void Engine::spec_loop(std::vector<int>& out, int& stop_at, int maxn, const Samp
     id<MTLCommandBuffer> cbd = nil;
     if (use_mtp) {
       nd = kmax;
-      if (greedy) {
+      if (greedy || json) {
         // draft 1 from the last pending row, the others chained on the MTP block's own state: all on the GPU,
         // the drafts land in tok_in[1..nd] for the verify pass
         cbd = [queue commandBufferWithUnretainedReferences];
@@ -650,6 +665,7 @@ void Engine::spec_loop(std::vector<int>& out, int& stop_at, int maxn, const Samp
     // verify: the next token and the drafts in one pass (delta state written per token, smode 0)
     const int cur0 = cur;
     id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+    df_gen_pass(cb, pos + fed, 1 + nd);
     encode_pass(cb, 1 + nd, pos + fed, 0, false, 0, 1, true, true);
     if (has_mtp) { begin(cb); copy_buf(H, 0, hkeep, 0, (size_t)(1 + nd) * S.HCD * 2); end(); }
     [cb commit];
@@ -660,8 +676,10 @@ void Engine::spec_loop(std::vector<int>& out, int& stop_at, int maxn, const Samp
     ++gs.passes;
     const int* am = (const int*)amax.contents + 8;
     int n = 0, next = -1;
-    if (greedy) {  // fast_margin > 0 (--fast-accept): also keep a draft within the margin of the row's top logit
-      while (n < nd && draft_ok(am, ti, lg, n)) { fast_relaxed += am[n] != ti[1 + n]; ++n; }
+    if (json) {
+      n = json->verify((float*)logits.contents, ti + 1, nd, maxn - (int)out.size(), is_stop, next);
+    } else if (greedy) {  // margin > 0 (--fast-accept): also keep a draft within the margin of the row's top logit
+      while (n < nd && draft_ok(am, ti, lg, n, margin)) { fast_relaxed += am[n] != ti[1 + n]; ++n; }
       next = am[n];
     } else {
       for (; n < nd; ++n) {

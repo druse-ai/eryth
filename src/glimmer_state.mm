@@ -3,7 +3,7 @@
 #include "glimmer.h"
 #include "engine.h"
 #include "cli.h"
-#include "glimmer_json.h"
+#include "json_constraint.h"
 
 void Glimmer::live_prefill(const std::vector<int>& toks) {
   if (toks.empty()) return;
@@ -25,7 +25,7 @@ void Glimmer::live_prefill(const std::vector<int>& toks) {
 }
 
 std::vector<int> Glimmer::live_generate(int maxn, const SampleP& sp, const std::vector<int>& stop_ids, bool& hit_stop,
-                                        GlimmerJson* grammar) {
+                                        JsonConstraint* grammar) {
   hit_stop = false;
   passes = 0;
   std::vector<int> out;
@@ -213,7 +213,7 @@ bool Glimmer::evict_snap() {
   for (int i = 1; i < (int)snaps.size(); ++i) if (snaps[i].used < snaps[vi].used) vi = i;
   fprintf(stderr, "[eryth] evicting snapshot %s (%zu bytes): GPU memory budget\n", snaps[vi].name.c_str(), snap_bytes(snaps[vi]));
   evicted.push_back(snaps[vi].name);
-  snaps.erase(snaps.begin() + vi);
+  erase_snap(vi);
   return true;
 }
 
@@ -232,8 +232,8 @@ size_t Glimmer::take_snapshot(const std::string& name) {
   while ((size_t)dev.currentAllocatedSize + need > snap_budget() && evict_snap()) {}
   if ((size_t)dev.currentAllocatedSize + need > snap_budget()) return 0;
   Snap s;
-  s.name = name; s.n = n_tokens; s.df_n = df_n; s.toks = live_toks; s.imgs = live_imgs; s.nextlog = nextlog; s.used = ++use_clock;
-  s.kv = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
+  s.name = name; s.n = n_tokens; s.df_n = df_n; s.kv_hi = kv_hi; s.toks = live_toks; s.imgs = live_imgs; s.nextlog = nextlog; s.used = ++use_clock;
+  s.kv = watched([dev newBufferWithLength:need options:MTLResourceStorageModePrivate]);  // not raw(): nil is an answer
   if (!s.kv) return 0;
   snap_copy(s, true);
   snaps.push_back(std::move(s));
@@ -248,14 +248,14 @@ Glimmer::Snap* Glimmer::find_snap(const std::string& name) {
 void Glimmer::restore_snapshot(Snap& s) {
   snap_copy(s, false);
   n_tokens = s.n; live_toks = s.toks; live_imgs = s.imgs; nextlog = s.nextlog; df_n = s.df_n;
-  kv_hi = s.n;  // the ring is the snapshot's: nothing written past it
+  kv_hi = s.kv_hi;  // the ring is the snapshot's, with what was written past n before it was taken
   s.used = ++use_clock;
 }
 
 std::string Glimmer::rewind(int n) {
   if (n <= 0 || n > n_tokens) return "rewind needs 0 < n <= n_tokens";
   if (n == n_tokens) return "";
-  if (kv_hi - n > rewind_max())
+  if (kv_hi > ring && kv_hi - n > rewind_max())  // up to ring positions, no row was overwritten
     return strf("rewind of %d positions (from %d written) is past the local layers' ring (%d)", kv_hi - n, kv_hi, rewind_max());
   for (const auto& im : live_imgs)
     if (im.pos < n && im.end() > n) return "rewind would cut an image";
@@ -269,5 +269,18 @@ std::string Glimmer::rewind(int n) {
 }
 
 void Glimmer::drop_snap(const std::string& name) {
-  snaps.erase(std::remove_if(snaps.begin(), snaps.end(), [&](const Snap& s) { return s.name == name; }), snaps.end());
+  for (size_t i = snaps.size(); i-- > 0;) if (snaps[i].name == name) erase_snap(i);
+}
+
+void Glimmer::erase_snap(size_t i) {
+  Wiper::shred(queue, {snaps[i].kv});
+  snaps.erase(snaps.begin() + i);
+}
+
+void Glimmer::purge() {
+  wiper.wipe(queue);
+  reset();
+  std::vector<int>().swap(live_toks);  // freed, not only empty: overwritten (wipe.h)
+  std::vector<float>().swap(nextlog);
+  std::vector<ImgSpan>().swap(live_imgs);
 }

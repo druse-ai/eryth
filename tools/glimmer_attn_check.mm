@@ -1,7 +1,7 @@
 // Compare g_attn_pf from reference and candidate Metal sources on identical nonzero bf16 inputs.
 // clang++ -std=c++17 -O2 -fobjc-arc -framework Metal -framework Foundation tools/glimmer_attn_check.mm -o build/check
-// git show bbf6e8d:src/kernels_glimmer.metal > build/reference.metal
-// build/check build/reference.metal src/kernels_glimmer.metal
+// git show c4173b5:src/kernels_glimmer.metal > build/reference.metal
+// build/check build/reference.metal src/kernels_glimmer.metal --long
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -17,7 +17,8 @@ static void fail(NSString* message) {
 
 int main(int argc, char** argv) {
   @autoreleasepool {
-    if (argc != 3) fail(@"usage: check REFERENCE.metal CANDIDATE.metal");
+    const bool deep = argc == 4 && !strcmp(argv[3], "--long");
+    if (!deep && argc != 3) fail(@"usage: check REFERENCE.metal CANDIDATE.metal [--long]");
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     MTLCompileOptions* opt = [MTLCompileOptions new];
@@ -26,7 +27,7 @@ int main(int argc, char** argv) {
     opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
     constexpr int n = 2;
     std::vector<id<MTLComputePipelineState>> kernels;
-    id<MTLComputePipelineState> wide = nil;
+    id<MTLComputePipelineState> wide[n] = {};
     for (int i = 1; i <= n; ++i) {
       NSError* err = nil;
       NSString* src = [NSString stringWithContentsOfFile:@(argv[i]) encoding:NSUTF8StringEncoding error:&err];
@@ -38,11 +39,12 @@ int main(int argc, char** argv) {
       auto p = [dev newComputePipelineStateWithFunction:f error:&err];
       if (!p) fail(err.localizedDescription);
       kernels.push_back(p);
-      if (i == 2) {
-        auto fw = [lib newFunctionWithName:@"g_attn_pf64"];
-        if (!fw) fail(@"missing g_attn_pf64");
-        wide = [dev newComputePipelineStateWithFunction:fw error:&err];
-        if (!wide) fail(err.localizedDescription);
+      if (i == 2 || deep) {
+        NSString* name = i == 2 ? @"g_attn_pf64x2" : @"g_attn_pf64";
+        auto fw = [lib newFunctionWithName:name];
+        if (!fw) fail(name);
+        wide[i - 1] = [dev newComputePipelineStateWithFunction:fw error:&err];
+        if (!wide[i - 1]) fail(err.localizedDescription);
       }
     }
     // Default shader test shape. Exact-sized buffers exercise the last incomplete key and query tiles.
@@ -62,9 +64,14 @@ int main(int argc, char** argv) {
       return b;
     };
     struct Params { unsigned pos, nt, win, cap; };
-    for (Params p : std::vector<Params>{{0, 2, 0, 2}, {31, 35, 0, 66}, {4093, 67, 2048, 4096},
-                                       {0, 1792, 0, 1792}, {2048, 2048, 0, 4096}, {32768, 1792, 0, 34560},
-                                       {65539, 1025, 0, 66564}, {131072, 1792, 0, 132864}}) {
+    std::vector<Params> cases{{0, 2, 0, 2}, {31, 35, 0, 66}, {4093, 67, 2048, 4096},
+                              {0, 1792, 0, 1792}, {2048, 2048, 0, 4096}, {32768, 1792, 0, 34560},
+                              {65539, 1025, 0, 66564}, {131072, 1792, 0, 132864}};
+    if (deep) {
+      cases.push_back({524288, 1792, 0, 526080});
+      cases.push_back({1000000, 1792, 0, 1001792});
+    }
+    for (Params p : cases) {
       @autoreleasepool {
         auto q = input(p.nt * qd), k = input(p.cap * kvd), v = input(p.cap * kvd);
         auto gate = input(p.nt * (2 * qd + 2 * kvd));
@@ -78,9 +85,10 @@ int main(int argc, char** argv) {
             auto cb = [queue commandBuffer];
             auto enc = [cb computeCommandEncoder];
             // Exercise the wide kernel even for short global tails.
-            const bool useWide = i && !p.win;
+            const bool useWide = wide[i] && !p.win;
             const unsigned rows = useWide ? 64 : 32;
-            [enc setComputePipelineState:(useWide ? wide : kernels[i])];
+            const unsigned threads = useWide && i == 0 ? 256 : 128;
+            [enc setComputePipelineState:(useWide ? wide[i] : kernels[i])];
             [enc setBuffer:q offset:0 atIndex:0];
             [enc setBuffer:k offset:0 atIndex:1];
             [enc setBuffer:v offset:0 atIndex:2];
@@ -88,7 +96,7 @@ int main(int argc, char** argv) {
             [enc setBuffer:dst offset:0 atIndex:4];
             [enc setBytes:&p length:sizeof(p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((p.nt + rows - 1) / rows, heads, 1)
-                threadsPerThreadgroup:MTLSizeMake(rows * 4, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];

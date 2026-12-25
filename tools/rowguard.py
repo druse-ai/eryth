@@ -51,7 +51,9 @@ short-window estimate) flagged rows for system daemons that used well under 1 % 
    the machine "busy", so a probe that keeps failing gets the row refused; from the baselines to the end of the row
    it marks the row contended (contended_probe, folded into contended_pid_rule). Each failure is listed in
    probe_failures as {probe, phase, count}. Thermal readings during the row are a record only, so their failures are
-   listed but do not mark the row.
+   listed but do not mark the row. A temperature that reads nothing at the start (power-gated sensors on some laptops)
+   is listed in thermal_start.no_reading and as a "start_record" failure: with gpu_temp_max 0 the gate does not use
+   it, and with gpu_temp_max > 0 a missing reading never counts as cool (only the rest does).
 
 pause_during_row (rowguard.conf, optional): executable path prefixes under /Applications of desktop apps to stop
 (SIGSTOP) right before the row and continue (SIGCONT) right after its tree has exited, e.g. a chat app that wakes up
@@ -438,9 +440,9 @@ def main():
         sys.exit("usage: rowguard.py INFO_JSON CMD... | rowguard.py --cont-leftovers")
     info_path, cmd = sys.argv[1], sys.argv[2:]
     me = os.getpid()
-    info = {"rule": "rowguard v7 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds, "
+    info = {"rule": "rowguard v8 (pid tree, responsible-pid helpers, thermal gate, pause list, foreign CPU by CPU seconds, "
                     "CPU and disk idle before the start, foreign disk I/O, failed probes fail closed, gates after "
-                    "the pause, baselines right before the start)",
+                    "the pause, baselines right before the start, start temperatures that read nothing listed)",
             "cpu_avg_max": CPU_AVG_MAX, "cpu_s_max": CPU_S_MAX, "foreign_gpu_ms_min": FOREIGN_GPU_MS,
             "idle_gate": {"window_s": IDLE_WINDOW_S, "cpu_max_pct_of_core": CPU_IDLE_MAX, "disk_max_mbs": DISK_IDLE_MBS},
             "disk_rule": {"foreign_mb": DISK_FOREIGN_MB, "foreign_mbs": DISK_FOREIGN_MBS, "window_s": DISK_WINDOW_S,
@@ -554,6 +556,9 @@ def main():
     info["swap_mb_pre"], info["mem_pressure_level_pre"] = mem_ok()[1:]
     sl = since_last()
     info["thermal_start"] = dict(tstate, since_last_row_s=sl and round(sl, 1))
+    info["thermal_start"]["no_reading"] = [k for k in ("gpu_temp_c", "cpu_temp_c") if tstate.get(k) is None]
+    for k in info["thermal_start"]["no_reading"]:
+        probe_failed(k, "start_record")
     # started hot or throttled (only possible with ROWGUARD_SKIP_IDLE or a probe that changed in the last instant)
     info["contended_thermal"] = tstate.get("thermal_pressure") != "nominal"
     tmax = {"thermal_pressure": tstate.get("thermal_pressure"), "gpu_temp_c": tstate.get("gpu_temp_c")}

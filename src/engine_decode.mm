@@ -6,11 +6,11 @@ void Engine::fhead_build() {
   const int PB = bits >= 8 ? 4 : 2, SB = lmhead.bits ? lmhead.bits : bits;
   const size_t G = S.HID / 64, wps = (size_t)S.HID * SB / 32, wpd = (size_t)S.HID * PB / 32;
   if (fh_delta < 0) fh_delta = PB == 4 ? 4.0 : 12.0;
-  fhW = mk((size_t)S.VOCAB * wpd * 4, true); fhS = mk((size_t)S.VOCAB * G * 2, true); fhB = mk((size_t)S.VOCAB * G * 2, true);
+  fhW = raw((size_t)S.VOCAB * wpd * 4, true); fhS = raw((size_t)S.VOCAB * G * 2, true); fhB = raw((size_t)S.VOCAB * G * 2, true);
   fhAlog = mk((size_t)NTMAX * S.VOCAB * 4); fhStats = mk(64, true);
   float* cerr = nullptr;
   if (fhead == 2) {
-    fhCerr = mk((size_t)S.VOCAB * 4, true); fhCand = mk((size_t)NTMAX * S.VOCAB * 4); fhCval = mk((size_t)NTMAX * S.VOCAB * 4);
+    fhCerr = raw((size_t)S.VOCAB * 4, true); fhCand = mk((size_t)NTMAX * S.VOCAB * 4); fhCval = mk((size_t)NTMAX * S.VOCAB * 4);
     cerr = (float*)fhCerr.contents;
   }
   memset(fhStats.contents, 0, 64);

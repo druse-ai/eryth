@@ -3,7 +3,7 @@
 // found or given (docs/muse-glimmer-dflash.md says what each verify mode guarantees). No presets yet (info says so).
 #include "cli.h"
 #include "glimmer.h"
-#include "glimmer_json.h"
+#include "json_constraint.h"
 #include <poll.h>
 #include <sys/stat.h>
 
@@ -50,7 +50,7 @@ std::string glimmer_drafter_for(const std::string& model) {
 int glimmer_serve_main(int argc, char** argv) {
   std::string model;
   int ctx = 0, dump_dir = -1, logreq = -1;
-  bool quiet = false, plain = false, fastv = true;
+  bool quiet = false, plain = false, fastv = true, priv = false;
   int pld = -1;
   std::string dfdir;  // --dflash DIR, or "off"; empty: look for it (glimmer_find_drafter)
   const double t_load = now_s();
@@ -63,15 +63,18 @@ int glimmer_serve_main(int argc, char** argv) {
     else if (a == "--kv") { if (nx() != "16") die("Muse Glimmer keeps its KV in bf16: --kv 16"); }
     else if (a == "--exact-plain" || a == "--no-fast-exact") plain = true;  // no drafter
     else if (a == "--dflash") dfdir = nx();
+    else if (a == "--mtp") die("Muse Glimmer has no MTP head: drop --mtp");
     else if (a == "--fast-verify") fastv = atoi(nx().c_str()) > 0;  // 0: verify bit-identical to plain decode (M5)
     else if (a == "--pld") pld = atoi(nx().c_str());                  // prompt lookup N-gram length in DFlash rounds (default 3; 0: off)
     else if (a == "--quiet") quiet = true;
     else if (a == "--log-requests") logreq = 1;
     else if (a == "--no-log-requests") logreq = 0;
     else if (a == "--dump-dir") dump_dir = open_dump_dir(nx());
+    else if (a == "--private") priv = true;
     else die("unknown arg %s (Muse Glimmer serve: --model DIR [--ctx N|auto] [--quiet] [--log-requests|--no-log-requests] "
-             "[--dump-dir DIR] [--dflash DIR|off] [--exact-plain] [--fast-verify 0|1] [--pld N])", a.c_str());
+             "[--dump-dir DIR | --private] [--dflash DIR|off] [--exact-plain] [--fast-verify 0|1] [--pld N])", a.c_str());
   }
+  if (priv) serve_private(dump_dir);
   if (model.empty()) die("usage: eryth serve --model DIR [--ctx N|auto] ...");
   if (getenv("GL_SKIP")) die("GL_SKIP is for timing (eryth --decode-at), not for serving");
   g_status = status_wanted(logreq >= 0 ? logreq : quiet ? 0 : -1, getenv("ERYTH_LOG"), isatty(2));
@@ -122,6 +125,7 @@ int glimmer_serve_main(int argc, char** argv) {
   double pf_ms = 0;
   int n_gen = 0;
   bool stopped = false;
+  WipedStdio io;
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
@@ -141,7 +145,7 @@ int glimmer_serve_main(int argc, char** argv) {
         in.model = mname; in.bits = 4; in.vocab = e.S.VOCAB; in.ctx = e.maxctx; in.n_tokens = e.n_tokens; in.kv_bits = 16;
         in.bk_bits = 16; in.kv_bytes_per_token = kv_tok; in.nax = e.nax; in.gpu_alloc = (size_t)e.dev.currentAllocatedSize;
         in.snap_budget = e.snap_budget(); in.preset = "none"; in.rewind = e.rewind_max();
-        in.dflash = e.has_df; in.dflash_default = e.has_df ? 15 : 0; in.vision = e.vision_error().empty();
+        in.dflash = e.has_df; in.dflash_default = e.has_df ? 15 : 0; in.vision = e.vision_error().empty(); in.purge = is_private();
         const bool fv = e.has_df && e.nax && e.fast_verify;
         const std::string src = e.pld >= 2 ? "DFlash 2 and prompt lookup" : "DFlash 2";
         std::string ovr = "[";  // options that turn off a default speedup
@@ -174,6 +178,15 @@ int glimmer_serve_main(int argc, char** argv) {
         e.reset();
         pf_n = 0, pf_ms = 0;
         reply = "{\"ok\": true, \"n_tokens\": 0}";
+      } else if (cmd == "purge") {
+        if (!is_private()) reply = fail("purge needs eryth serve --private");
+        else {
+          e.purge();
+          std::string().swap(line);  // it has held longer lines
+          io.wipe();
+          pf_n = 0, pf_ms = 0;
+          reply = "{\"ok\": true, \"n_tokens\": 0}";
+        }
       } else if (cmd == "prefill") {
         std::vector<int> ids = q.ints("ids");
         const std::string path = q.str("path");
@@ -199,7 +212,7 @@ int glimmer_serve_main(int argc, char** argv) {
         }
       } else if (cmd == "generate") {
         GenReq gr = gen_req(q, Glimmer::NTMAX - 1);
-        GlimmerJson grammar;
+        JsonConstraint grammar;
         const bool constrained = q.field("response_format") != nullptr;
         if (bad.empty() && constrained && !grammar.init(model, e.S.VOCAB, line))
           q.fail("invalid response_format, stop_ids or tokenizer for Glimmer JSON decoding");
@@ -332,7 +345,7 @@ int glimmer_serve_main(int argc, char** argv) {
       const std::string why = at == std::string::npos ? reply : reply.substr(at + 9, reply.size() - at - 10);
       status("error %s: %s", cmd_done.empty() ? "(no cmd)" : cmd_done.c_str(), why.c_str());
     }
-    static const char* SNAPCMDS[] = {"info", "reset", "prefill", "generate", "snapshot", "restore", "truncate", "drop"};
+    static const char* SNAPCMDS[] = {"info", "reset", "prefill", "generate", "snapshot", "restore", "truncate", "drop", "purge"};
     bool snapcmd = false;
     for (const char* c : SNAPCMDS) if (cmd_done == c) snapcmd = true;
     if (snapcmd && !reply.empty() && reply.back() == '}') {
@@ -345,6 +358,10 @@ int glimmer_serve_main(int argc, char** argv) {
     }
     fprintf(stdout, "%s\n", reply.c_str());
     fflush(stdout);
+  }
+  if (is_private()) {  // the server is gone
+    while (!e.snaps.empty()) e.erase_snap(0);
+    e.purge();
   }
   return 0;
 }

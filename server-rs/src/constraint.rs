@@ -1,4 +1,4 @@
-//! Glimmer structured answers. Both HTTP and serve validate the format. Only the engine
+//! Structured answers. Both HTTP and serve validate the format. Only the engine
 //! constructs a token index and moves the grammar forward.
 mod parser;
 mod schema;
@@ -13,15 +13,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use tokenizers::{decoders::DecoderWrapper, Tokenizer};
 
-pub fn request(
-    body: &Map<String, Value>,
-    kw: &mut Map<String, Value>,
-    dialect: Dialect,
-    stops: bool,
-) -> Result<Option<Value>, String> {
-    if dialect != Dialect::Glimmer {
-        return Ok(None);
-    }
+pub fn request(body: &Map<String, Value>, kw: &mut Map<String, Value>, stops: bool) -> Result<Option<Value>, String> {
     if let Some(f) = body.get("response_format").filter(|x| !x.is_null()) {
         kw.insert("response_format".into(), f.clone());
     }
@@ -37,15 +29,43 @@ pub fn request(
     // changes the reasoning prompt and can consume the answer budget before the user turn.
     let format = f.clone();
     if format["type"] == "json_schema" {
-        let schema = format["json_schema"]["schema"].to_string();
+        let schema = &format["json_schema"]["schema"];
+        let compact = schema.to_string();
+        let contains = |text: &str| {
+            text.contains(&compact)
+                || text.match_indices('{').any(|(i, _)| {
+                    // Clients also embed pretty-printed schemas in prose or fenced code.
+                    let mut values = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
+                    matches!(values.next(), Some(Ok(v)) if &v == schema)
+                })
+        };
         if body.get("messages").and_then(Value::as_array).is_some_and(|messages| {
-            messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().is_some_and(|s| s.contains(&schema)))
+            messages.iter().any(|m| {
+                matches!(m["role"].as_str(), Some("system" | "developer" | "user"))
+                    && (m["content"].as_str().is_some_and(contains)
+                        || m["content"]
+                            .as_array()
+                            .is_some_and(|parts| parts.iter().any(|p| p["text"].as_str().is_some_and(contains))))
+            })
         }) {
             kw.remove("response_format");
         }
     }
     Ok(Some(format))
 }
+
+// Qwen's template has no response_format variable. Add an instruction to the
+// request-local message list before rendering, unless the client supplies the schema.
+pub fn qwen_prompt(messages: &mut Vec<Value>, kw: &mut Map<String, Value>) {
+    let Some(f) = kw.remove("response_format") else { return };
+    let mut instruction = "Return only a JSON object in the final answer.".to_owned();
+    if f["type"] == "json_schema" {
+        instruction += &format!(" Follow this schema without repeating it: {}", f["json_schema"]["schema"]);
+    }
+    messages.insert(0, serde_json::json!({"role":"system","content":instruction}));
+}
+
+const THINK_END: &[u8] = b"</think>";
 
 struct Vocab {
     tokenizer: Tokenizer,
@@ -56,6 +76,7 @@ struct Vocab {
     safe: Vec<usize>,
     special: Vec<usize>,
     marker_prefix: Vec<usize>,
+    think_start: Option<i32>,
     header: [Vec<i32>; 2],
     restart: Vec<i32>,
     eom: i32,
@@ -64,26 +85,16 @@ struct Vocab {
 }
 
 impl Vocab {
-    fn load(dir: &Path, size: usize) -> Result<Self, String> {
+    fn load(dir: &Path, size: usize, dialect: Dialect) -> Result<Self, String> {
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
         if !matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_)))
-            || tokenizer.get_vocab_size(true) != size
+            || tokenizer.get_vocab_size(true) > size
+            || (dialect == Dialect::Glimmer && tokenizer.get_vocab_size(true) != size)
         {
-            return Err("expected Glimmer ByteLevel tokenizer matching model vocabulary".into());
+            return Err("expected ByteLevel tokenizer fitting model vocabulary".into());
         }
-        // Inverse of ByteLevel's bytes_to_unicode. Per-id decode would replace partial UTF-8 with U+FFFD.
-        let mut inverse = [None; 512];
-        let mut extra = 256;
-        for b in 0u8..=255 {
-            let cp = match b {
-                33..=126 | 161..=172 | 174..=255 => b as usize,
-                _ => {
-                    extra += 1;
-                    extra - 1
-                }
-            };
-            inverse[cp] = Some(b);
-        }
+        // by byte: per-id decode would replace partial UTF-8 with U+FFFD
+        let inverse = crate::min_tokens::byte_level();
         let mut bytes = vec![vec![]; size];
         let mut single = [-1; 256];
         let mut buckets = vec![vec![]; 256];
@@ -109,15 +120,44 @@ impl Vocab {
             return Err("missing single-byte tokens".into());
         }
         let special = bytes.iter().enumerate().filter_map(|(i, b)| b.is_empty().then_some(i)).collect();
-        let marker_prefix =
-            bytes.iter().enumerate().filter_map(|(i, b)| b.windows(2).any(|pair| pair == b"<|").then_some(i)).collect();
+        // The HTTP parser recognizes delimiters in decoded text. Prevent regular BPE
+        // pieces from forging them, even when the delimiter spans several tokens.
+        let boundary = if dialect == Dialect::Qwen { THINK_END } else { b"<|" };
+        let marker_prefix = bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.windows(boundary.len()).any(|pair| pair == boundary).then_some(i))
+            .collect();
         let marker = |name: &str| {
             tokenizer
                 .token_to_id(name)
                 .filter(|&i| (i as usize) < size && bytes[i as usize].is_empty())
                 .map(|i| i as i32)
-                .ok_or_else(|| format!("missing Glimmer marker {name}"))
+                .ok_or_else(|| format!("missing marker {name}"))
         };
+        if dialect == Dialect::Qwen {
+            // The output head is padded beyond the tokenizer. Empty rows, including
+            // padding, stay masked along with special tokens.
+            let think_start = Some(marker("<think>")?);
+            let eom = marker("</think>")?;
+            let eot = marker("<|im_end|>")?;
+            let eos = marker("<|endoftext|>")?;
+            return Ok(Self {
+                tokenizer,
+                bytes,
+                single,
+                buckets,
+                safe,
+                special,
+                marker_prefix,
+                think_start,
+                header: Default::default(),
+                restart: vec![],
+                eom,
+                eot,
+                eos,
+            });
+        }
         let encode = |s: &str| -> Result<Vec<i32>, String> {
             let enc = tokenizer.encode(s, false).map_err(|e| e.to_string())?;
             if enc.get_ids().iter().any(|&i| i as usize >= size)
@@ -134,12 +174,34 @@ impl Vocab {
         let restart = encode("<|start|>assistant")?;
         let (eom, eot) = (marker("<|eom|>")?, marker("<|eot|>")?);
         let eos = marker("<|end_of_text|>")?;
-        Ok(Self { tokenizer, bytes, single, buckets, safe, special, marker_prefix, header, restart, eom, eot, eos })
+        Ok(Self {
+            tokenizer,
+            bytes,
+            single,
+            buckets,
+            safe,
+            special,
+            marker_prefix,
+            think_start: None,
+            header,
+            restart,
+            eom,
+            eot,
+            eos,
+        })
+    }
+
+    fn boundary(&self) -> &'static [u8] {
+        if self.think_start.is_some() {
+            THINK_END
+        } else {
+            b"<|"
+        }
     }
 
     fn encode(&self, raw: &[u8]) -> Vec<i32> {
         if let Ok(text) = std::str::from_utf8(raw) {
-            if let Ok(enc) = self.tokenizer.encode(text, false) {
+            if let Ok(enc) = crate::chat::encode_ids(&self.tokenizer, text) {
                 let ids = enc.get_ids();
                 if ids.iter().all(|&i| self.bytes.get(i as usize).is_some_and(|x| !x.is_empty()))
                     && ids.iter().flat_map(|&i| &self.bytes[i as usize]).eq(raw.iter())
@@ -170,11 +232,15 @@ struct Decoder {
     forced: VecDeque<i32>,
     scratch: Parser,
     allowed: Vec<bool>,
-    after_lt: bool,
+    boundary_prefix: usize,
+    // An open object schema can itself be a legal instance. Check the closing
+    // token against the schema, including alternate escapes and key orders.
+    open_schema: Option<Value>,
+    answer: Vec<u8>,
 }
 
 impl Decoder {
-    fn new(vocab: &'static Vocab, grammar: Grammar) -> Self {
+    fn new(vocab: &'static Vocab, grammar: Grammar, phase: Phase, open_schema: Option<Value>) -> Self {
         let [a, b] = &vocab.header;
         let split = a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let parser = Parser::new(&grammar);
@@ -183,10 +249,12 @@ impl Decoder {
             grammar,
             scratch: parser.clone(),
             parser,
-            phase: Phase::Recipient,
+            phase,
             split,
             forced: a[..split].iter().copied().collect(),
-            after_lt: false,
+            boundary_prefix: 0,
+            open_schema,
+            answer: vec![],
             allowed: vec![false; vocab.bytes.len()],
         }
     }
@@ -204,6 +272,9 @@ impl Decoder {
             bytes.push(b);
         }
         if !bytes.is_empty() {
+            if self.open_schema.is_some() {
+                self.answer.extend_from_slice(&bytes);
+            }
             self.forced.extend(self.vocab.encode(&bytes));
         }
         if self.parser.done() {
@@ -227,9 +298,12 @@ impl Decoder {
                 for &i in &v.marker_prefix {
                     row[i] = f32::NEG_INFINITY;
                 }
-                if self.after_lt {
-                    for &i in &v.buckets[b'|' as usize] {
-                        row[i] = f32::NEG_INFINITY;
+                if self.boundary_prefix > 0 {
+                    let suffix = &v.boundary()[self.boundary_prefix..];
+                    for &i in &v.buckets[suffix[0] as usize] {
+                        if v.bytes[i].starts_with(suffix) {
+                            row[i] = f32::NEG_INFINITY;
+                        }
                     }
                 }
                 for &i in &v.special {
@@ -257,6 +331,15 @@ impl Decoder {
                         }
                         self.scratch.reset_from(&self.parser);
                         self.allowed[i] = self.scratch.feed(&self.grammar, &v.bytes[i]);
+                        if self.allowed[i] && self.scratch.done() {
+                            if let Some(schema) = &self.open_schema {
+                                let len = self.answer.len();
+                                self.answer.extend_from_slice(&v.bytes[i]);
+                                self.allowed[i] = !matches!(serde_json::from_slice::<Value>(&self.answer),
+                                    Ok(value) if &value == schema);
+                                self.answer.truncate(len);
+                            }
+                        }
                     }
                 }
             }
@@ -281,17 +364,38 @@ impl Decoder {
                 self.forced.extend(&v.header[to][self.split + 1..]);
             }
             Phase::Reasoning => {
-                self.after_lt = v.bytes[id as usize].last() == Some(&b'<');
                 if id == v.eom {
-                    self.forced.extend(&v.restart);
-                    self.forced.extend(&v.header[0][..self.split]);
-                    self.phase = Phase::Recipient;
-                } else if v.bytes[id as usize].is_empty() {
-                    return false;
+                    self.boundary_prefix = 0;
+                    if v.think_start.is_some() {
+                        self.phase = Phase::Answer;
+                    } else {
+                        self.forced.extend(&v.restart);
+                        self.forced.extend(&v.header[0][..self.split]);
+                        self.phase = Phase::Recipient;
+                    }
+                } else {
+                    let raw = &v.bytes[id as usize];
+                    if raw.is_empty() {
+                        return false;
+                    }
+                    let marker = v.boundary();
+                    for &b in raw {
+                        self.boundary_prefix = if b == marker[self.boundary_prefix] {
+                            self.boundary_prefix + 1
+                        } else {
+                            usize::from(b == b'<')
+                        };
+                        if self.boundary_prefix == marker.len() {
+                            return false;
+                        }
+                    }
                 }
             }
             Phase::Answer => {
                 let raw = &v.bytes[id as usize];
+                if self.open_schema.is_some() {
+                    self.answer.extend_from_slice(raw);
+                }
                 return !raw.is_empty() && self.parser.feed(&self.grammar, raw);
             }
             Phase::End => return false,
@@ -303,26 +407,51 @@ impl Decoder {
 // serve owns one model per process. The index is immutable and shared across generations.
 static VOCAB: OnceLock<Result<Vocab, String>> = OnceLock::new();
 
-fn open(model: &str, n: usize, line: &str) -> Result<Decoder, String> {
+fn open(model: &str, n: usize, line: &str, prompt_end: i32) -> Result<Decoder, String> {
     let req: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let g = Grammar::compile(&req["response_format"])?;
-    let v = VOCAB.get_or_init(|| Vocab::load(Path::new(model), n)).as_ref().map_err(Clone::clone)?;
+    let dialect = if prompt_end < 0 { Dialect::Glimmer } else { Dialect::Qwen };
+    let v = VOCAB.get_or_init(|| Vocab::load(Path::new(model), n, dialect)).as_ref().map_err(Clone::clone)?;
     let stops: Vec<i32> = serde_json::from_value(req["stop_ids"].clone()).map_err(|e| e.to_string())?;
     if v.bytes.len() != n || !stops.contains(&v.eot) || stops.iter().any(|&id| id != v.eot && id != v.eos) {
-        return Err("expected Glimmer stop_ids including <|eot|>".into());
+        return Err("expected model stop_ids including turn end".into());
     }
-    Ok(Decoder::new(v, g))
+    let phase = match v.think_start {
+        Some(start) if prompt_end == start => Phase::Reasoning,
+        Some(_) if prompt_end == v.eom => Phase::Answer,
+        Some(_) => return Err("Qwen prompt must end in <think> or </think>".into()),
+        None => Phase::Recipient,
+    };
+    let open_schema = if matches!(g.rules[g.root], schema::Rule::Map) {
+        req["response_format"].get("json_schema").map(|wrapper| wrapper["schema"].clone())
+    } else {
+        None
+    };
+    Ok(Decoder::new(v, g, phase, open_schema))
 }
 
-// C ABI for glimmer_json.h. C++ owns the handle from create to free, uses it serially,
+// `eryth serve --private` (src/wipe.h): this library's part of the process, too, overwrites what it frees.
+#[no_mangle]
+extern "C" fn eryth_make_private() {
+    crate::secure::wipe::make_private();
+}
+
+// C ABI for json_constraint.h. C++ owns the handle from create to free, uses it serially,
 // and supplies a full vocabulary row and writable space for up to cap forced ids.
 #[no_mangle]
-unsafe extern "C" fn eryth_json_create(model: *const c_char, n: usize, line: *const c_char) -> *mut Decoder {
-    let result = open(&CStr::from_ptr(model).to_string_lossy(), n, &CStr::from_ptr(line).to_string_lossy());
+unsafe extern "C" fn eryth_json_create(
+    model: *const c_char,
+    n: usize,
+    line: *const c_char,
+    prompt_end: i32,
+) -> *mut Decoder {
+    let result = open(&CStr::from_ptr(model).to_string_lossy(), n, &CStr::from_ptr(line).to_string_lossy(), prompt_end);
     match result {
         Ok(d) => Box::into_raw(Box::new(d)),
         Err(e) => {
-            eprintln!("[eryth] response_format: {e}");
+            if !crate::secure::wipe::private() {
+                eprintln!("[eryth] response_format: {e}");
+            }
             std::ptr::null_mut()
         }
     }

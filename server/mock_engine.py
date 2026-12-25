@@ -14,6 +14,10 @@ decode 12.6 ms/token, about the M4 Pro's measured speeds.
 For structured Glimmer tests a script entry is a list of pieces at grammar choices. MOCK_JSON_BIN
 names the binary whose CPU sampler fills in forced runs and masks a higher-scoring premature stop.
 
+With --private, info says "purge": true (MOCK_NO_PURGE=1: it does not), and `purge` empties the live state
+(MOCK_PURGE_FAILS=1: it is refused). MOCK_TRACE=<path>: after every command one line is added to that file, with the
+command and everything the engine holds: {"cmd", "name", "live", "snaps"}.
+
 Env: MOCK_SCRIPT (see above); MOCK_DEBUG=1 adds "state" (the live ids when generation started) to generate replies;
 MOCK_STOP_IN_STATE=0 leaves a hit stop token out of the live state (default 1: like
 eryth, which feeds every generated token); MOCK_PRESETS=1 reports a preset, its settings and
@@ -22,6 +26,7 @@ MOCK_DIE_AFTER=<n> exits after n commands (crash test); MOCK_NO_STREAM=1 imitate
 "protocol"/"stream" in info, generate never sends token events); MOCK_PREFILL_S=<s> sleeps per prefilled token;
 MOCK_NO_START=<path>: exits at once while that file exists (an engine that cannot come back);
 MOCK_GARBAGE=<path>: while that file exists, removes it and sends a line that is not JSON instead of a reply;
+MOCK_HANGUP=<path>: while that file exists, removes it, refuses the command and closes stdin without exiting;
 MOCK_REFUSE_SEED=<n> refuses generate with that seed (ok:false, the state unchanged);
 MOCK_VISION=1 takes images ("vision" in info) and checks every prefill's images against its ids; with MOCK_DEBUG the
 images of the live state, [position, width, height, hash], are generate's "images".
@@ -96,6 +101,8 @@ def main():
     ap.add_argument("--ctx", default="auto")
     ap.add_argument("--kv", type=int, default=16)
     ap.add_argument("--preset", default="balanced")
+    ap.add_argument("--fast-accept", type=float)  # the relaxed acceptance margin; None: the preset's
+    ap.add_argument("--private", action="store_true")
     a, _ = ap.parse_known_args()
     a.ctx = 1048576 if a.ctx == "auto" else int(a.ctx)
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
@@ -142,7 +149,8 @@ def main():
                 raise ValueError("images: not on image tokens")
             at = im["at"] + n
             out.append([len(live) + im["at"], w, h, im["hash"]])
-        if sum(w // side * (h // side) for _, w, h, _ in out) != ids.count(image_tok):
+        # eryth takes image tokens in a chat without images as text; in one with images the server gives every one its image
+        if (out or live_im) and sum(w // side * (h // side) for _, w, h, _ in out) != ids.count(image_tok):
             raise ValueError("images: image tokens without an image")
         return out
 
@@ -178,6 +186,12 @@ def main():
             os.unlink(os.environ["MOCK_GARBAGE"])
             print("not json", flush=True)
             continue
+        if os.path.exists(os.environ.get("MOCK_HANGUP") or "/nonexistent"):
+            os.unlink(os.environ["MOCK_HANGUP"])
+            os.close(0)
+            print(json.dumps({"ok": False, "error": "hung up"}), flush=True)
+            time.sleep(60)
+            sys.exit(4)
         cmd = None
         try:
             c = json.loads(line)
@@ -189,16 +203,27 @@ def main():
                 if rewind:
                     r["rewind"] = rewind
                 if os.environ.get("MOCK_JSON_BIN"):
-                    r["glimmer_json"] = True
+                    r["glimmer_json" if tok.token_to_id("<|eot|>") is not None else "qwen_json"] = True
                 if not no_stream:
                     r.update(protocol=1, stream=True)
                 if os.environ.get("MOCK_PRESETS", "0") != "0":
+                    acc = a.fast_accept if a.fast_accept is not None else 2 if a.preset == "fast-lossy" else 0
                     r.update(preset=a.preset, mtp=os.environ["MOCK_PRESETS"] == "1", dflash=False,
-                             settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1, "exact": a.kv == 16})
+                             settings={"kv_bits": a.kv, "ctx": a.ctx, "draft": "mtp", "draft_max": 1,
+                                       "fast_accept": acc, "lossy": acc > 0, "exact": a.kv == 16 and acc == 0})
                 r["vision"] = vision
+                if a.private and os.environ.get("MOCK_NO_PURGE") != "1":
+                    r["purge"] = True
                 if debug:
                     r["prefill_paths"] = paths
             elif cmd == "reset":
+                live, live_im = [], []
+                r["n_tokens"] = 0
+            elif cmd == "purge":
+                if not a.private:
+                    raise ValueError("purge needs eryth serve --private")
+                if os.environ.get("MOCK_PURGE_FAILS") == "1":
+                    raise ValueError("purge: refused")
                 live, live_im = [], []
                 r["n_tokens"] = 0
             elif cmd == "prefill":
@@ -228,7 +253,9 @@ def main():
                 if "response_format" in c:
                     choices = [i for piece in text for i in tok.encode(piece, add_special_tokens=False).ids]
                     req = dict(c, choices=choices, vocab=tok.get_vocab_size(), proposal=tok.token_to_id("<|eot|>"))
-                    result = subprocess.run([os.environ["MOCK_JSON_BIN"], "selftest-glimmer-json", a.model],
+                    if req["proposal"] is None:
+                        req.update(proposal=tok.token_to_id("<|im_end|>"), prompt_end=live[-1])
+                    result = subprocess.run([os.environ["MOCK_JSON_BIN"], "selftest-json", a.model],
                                             input=json.dumps(req), text=True, capture_output=True)
                     if result.returncode:
                         raise ValueError("constrained sampler failed: " + result.stderr)
@@ -306,10 +333,13 @@ def main():
                 raise ValueError(f"unknown cmd {cmd!r}")
         except Exception as e:  # noqa: BLE001
             r = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        if cmd in ("prefill", "generate", "restore", "truncate", "snapshot", "drop", "reset", "info"):
+        if cmd in ("prefill", "generate", "restore", "truncate", "snapshot", "drop", "reset", "info", "purge"):
             evict()
             if send_sizes:
                 r["snapshot_bytes"] = {k: size(v) for k, v in snaps.items()}
+        if os.environ.get("MOCK_TRACE"):
+            with open(os.environ["MOCK_TRACE"], "a") as f:
+                f.write(json.dumps({"cmd": cmd, "name": c.get("name"), "live": live, "snaps": snaps}) + "\n")
         sys.stdout.write(json.dumps(r) + "\n")
         sys.stdout.flush()
 

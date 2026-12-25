@@ -6,6 +6,7 @@
 #include "json.h"
 #include "store.h"
 #include "vision.h"
+#include "wipe.h"
 #include <array>
 #include <functional>
 #include <map>
@@ -78,7 +79,9 @@ struct Glimmer {
   void alloc();
   GMat mat(const std::string& n, int rows, int K);
   size_t put(const std::vector<float>& v);
-  id<MTLBuffer> mk(size_t bytes, bool shared = false);
+  id<MTLBuffer> raw(size_t bytes, bool shared = false);
+  id<MTLBuffer> mk(size_t bytes, bool shared = false) { id<MTLBuffer> b = raw(bytes, shared); wiper.hold(b); return b; }
+  Wiper wiper;  // of mk()'s buffers; raw() is for weights and what is let go earlier (as in struct Engine)
   id<MTLComputePipelineState> pso(const char* name);
 
   int mvnsg = getenv("GL_MVNSG") ? atoi(getenv("GL_MVNSG")) : 2;  // decode matvec: simdgroups per threadgroup
@@ -181,7 +184,7 @@ struct Glimmer {
   // past n_tokens); a rewind needs every local-layer key of the window before its new end still in the ring
   int kv_hi = 0;
   void reset() { n_tokens = 0; live_toks.clear(); nextlog.clear(); live_imgs.clear(); df_n = 0; kv_hi = 0; }
-  // how far back rewind() may go from kv_hi: the ring holds window + one chunk, so writes up to a chunk past the new
+  // how far back rewind() may go from a kv_hi past the ring's end: the ring holds window + one chunk, so writes up to a chunk past the new
   // end only overwrite keys older than its window
   int rewind_max() const { return ring - S.WIN; }
   // "" and the live state ends at n (0 < n <= n_tokens), or why it cannot (too far back, or n inside an image). The
@@ -203,15 +206,18 @@ struct Glimmer {
   int spec_rounds = 0;
   double spec_draft_ms = 0, spec_verify_ms = 0;
   std::vector<int> live_generate(int maxn, const SampleP& p, const std::vector<int>& stop_ids, bool& hit_stop,
-                                 class GlimmerJson* grammar = nullptr);
+                                 class JsonConstraint* grammar = nullptr);
   // snapshots: copies of the KV the live state's tokens need (globals: positions 0..n-1; locals: the ring)
   // kv: the target's KV, then (drafter loaded) the drafter's whole ring, which holds positions up to df_n
-  struct Snap { std::string name; int n = 0, df_n = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
+  // kv_hi: the live state's when it was copied; the ring's slots can hold rows of positions past n
+  struct Snap { std::string name; int n = 0, df_n = 0, kv_hi = 0; std::vector<int> toks; std::vector<ImgSpan> imgs; std::vector<float> nextlog; id<MTLBuffer> kv; uint64_t used = 0; };
   std::vector<Snap> snaps;
   std::vector<std::string> evicted;
   uint64_t use_clock = 0;
   size_t snap_bytes(const Snap& s) const { return (s.kv ? s.kv.length : 0) + s.nextlog.size() * 4 + s.toks.size() * 4; }
   size_t snap_budget() const;
+  void erase_snap(size_t i);
+  void purge();       // reset(), and in a private process overwrite what the live state was; snapshots stay
   bool evict_snap();  // drop the least recently used one; false: there is none
   bool snap_is_prefix(const Snap& s) const;  // of the live state: the same tokens and images
   size_t take_snapshot(const std::string& name);  // 0: does not fit the budget

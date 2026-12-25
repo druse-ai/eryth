@@ -154,7 +154,7 @@ void Engine::build_df() {
 
 void Engine::alloc_df() {
   const size_t bf = 2, R = NTMAX;
-  dfRK = mk((size_t)5 * df_W * 2 * 128 * bf); dfRV = mk((size_t)5 * df_W * 2 * 128 * bf);
+  dfRK = mk((size_t)DF_LAYERS * df_W * DF_SLOT_BYTES); dfRV = mk((size_t)DF_LAYERS * df_W * DF_SLOT_BYTES);
   dfCapP = mk((size_t)df_W * 5 * S.HID * bf);  // captured target rows: prefill chunks, and generation rows pending entry
   dfH = mk(R * S.HID * 4); dfXn = mk(R * S.HID * bf); dfXc = mk(R * S.HID * bf); dfDyn = mk(R * 512 * bf);
   dfQ = mk(R * S.HID * bf); dfK = mk(R * 256 * bf); dfV = mk(R * 256 * bf); dfQo = mk(R * S.HID * 4);
@@ -193,6 +193,22 @@ void Engine::encode_df_inject(int n, int pos0, id<MTLBuffer> cap, int r0) {
     i += c;
   }
   df_n = pos0 + n;
+}
+
+void Engine::df_gen_pass(id<MTLCommandBuffer> cb, int p, int rows) {
+  if (df_from == INT_MAX || p + rows - df_from <= DF_PEND) return;
+  begin(cb); encode_df_inject(p - df_from, df_from, dfCapP, 0); end();
+  df_from = p;
+}
+
+void Engine::df_gen_end(int end_pos) {
+  const int from = df_from;
+  df_from = INT_MAX;
+  if (end_pos <= from) return;
+  id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+  begin(cb); encode_df_inject(end_pos - from, from, dfCapP, 0); end();
+  [cb commit];
+  wait_ok(cb, "dflash context");
 }
 
 void Engine::encode_df_draft(int nd) {
