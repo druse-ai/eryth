@@ -319,12 +319,32 @@ int selftest_purge(int argc, char** argv) {
   if (info.flag("mtp")) drafters.insert(drafters.end(), {"\"mtp\": 2", "\"mtp\": 2, " + hot});
   if (info.flag("dflash")) drafters.push_back("\"dflash\": 4");
   if (info.flag("dflash") && glimmer) drafters.push_back("\"dflash\": 4, " + hot);
+  auto reply = [&](const Masked& m, const std::string& how) {
+    named("restore", "a");
+    prefill(m);
+    return generate(how);
+  };
+  // With a margin, a kept snapshot that lost the DFlash drafter's context gives other tokens, but only where the margin
+  // keeps a draft that is not the top token. Then the reply is not the plain greedy one: look for such a prompt.
+  Masked dq = q;
+  const JV* settings = info.field("settings");
+  const JV* margin = settings ? settings->get("fast_accept") : nullptr;
+  if (!glimmer && !margin) die("selftest-purge: info does not say whether a margin is set");
+  if (margin && margin->n > 0 && info.flag("dflash")) {
+    const int most = 8;
+    int n = 0;
+    bool decided = false;
+    while (!decided && n < most) {
+      if (n++) dq = prompt(90);
+      decided = reply(dq, "\"dflash\": 4") != reply(dq, "\"draft\": \"none\"");
+    }
+    dprintf(report, "     prompts tried for the margin: %d of at most %d\n", n, most);
+    check("the margin decides a token of a DFlash reply", decided);
+  }
   auto drafts = [&](bool say) {
     std::vector<int> all;
     for (const std::string& how : drafters) {
-      named("restore", "a");
-      prefill(q);
-      const std::vector<int> v = generate(how);
+      const std::vector<int> v = reply(dq, how);
       all.insert(all.end(), v.begin(), v.end());
       if (say) check(("drafts with " + how.substr(0, how.find(':') + 3)).c_str(), drafted > 0);
     }
