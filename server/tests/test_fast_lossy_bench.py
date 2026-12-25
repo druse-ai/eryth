@@ -84,6 +84,8 @@ class TestFastLossyBench(unittest.TestCase):
             (self.root / d).mkdir(parents=True)
         for f in ("fast_lossy.sh", "locks.inc"):
             shutil.copy(ROOT / "tools/bench" / f, self.root / "tools/bench" / f)
+        for f in ("gpu_queue.inc", "gpu_queue.py", "job_record.py"):
+            shutil.copy(ROOT / "tools" / f, self.root / "tools" / f)
         (self.root / "tools/bench/rowlib.inc").write_text(ROWLIB)  # rows without the idle checks and the row guard
         (self.root / "tools/prompts.py").write_text("")            # every prompt file is a pinned one
         (self.root / "tools/machine_state.py").write_text("def host_facts(name): return {}\n")

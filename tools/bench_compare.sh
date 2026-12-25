@@ -31,8 +31,10 @@
 #              empty: none (a machine where they always run at ~0 % CPU)
 #   OUT        output directory [.scratch/compare-<date>]; rows go to OUT/results.jsonl, the table to OUT/table.md.
 #              Every row carries prompt_set, prompt_length, prompt_tokens and prompt_sha256 (tools/bench.sh).
-#   GPU_LOCK   lock file every row holds while it runs (lockf -k) [~/.cache/gpu.lock]; give every benchmark job on
-#              the machine the same file, so two never overlap. Empty: no lock.
+#   GPU_LOCK   lock file every row holds while it runs [~/.cache/gpu.lock]; give every benchmark job on the machine
+#              the same file, so two never overlap. Empty: no lock. Each row is queued by tools/gpu_queue.py: as
+#              `QUEUE --bench --name LABEL` when a GPU job queue is installed, else `lockf -k GPU_LOCK` (inside a
+#              running queue job: no lock, the job holds it). rowguard records the mode (queue_mode).
 #   LOADMAX [1.5]  TRIES [3]  GATE_MAX [900 s]: every row is run up to TRIES times until one attempt is clean.
 #              Before each attempt: wait (up to GATE_MAX) until the 1-minute load is below LOADMAX, no macOS media/
 #              knowledge analyser runs, swap is <= SWAP_MAX_MB [2048] and memory pressure is normal (memgate.inc).
@@ -61,7 +63,8 @@ export RESULTS=$OUT/results.jsonl
 export IGNORE='llama-bench|llama-server|llama_h2h|bench_compare'
 LOADMAX=${LOADMAX:-1.5}; TRIES=${TRIES:-3}; GATE_MAX=${GATE_MAX:-900}
 GPU_LOCK=${GPU_LOCK-$HOME/.cache/gpu.lock}
-LOCK=(); if [[ -n $GPU_LOCK ]]; then mkdir -p "$(dirname "$GPU_LOCK")"; touch "$GPU_LOCK"; LOCK=(lockf -k "$GPU_LOCK"); fi
+source tools/gpu_queue.inc   # gpu_queue LABEL: GPU_QUEUE=(QUEUE --bench ... or lockf -k GPU_LOCK)
+GPU_QUEUE_LOCKS=(); [[ -n $GPU_LOCK ]] && GPU_QUEUE_LOCKS=("$GPU_LOCK")
 BITS=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]+"/config.json")); q=c.get("quantization") or c.get("text_config",{}).get("quantization") or {}; print(q.get("bits",4))' "$MLX")
 has() { [[ " $WHAT " == *" $1 "* ]]; }
 log() { echo "$(date '+%F %T') $*" | tee -a "$OUT/driver.log"; }
@@ -90,8 +93,10 @@ row() {  # row LABEL CMD...: pre-checks, then bench.sh under the lock and rowgua
     memgate || { log "$label (try $try): not run, swap or memory pressure (memory gate)"; continue; }
     log "$label (try $try)"
     v0=$(vmsnap); gi=$OUT/rowguard/$label.t$try.json; rc=0
-    if [[ ${NO_ROWGUARD:-0} == 1 ]]; then out=$(${LOCK[@]+"${LOCK[@]}"} tools/bench.sh "$label" "$@" | tail -1) || rc=$?; gi=
-    else out=$(${LOCK[@]+"${LOCK[@]}"} python3 "$RG" "$gi" tools/bench.sh "$label" "$@" | tail -1) || rc=$?; fi
+    gpu_queue "$label"
+    if [[ ${NO_ROWGUARD:-0} == 1 ]]; then out=$("${GPU_QUEUE[@]}" tools/bench.sh "$label" "$@" | tail -1) || rc=$?; gi=
+    else out=$("${GPU_QUEUE[@]}" python3 "$RG" "$gi" tools/bench.sh "$label" "$@" | tail -1) || rc=$?; fi
+    if [[ $rc == 75 && ! -f $gi ]]; then log "$label (try $try): not started by the queue ($GPU_QUEUE_MODE)"; continue; fi
     if [[ $rc == 75 ]]; then log "$label (try $try): not run, rowguard refused it ($gi)"; continue; fi
     [[ $rc == 0 && $out == "{"* ]] || { fail "$label: command failed rc $rc (see .scratch/state)"; return 0; }
     ran=1
@@ -102,7 +107,8 @@ row() {  # row LABEL CMD...: pre-checks, then bench.sh under the lock and rowgua
     if python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("contended") else 1)' "$out"; then
       log "$label contended: $(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); g=r.get("rowguard") or {}
 print({k: g.get(k) for k in ("foreign_cpu", "foreign_gpu_ms", "foreign_gpu_clients_new_flagged", "thermal_start",
-                            "probe_failures") if g.get(k)}
+                            "probe_failures") if g.get(k)} | ({"job_record": g["job_record"]["window"]["contended_reasons"]}
+                                                               if g.get("contended_job_record") else {})
       or [r["machine_state"].get("foreign_procs_cpu_ge20"), r.get("foreign_at_start")])' "$out")"
       continue
     fi

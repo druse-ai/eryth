@@ -1,7 +1,8 @@
 #!/bin/bash
 # Fast exact decoding is the default (0.2.2): check that the default output is plain greedy decoding, with and without
 # drafter weights found by the lookup (eryth drafters' cache dir, here a temporary one with links to the given files).
-# Short GPU runs, each wrapped in `lockf -k` of every file in $LOCKS (outermost first), when given.
+# Short GPU runs, each a GPU job queued by tools/gpu_queue.py when $LOCKS names lock files: a GPU job queue's `--bench` when
+# installed, else `lockf -k` of every file in $LOCKS (outermost first).
 # usage: tools/default_check.sh MODEL_DIR IDS_FILE MTP_FILE [DFLASH_DIR] [NEW_EXE] [OLD_EXE]
 #   OLD_EXE: an earlier build whose plain decoding the new --exact-plain must reproduce (tokens and top-5 logits)
 # env: GEN (128), CTX (4096), LOCKS (lock files shared with other GPU jobs; none by default), OUT (temp dir)
@@ -9,8 +10,9 @@ set -uo pipefail
 M=$1; I=$2; MTP=$3; DF=${4:-}; NEW=${5:-build/eryth}; OLD=${6:-}
 GEN=${GEN:-128}; CTX=${CTX:-4096}
 T=${OUT:-$(mktemp -d -t default_check)}; mkdir -p "$T"
-L=()
-for f in ${LOCKS:-}; do L+=(lockf -k "$f"); done
+source "$(dirname "$0")/gpu_queue.inc"
+GPU_QUEUE_LOCKS=(); for f in ${LOCKS:-}; do GPU_QUEUE_LOCKS+=("$f"); done
+gpu_queue default_check; L=("${GPU_QUEUE[@]}")
 pass=0; fail=0
 ok() { if eval "$2"; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
 mkcache() {  # $1: name; $2: mtp|df|both|none. The layout eryth drafters writes (ERYTH_CACHE), with links to the files
